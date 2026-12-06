@@ -113,29 +113,35 @@ impl HyprlandBackend {
     /// Run a Hyprland dispatcher command (e.g. `focuswindow address:0x...`),
     /// preferring the direct UNIX socket and falling back to `hyprctl dispatch ...`.
     async fn dispatch(&self, dispatcher: &str, arg: &str) -> Result<()> {
+        self.dispatch_raw(&format!("{dispatcher} {arg}")).await
+    }
+
+    /// Send `dispatch <payload>`, where `payload` is either a legacy `dispatcher arg` pair
+    /// or (Hyprland >= 0.57) a Lua dispatcher expression such as `hl.dsp.focus({...})`.
+    async fn dispatch_raw(&self, payload: &str) -> Result<()> {
         if self.socket_path.is_some() {
-            let socket_cmd = format!("dispatch {dispatcher} {arg}");
+            let socket_cmd = format!("dispatch {payload}");
             if let Ok(resp) = self.send_socket_command_bytes(&socket_cmd).await {
                 let text = String::from_utf8_lossy(&resp);
                 let trimmed = text.trim();
                 if trimmed == "ok" {
                     return Ok(());
                 }
-                bail!("Hyprland dispatch `{dispatcher} {arg}` returned error: {trimmed}");
+                bail!("Hyprland dispatch `{payload}` returned error: {trimmed}");
             }
         }
 
         let output = Command::new("hyprctl")
-            .args(["dispatch", dispatcher, arg])
+            .args(["dispatch", payload])
             .output()
             .await
-            .with_context(|| format!("Failed to execute `hyprctl dispatch {dispatcher} {arg}`"))?;
+            .with_context(|| format!("Failed to execute `hyprctl dispatch {payload}`"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() || stdout.trim() != "ok" {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
-                "`hyprctl dispatch {dispatcher} {arg}` failed: stdout=`{}` stderr=`{}`",
+                "`hyprctl dispatch {payload}` failed: stdout=`{}` stderr=`{}`",
                 stdout.trim(),
                 stderr.trim()
             );
@@ -294,13 +300,26 @@ impl CompositorBackend for HyprlandBackend {
             bail!("window_id must not be empty");
         }
 
+        // The selector is interpolated into a Hyprland command (and, on Lua configs, into
+        // Lua source), so only allow plain selector characters.
+        if !is_safe_window_selector(trimmed) {
+            bail!("Invalid window_id `{trimmed}` (expected e.g. 0x55563eb219f0 or class:kitty)");
+        }
         let target = if trimmed.contains(':') {
             trimmed.to_string()
         } else {
             format!("address:{trimmed}")
         };
 
-        self.dispatch("focuswindow", &target).await
+        match self.dispatch("focuswindow", &target).await {
+            Ok(()) => Ok(()),
+            // Hyprland >= 0.57 with a Lua config rejects legacy dispatcher syntax.
+            Err(err) if is_lua_syntax_error(&format!("{err:#}")) => {
+                self.dispatch_raw(&format!("hl.dsp.focus({{ window = \"{target}\" }})"))
+                    .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbaImage> {
@@ -332,6 +351,19 @@ impl CompositorBackend for HyprlandBackend {
         let monitors_json = self.query_json_bytes("monitors").await?;
         parse_desktop_bounds(&monitors_json)
     }
+}
+
+/// Window selectors are restricted to characters that cannot escape a Hyprland
+/// command or a Lua string literal.
+fn is_safe_window_selector(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | ' '))
+}
+
+fn is_lua_syntax_error(msg: &str) -> bool {
+    msg.contains("hl.dispatch") || msg.contains("dispatch in lua")
 }
 
 /// Fast single-allocation decoder for binary PPM (`P6`) frames from `grim -t ppm -`.
@@ -406,6 +438,18 @@ pub(crate) fn decode_ppm_p6_to_rgba(data: &[u8]) -> Result<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_window_selectors_and_detects_lua_errors() {
+        assert!(is_safe_window_selector("0x55563eb219f0"));
+        assert!(is_safe_window_selector("class:org.gnome.TextEditor"));
+        assert!(!is_safe_window_selector("x\" }) os.execute(\"rm"));
+        assert!(!is_safe_window_selector(""));
+        assert!(is_lua_syntax_error(
+            "error: 3 [string \"return hl.dispatch(focuswindow ...\"]:1: ')' expected"
+        ));
+        assert!(!is_lua_syntax_error("no such window"));
+    }
 
     #[test]
     fn decodes_ppm_p6_directly_to_rgba() {

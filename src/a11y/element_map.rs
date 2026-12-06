@@ -53,7 +53,7 @@ const EMPTY_NOTE: &str =
 /// Short role label used by the compact format (`push button` -> `btn`).
 pub fn role_abbrev(role: &str) -> &str {
     match role {
-        "push button" => "btn",
+        "push button" | "button" => "btn",
         "toggle button" => "tgl",
         "check box" => "chk",
         "radio button" => "rad",

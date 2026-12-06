@@ -13,7 +13,7 @@ use crate::types::{Rect, WindowInfo};
 
 /// Default limits to prevent 5,000+ node Chromium/Electron AT-SPI2 blowups.
 pub const DEFAULT_MAX_ELEMENTS: usize = 200;
-pub const DEFAULT_MAX_DEPTH: usize = 24;
+pub const DEFAULT_MAX_DEPTH: usize = 40;
 const MAX_CONCURRENT_QUERIES: usize = 24;
 const MAX_NODES_VISITED: usize = 2500;
 const MAX_NAME_CHARS: usize = 40;
@@ -26,10 +26,12 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const STATE_CHECKED: usize = 4;
 const STATE_COLLAPSED: usize = 5;
 const STATE_DEFUNCT: usize = 6;
+const STATE_EDITABLE: usize = 7;
 const STATE_ENABLED: usize = 8;
 const STATE_EXPANDED: usize = 10;
 const STATE_FOCUSED: usize = 12;
 const STATE_MODAL: usize = 16;
+const STATE_SELECTED: usize = 23;
 const STATE_SENSITIVE: usize = 24;
 const STATE_SHOWING: usize = 25;
 const STATE_VISIBLE: usize = 30;
@@ -266,8 +268,10 @@ impl A11yClient {
             }
 
             for data in ordered.into_iter().flatten() {
+                // libadwaita's AdwAlertDialog is an in-window `alert` without STATE_MODAL,
+                // yet it blocks the window, so a showing alert always opens a modal scope.
                 let my_modal = if is_modal_role(&data.role)
-                    && has_state(&data.states, STATE_MODAL)
+                    && (has_state(&data.states, STATE_MODAL) || data.role == "alert")
                     && has_state(&data.states, STATE_SHOWING)
                 {
                     modals.push(truncate_clean(&data.name, MAX_NAME_CHARS));
@@ -294,10 +298,16 @@ impl A11yClient {
                             rect,
                             depth: data.node.depth,
                             focused: has_state(&data.states, STATE_FOCUSED),
+                            // GTK often sets only SENSITIVE (not ENABLED); treat either as enabled.
                             enabled: data.states.is_empty()
-                                || (has_state(&data.states, STATE_ENABLED)
-                                    && has_state(&data.states, STATE_SENSITIVE)),
-                            checked: has_state(&data.states, STATE_CHECKED),
+                                || has_state(&data.states, STATE_ENABLED)
+                                || has_state(&data.states, STATE_SENSITIVE),
+                            // Selected tabs / list items render with the same ✓ flag as checked boxes.
+                            checked: has_state(&data.states, STATE_CHECKED)
+                                || (matches!(
+                                    data.role.as_str(),
+                                    "page tab" | "list item" | "tree item"
+                                ) && has_state(&data.states, STATE_SELECTED)),
                             expanded: if has_state(&data.states, STATE_EXPANDED) {
                                 Some(true)
                             } else if has_state(&data.states, STATE_COLLAPSED) {
@@ -464,7 +474,11 @@ async fn fetch_node_data(
     let path = node.path.as_str();
 
     let (role, states) = tokio::join!(get_role_name(&conn, bus, path), get_state(&conn, bus, path));
-    let role = role?;
+    let mut role = role?;
+    // GTK4 exposes editable text views as an unnamed `text`; treat them as inputs.
+    if role == "text" && has_state(&states, STATE_EDITABLE) {
+        role = "entry".to_string();
+    }
 
     if has_state(&states, STATE_DEFUNCT) {
         return None;
@@ -512,7 +526,8 @@ async fn fetch_node_data(
                     .await
                     .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
                     .filter(|t| !t.is_empty()),
-                "slider" | "spin button" => get_value(&conn, bus, path).await.map(format_number),
+                "slider" => get_slider_readout(&conn, bus, path).await,
+                "spin button" => get_value(&conn, bus, path).await.map(format_number),
                 _ => None,
             }
         },
@@ -561,18 +576,57 @@ async fn get_children(
     Ok(children)
 }
 
+/// Fetch the role via the numeric `GetRole` (AtspiRole enum) and map it to a canonical
+/// libatspi-style name. Toolkits disagree on `GetRoleName` strings (GTK4 says `tab` and
+/// `text box` where GTK3 says `page tab` and `text`), so the numeric ID is authoritative.
 async fn get_role_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
     let reply = conn
         .call_method(
             Some(bus_name),
             path,
             Some("org.a11y.atspi.Accessible"),
-            "GetRoleName",
+            "GetRole",
             &(),
         )
         .await
         .ok()?;
-    reply.body().deserialize().ok()
+    let id: u32 = reply.body().deserialize().ok()?;
+    Some(role_name_from_id(id))
+}
+
+/// Map `AtspiRole` numeric IDs (atspi-constants.h) to the names used throughout this crate.
+fn role_name_from_id(id: u32) -> String {
+    let name = match id {
+        2 => "alert",
+        7 => "check box",
+        8 => "check menu item",
+        11 => "combo box",
+        16 => "dialog",
+        19 => "file chooser",
+        23 => "frame",
+        29 => "label",
+        32 => "list item",
+        33 => "menu",
+        35 => "menu item",
+        37 => "page tab",
+        40 => "password text",
+        43 => "push button",
+        44 => "radio button",
+        45 => "radio menu item",
+        51 => "slider",
+        52 => "spin button",
+        61 => "text",
+        62 => "toggle button",
+        69 => "window",
+        75 => "application",
+        79 => "entry",
+        83 => "heading",
+        88 => "link",
+        91 => "tree item",
+        130 => "switch",
+        other => return format!("role#{other}"),
+    };
+    name.to_string()
 }
 
 async fn get_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> String {
@@ -655,13 +709,41 @@ async fn get_text_prefix(
 
 /// `org.a11y.atspi.Value.CurrentValue`, `None` if the interface is missing.
 async fn get_value(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<f64> {
+    get_value_prop(conn, bus_name, path, "CurrentValue").await
+}
+
+/// Slider readout as a percentage of its range (`75%`), falling back to the raw value
+/// when the range is unknown or degenerate (raw values like `49151` mean nothing to a model).
+async fn get_slider_readout(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
+    let (cur, min, max) = tokio::join!(
+        get_value_prop(conn, bus_name, path, "CurrentValue"),
+        get_value_prop(conn, bus_name, path, "MinimumValue"),
+        get_value_prop(conn, bus_name, path, "MaximumValue"),
+    );
+    let cur = cur?;
+    Some(match (min, max) {
+        (Some(lo), Some(hi)) if hi > lo => format_percent(cur, lo, hi),
+        _ => format_number(cur),
+    })
+}
+
+fn format_percent(cur: f64, lo: f64, hi: f64) -> String {
+    format!("{}%", (((cur - lo) / (hi - lo)) * 100.0).round() as i64)
+}
+
+async fn get_value_prop(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    path: &str,
+    prop: &str,
+) -> Option<f64> {
     let reply = conn
         .call_method(
             Some(bus_name),
             path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
-            &("org.a11y.atspi.Value", "CurrentValue"),
+            &("org.a11y.atspi.Value", prop),
         )
         .await
         .ok()?;
@@ -689,6 +771,7 @@ fn is_potentially_actionable_role(role: &str) -> bool {
     matches!(
         role,
         "push button"
+            | "button"
             | "toggle button"
             | "check box"
             | "radio button"
@@ -785,6 +868,20 @@ mod tests {
             normalize_rect(Rect::new(500, 300, 120, 32), None),
             Rect::new(500, 300, 120, 32)
         );
+    }
+
+    #[test]
+    fn formats_slider_range_as_percent() {
+        assert_eq!(format_percent(49151.0, 0.0, 65536.0), "75%");
+        assert_eq!(format_percent(5.0, 0.0, 10.0), "50%");
+    }
+
+    #[test]
+    fn maps_numeric_roles_to_canonical_names() {
+        assert_eq!(role_name_from_id(37), "page tab"); // GTK4 GetRoleName says "tab"
+        assert_eq!(role_name_from_id(61), "text"); // GTK4 GetRoleName says "text box"
+        assert_eq!(role_name_from_id(43), "push button");
+        assert_eq!(role_name_from_id(9999), "role#9999");
     }
 
     #[test]
