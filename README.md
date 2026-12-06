@@ -98,6 +98,76 @@ Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
 - `--read-only` flag blocks all mutating input and focus tools for safe testing.
 - All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
 
+## Safety & Visibility
+
+You can always tell when an agent is looking at or driving your screen, and stop it instantly.
+Every server process (each MCP stdio server and any `serve --socket` daemon) publishes its
+state in `$XDG_RUNTIME_DIR/linux-desktop-mcp/` and everything below aggregates across them.
+
+### Screen-in-use border
+
+The first observe/control call auto-starts `linux-desktop-mcp overlay`, a click-through
+wlr-layer-shell frame (5 px, every output, empty input region so it never eats clicks):
+
+| State | Colour | When |
+| --- | --- | --- |
+| observing | blue `#3B82F6` | `desktop_snapshot` / `desktop_list_windows` / `desktop_get_text` |
+| controlling | orange `#F97316` | any input or focus tool (including the follow-up snapshot) |
+| stopped | red `#EF4444` | the panic-stop file exists, even when idle |
+| idle | none | 2 s after the last activity |
+
+The overlay is single-instance (`flock`), exits 60 s after the last server goes away, and handles
+output hot-plug and scaled outputs. Disable auto-start with `serve --no-overlay` or
+`LINUX_DESKTOP_MCP_NO_OVERLAY=1`. Without wlr-layer-shell (GNOME) or on X11 it falls back to
+`notify-send` notifications on idle/controlling transitions. Full-screen screenshots include the
+border at the screen edges; the default window-region captures do not (window gaps).
+
+### Status for bars
+
+```
+linux-desktop-mcp status            # idle | observing | controlling (kitty) | STOPPED
+linux-desktop-mcp status --waybar   # {"text":"🤖","tooltip":"Agent controlling: kitty","class":"controlling"}
+linux-desktop-mcp status --waybar --follow   # re-prints only on change (250 ms poll)
+```
+
+Waybar module (no `interval`, uses `--follow`):
+
+```jsonc
+"custom/agent": {
+    "exec": "linux-desktop-mcp status --waybar --follow",
+    "return-type": "json"
+}
+```
+
+```css
+#custom-agent.observing   { color: #3b82f6; }
+#custom-agent.controlling { color: #f97316; }
+#custom-agent.stopped     { color: #ef4444; }
+```
+
+### Panic stop
+
+`linux-desktop-mcp stop` creates a `STOP` file; every mutating tool in every process then fails
+with `Input blocked: panic stop is active (run `linux-desktop-mcp resume`)`. This covers each
+action in `desktop_batch`, each drag step, and long typed text (checked every 32 characters); a
+stop mid-drag still releases the mouse button. Read-only tools keep working.
+`linux-desktop-mcp resume` lifts it. `linux-desktop-mcp doctor` reports overlay support, whether
+the overlay is running and the stop state.
+
+Bind it to a key:
+
+```lua
+-- Hyprland (Lua config)
+hl.bind(mainMod .. " + SHIFT + Escape", hl.dsp.exec_cmd("linux-desktop-mcp stop"), { description = "Panic-stop desktop agent input" })
+```
+
+```
+# hyprland.conf
+bind = SUPER SHIFT, Escape, exec, linux-desktop-mcp stop
+# sway
+bindsym $mod+Shift+Escape exec linux-desktop-mcp stop
+```
+
 ## Project Docs
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Quantized latency, accuracy, payload, and footprint ledger across phases.

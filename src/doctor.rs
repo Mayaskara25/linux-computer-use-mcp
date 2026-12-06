@@ -39,6 +39,9 @@ pub async fn run_doctor() -> bool {
         check_uinput(),
         at_spi2,
         a11y_status,
+        check_overlay_support(),
+        check_overlay_running(),
+        check_stop_state(),
         check_tool(
             "Screen capture (grim)",
             "grim",
@@ -74,6 +77,83 @@ pub async fn run_doctor() -> bool {
 
     println!("\nSummary: {ok_count} ok, {warn_count} warnings, {fail_count} failed.");
     fail_count == 0
+}
+
+fn check_overlay_support() -> CheckResult {
+    let name = "Overlay support (wlr-layer-shell)";
+    if env::var_os("WAYLAND_DISPLAY").is_none() {
+        return CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail:
+                "no WAYLAND_DISPLAY; the border overlay falls back to notify-send notifications"
+                    .to_string(),
+            fix: None,
+        };
+    }
+    match crate::overlay::layer_shell_available() {
+        Ok(true) => CheckResult {
+            name,
+            status: CheckStatus::Ok,
+            detail: "compositor advertises zwlr_layer_shell_v1 (screen border available)"
+                .to_string(),
+            fix: None,
+        },
+        Ok(false) => CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail:
+                "compositor lacks zwlr_layer_shell_v1; falling back to notify-send notifications"
+                    .to_string(),
+            fix: Some(
+                "Install `libnotify` (notify-send) so the fallback notifications work.".to_string(),
+            ),
+        },
+        Err(err) => CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: format!("could not query Wayland globals: {err:#}"),
+            fix: None,
+        },
+    }
+}
+
+fn check_overlay_running() -> CheckResult {
+    let dir = crate::activity::state_dir();
+    let running = crate::overlay::overlay_running(&dir);
+    CheckResult {
+        name: "Overlay process",
+        status: CheckStatus::Ok,
+        detail: if running {
+            "running (lock held)".to_string()
+        } else {
+            "not running (auto-starts on first agent activity; `linux-desktop-mcp overlay` to start manually)"
+                .to_string()
+        },
+        fix: None,
+    }
+}
+
+fn check_stop_state() -> CheckResult {
+    let dir = crate::activity::state_dir();
+    if crate::activity::stop_active(&dir) {
+        CheckResult {
+            name: "Panic stop",
+            status: CheckStatus::Warn,
+            detail: format!(
+                "ENGAGED ({}); all mutating tools are blocked",
+                dir.join("STOP").display()
+            ),
+            fix: Some("Run `linux-desktop-mcp resume` to re-enable input.".to_string()),
+        }
+    } else {
+        CheckResult {
+            name: "Panic stop",
+            status: CheckStatus::Ok,
+            detail: "not engaged".to_string(),
+            fix: None,
+        }
+    }
 }
 
 async fn check_compositor() -> CheckResult {

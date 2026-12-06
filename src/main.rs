@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use linux_desktop_mcp::a11y::{A11yClient, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
+use linux_desktop_mcp::activity;
 use linux_desktop_mcp::backends::detect_backend;
 use linux_desktop_mcp::backends::hyprland::HyprlandBackend;
 use linux_desktop_mcp::doctor::run_doctor;
@@ -125,7 +126,34 @@ enum Commands {
         /// Pass `--socket` with no value to use `$XDG_RUNTIME_DIR/linux-desktop-mcp.sock`.
         #[arg(long, num_args = 0..=1, default_missing_value = "default")]
         socket: Option<String>,
+
+        /// Do not auto-start the screen-border overlay (also: LINUX_DESKTOP_MCP_NO_OVERLAY=1).
+        /// By default the first observe/control call spawns `linux-desktop-mcp overlay`, which
+        /// draws a blue (observing) / orange (controlling) / red (stopped) frame on every output.
+        #[arg(long)]
+        no_overlay: bool,
     },
+
+    /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
+    /// Normally auto-started by `serve`; single instance, exits when no server is running.
+    Overlay,
+
+    /// Print whether an agent is idle / observing / controlling the screen (or STOPPED)
+    Status {
+        /// Emit one waybar custom-module JSON line instead of text
+        #[arg(long)]
+        waybar: bool,
+
+        /// Keep running and print a new line only when the status changes (polls every 250 ms)
+        #[arg(long)]
+        follow: bool,
+    },
+
+    /// Panic stop: block every mutating tool in all running servers until `resume`
+    Stop,
+
+    /// Lift the panic stop created by `stop`
+    Resume,
 
     /// Send a fast JSON-RPC tool call to a running `serve --socket` daemon
     Call {
@@ -335,17 +363,82 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             run_bench(runs.max(1), skip_pointer).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Serve { read_only, socket } => {
+        Commands::Serve {
+            read_only,
+            socket,
+            no_overlay,
+        } => {
             let mut server = McpServer::new(read_only)?;
-            if let Some(sock_arg) = socket {
-                let path = if sock_arg == "default" {
-                    default_socket_path()
-                } else {
-                    PathBuf::from(sock_arg)
+            let overlay_disabled =
+                std::env::var("LINUX_DESKTOP_MCP_NO_OVERLAY").is_ok_and(|v| v == "1");
+            server.enable_activity(!no_overlay && !overlay_disabled);
+            let result = {
+                let serve = async {
+                    if let Some(sock_arg) = socket {
+                        let path = if sock_arg == "default" {
+                            default_socket_path()
+                        } else {
+                            PathBuf::from(sock_arg)
+                        };
+                        server.run_unix_socket(&path).await
+                    } else {
+                        server.run_stdio().await
+                    }
                 };
-                server.run_unix_socket(&path).await?;
+                tokio::select! {
+                    r = serve => r,
+                    () = shutdown_signal() => Ok(()),
+                }
+            };
+            server.shutdown();
+            result?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Overlay => {
+            // Blocking Wayland loop; nothing else runs on this thread.
+            linux_desktop_mcp::overlay::run()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Status { waybar, follow } => {
+            let dir = activity::state_dir();
+            let render = |agg: &activity::Aggregate| {
+                if waybar {
+                    activity::waybar_json(agg)
+                } else {
+                    activity::status_line(agg)
+                }
+            };
+            let mut last = render(&activity::aggregate(&dir));
+            println!("{last}");
+            if follow {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let line = render(&activity::aggregate(&dir));
+                    if line != last {
+                        println!("{line}");
+                        last = line;
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Stop => {
+            let dir = activity::state_dir();
+            if activity::engage_stop(&dir)? {
+                println!(
+                    "Panic stop ENGAGED: all mutating desktop tools are blocked. Run `linux-desktop-mcp resume` to lift it."
+                );
             } else {
-                server.run_stdio().await?;
+                println!("Panic stop was already engaged.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Resume => {
+            let dir = activity::state_dir();
+            if activity::release_stop(&dir)? {
+                println!("Panic stop lifted: desktop input tools are enabled again.");
+            } else {
+                println!("Panic stop was not engaged.");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -385,6 +478,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// Resolves on Ctrl-C or SIGTERM so `serve` can remove its activity state file.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = async {
+            match term.as_mut() {
+                Some(t) => { t.recv().await; }
+                None => std::future::pending::<()>().await,
+            }
+        } => {}
     }
 }
 

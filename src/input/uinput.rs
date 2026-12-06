@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,8 @@ pub struct UinputDriver {
     pointer: VirtualDevice,
     keyboard: VirtualDevice,
     bounds: Rect,
+    /// When set, the panic-stop file in this directory aborts long-running input.
+    stop_dir: Option<PathBuf>,
 }
 
 impl UinputDriver {
@@ -84,7 +87,20 @@ impl UinputDriver {
             pointer,
             keyboard,
             bounds,
+            stop_dir: None,
         })
+    }
+
+    /// Check the panic-stop file in `dir` between steps of multi-step input.
+    pub fn set_stop_dir(&mut self, dir: PathBuf) {
+        self.stop_dir = Some(dir);
+    }
+
+    fn check_stop(&self) -> Result<()> {
+        match &self.stop_dir {
+            Some(dir) => crate::activity::check_stop(dir),
+            None => Ok(()),
+        }
     }
 
     pub fn bounds(&self) -> Rect {
@@ -122,6 +138,7 @@ impl UinputDriver {
     pub async fn double_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
         self.press(x, y, button).await?;
         tokio::time::sleep(Duration::from_millis(45)).await;
+        self.check_stop()?;
         self.press(x, y, button).await
     }
 
@@ -150,6 +167,10 @@ impl UinputDriver {
 
         let mut step_err = None;
         for i in 1..=steps {
+            if let Err(err) = self.check_stop() {
+                step_err = Some(err);
+                break;
+            }
             let t = (i as f64) / (steps as f64);
             let cx = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
             let cy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
@@ -203,6 +224,7 @@ impl UinputDriver {
         if keys.is_empty() {
             bail!("hotkey requires at least one key");
         }
+        self.check_stop()?;
         let parsed: Vec<Key> = keys
             .iter()
             .map(|k| parse_key_name(k))
@@ -243,7 +265,10 @@ impl UinputDriver {
     /// Type an ASCII string via direct US-QWERTY `/dev/uinput` keycodes, batching
     /// shifted press/release pairs into single `emit()` syscalls.
     pub async fn type_ascii(&mut self, text: &str, key_delay_ms: u64) -> Result<()> {
-        for ch in text.chars() {
+        for (i, ch) in text.chars().enumerate() {
+            if i % 32 == 0 {
+                self.check_stop()?;
+            }
             let Some((key, shift)) = ascii_to_key(ch) else {
                 bail!(
                     "Character `{ch}` (U+{:04X}) is not supported by direct US keycodes; use clipboard paste",

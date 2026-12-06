@@ -21,6 +21,7 @@ use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
 use crate::a11y::{A11yClient, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
+use crate::activity::{self, ActivityTracker};
 use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
@@ -155,17 +156,7 @@ const DEFAULT_SETTLE_MS: u64 = 150;
 
 /// Tools that change desktop state and therefore observe afterwards.
 fn is_mutating_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "desktop_focus"
-            | "desktop_press"
-            | "desktop_double_click"
-            | "desktop_long_press"
-            | "desktop_drag"
-            | "desktop_scroll"
-            | "desktop_type"
-            | "desktop_hotkey"
-    )
+    activity::is_mutating_tool(name)
 }
 
 fn settle_ms(args: &Value) -> u64 {
@@ -206,6 +197,7 @@ pub struct McpServer {
     last_window_arg: Option<String>,
     last_shot: Option<ShotTransform>,
     read_only: bool,
+    activity: ActivityTracker,
 }
 
 impl McpServer {
@@ -214,7 +206,17 @@ impl McpServer {
         Ok(Self::with_backend(backend, read_only))
     }
 
+    /// Build a server that only consults the STOP file (no state publishing, no overlay).
+    /// Use [`McpServer::enable_activity`] to publish activity for the border overlay.
     pub fn with_backend(backend: Box<dyn CompositorBackend>, read_only: bool) -> Self {
+        Self::with_state_dir(backend, read_only, activity::state_dir())
+    }
+
+    pub fn with_state_dir(
+        backend: Box<dyn CompositorBackend>,
+        read_only: bool,
+        state_dir: PathBuf,
+    ) -> Self {
         Self {
             backend,
             a11y: None,
@@ -227,7 +229,20 @@ impl McpServer {
             last_window_arg: None,
             last_shot: None,
             read_only,
+            activity: ActivityTracker::new(state_dir, read_only, false, false),
         }
+    }
+
+    /// Publish `state-<pid>.json` so the overlay / `status` can see this process, optionally
+    /// auto-spawning the border overlay on first activity. Call inside the tokio runtime.
+    pub fn enable_activity(&mut self, spawn_overlay: bool) {
+        let dir = self.activity.dir().to_path_buf();
+        self.activity = ActivityTracker::new(dir, self.read_only, true, spawn_overlay);
+    }
+
+    /// Remove this process's activity state file (clean shutdown).
+    pub fn shutdown(&self) {
+        self.activity.shutdown();
     }
 
     /// Run the newline-delimited JSON-RPC 2.0 MCP server over `stdin`/`stdout`.
@@ -371,6 +386,37 @@ impl McpServer {
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+        let Some(kind) = activity::classify_tool(name, args) else {
+            return self.dispatch_inner(name, args).await;
+        };
+        let target = if self.activity.publishing() {
+            self.activity_target(args).await
+        } else {
+            String::new()
+        };
+        self.activity.begin(kind, &target);
+        let result = self.dispatch_inner(name, args).await;
+        self.activity.end();
+        result
+    }
+
+    /// Best-effort label for what the agent is acting on: the `window_id` argument if given,
+    /// else the class of the focused window.
+    async fn activity_target(&self, args: &Value) -> String {
+        if let Some(w) = args.get("window_id").and_then(Value::as_str) {
+            return w.to_string();
+        }
+        match self.backend.list_windows().await {
+            Ok(ws) => ws
+                .into_iter()
+                .find(|w| w.focused)
+                .map(|w| w.class)
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        }
+    }
+
+    async fn dispatch_inner(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
         if name == "desktop_batch" {
             return self.tool_batch(args).await;
         }
@@ -511,6 +557,7 @@ impl McpServer {
         if self.read_only {
             bail!("Tool `{tool}` is blocked because server is running in --read-only mode");
         }
+        self.activity.check_stop()?;
         Ok(())
     }
 
@@ -533,7 +580,9 @@ impl McpServer {
                     b
                 }
             };
-            self.uinput = Some(UinputDriver::new(bounds).await?);
+            let mut driver = UinputDriver::new(bounds).await?;
+            driver.set_stop_dir(self.activity.dir().to_path_buf());
+            self.uinput = Some(driver);
         }
         Ok(self.uinput.as_mut().unwrap())
     }
@@ -1264,6 +1313,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked["result"]["isError"], true);
+    }
+
+    fn temp_state_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ldm-mcp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    async fn call_tool(srv: &mut McpServer, name: &str, args: Value) -> Value {
+        srv.handle_request(json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn panic_stop_blocks_mutating_tools_but_not_reads() {
+        let dir = temp_state_dir("stop");
+        let mut srv = McpServer::with_state_dir(Box::new(DummyBackend), false, dir.clone());
+        activity::engage_stop(&dir).unwrap();
+
+        for (tool, args) in [
+            ("desktop_press", json!({ "x": 10, "y": 10 })),
+            ("desktop_double_click", json!({ "x": 10, "y": 10 })),
+            (
+                "desktop_drag",
+                json!({ "x1": 1, "y1": 1, "x2": 5, "y2": 5 }),
+            ),
+            ("desktop_scroll", json!({ "dy": -1 })),
+            ("desktop_type", json!({ "text": "hi" })),
+            ("desktop_hotkey", json!({ "keys": ["ctrl", "c"] })),
+            ("desktop_focus", json!({ "window_id": "0x1" })),
+        ] {
+            let r = call_tool(&mut srv, tool, args).await;
+            assert_eq!(r["result"]["isError"], true, "{tool}");
+            assert!(
+                r["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("panic stop is active"),
+                "{tool}"
+            );
+        }
+        // Every action inside a batch is gated too.
+        let r = call_tool(
+            &mut srv,
+            "desktop_batch",
+            json!({ "actions": [{ "tool": "desktop_press", "args": { "x": 1, "y": 1 } }] }),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true);
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("panic stop")
+        );
+
+        // Read-only tools keep working.
+        let r = call_tool(&mut srv, "desktop_list_windows", json!({})).await;
+        assert!(r["result"]["isError"].is_null());
+
+        // Resume lifts the gate (the press then fails later for lack of /dev/uinput or succeeds,
+        // but never with the panic-stop message).
+        activity::release_stop(&dir).unwrap();
+        let r = call_tool(&mut srv, "desktop_scroll", json!({ "x": 100, "dy": -3 })).await;
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(!text.contains("panic stop"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
