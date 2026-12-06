@@ -69,8 +69,11 @@ pub fn role_abbrev(role: &str) -> &str {
         "spin button" => "spin",
         "slider" => "sld",
         "switch" => "sw",
-        "text" => "txt",
+        "text" | "label" | "static" | "section" | "caption" => "txt",
+        "paragraph" => "p",
         "heading" => "h",
+        "table row" => "row",
+        "table cell" => "cell",
         other => other,
     }
 }
@@ -297,7 +300,7 @@ fn priority(el: &UiElement) -> u8 {
         "in" | "pwd" | "cmb" => 1,
         "btn" | "tgl" | "chk" | "rad" | "sw" | "sld" | "spin" => 2,
         "tab" | "mi" | "menu" => 3,
-        "lnk" | "li" | "ti" => 4,
+        "lnk" | "li" | "ti" | "row" | "cell" => 4,
         _ => 5,
     }
 }
@@ -310,8 +313,108 @@ fn keeps_unnamed(role: &str) -> bool {
     )
 }
 
-fn is_text_role(role: &str) -> bool {
-    matches!(role, "text" | "heading")
+/// Static, text-bearing roles (dropped by `interactive_only`, lowest budget priority).
+pub fn is_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "text" | "heading" | "label" | "static" | "paragraph" | "section" | "caption"
+    )
+}
+
+/// Roles that must not crowd out controls when the element cap is tight.
+pub fn is_soft_role(role: &str) -> bool {
+    is_text_role(role) || role == "table cell"
+}
+
+/// Container-like roles that take their name from the first named descendant when unnamed.
+fn takes_derived_name(role: &str) -> bool {
+    matches!(role, "table row" | "table cell" | "list item" | "tree item")
+}
+
+/// Maximum element-ancestor hops searched when deriving a container's name.
+const NAME_DERIVE_HOPS: usize = 3;
+
+/// Post-walk clean-up of the raw element list, then renumber `e1..eN`:
+/// 1. unnamed rows/cells/list items take the name of their first named text/cell descendant
+///    (at most [`NAME_DERIVE_HOPS`] element levels down);
+/// 2. text whose parent element's name already contains it is dropped (button + its label), as are
+///    the cells of a row that carries its own name (`file.txt. File` row vs its cells).
+pub fn finalize(mut els: Vec<UiElement>) -> Vec<UiElement> {
+    let n = els.len();
+    let had_name: Vec<bool> = els.iter().map(|e| !e.name.is_empty()).collect();
+    for j in 0..n {
+        if els[j].name.is_empty() || !(is_text_role(&els[j].role) || els[j].role == "table cell") {
+            continue;
+        }
+        let name = els[j].name.clone();
+        let mut cur = els[j].parent;
+        let mut hops = 0;
+        while let Some(a) = cur {
+            if hops >= NAME_DERIVE_HOPS {
+                break;
+            }
+            if els[a].name.is_empty() && takes_derived_name(&els[a].role) {
+                els[a].name = name.clone();
+            }
+            cur = els[a].parent;
+            hops += 1;
+        }
+    }
+    // A text element wrapping a control with the same name (`<label>Name <input></label>`).
+    let mut wraps_same_named_control = vec![false; n];
+    for e in &els {
+        if let Some(p) = e.parent
+            && !is_text_role(&e.role)
+            && is_text_role(&els[p].role)
+            && els[p].name == e.name
+        {
+            wraps_same_named_control[p] = true;
+        }
+    }
+    let keep: Vec<bool> = (0..n)
+        .map(|i| {
+            let e = &els[i];
+            if wraps_same_named_control[i] {
+                return false;
+            }
+            let Some(p) = e.parent else { return true };
+            let parent = &els[p];
+            let redundant_text =
+                is_text_role(&e.role) && !parent.name.is_empty() && parent.name.contains(&e.name);
+            let redundant_cell =
+                e.role == "table cell" && parent.role == "table row" && had_name[p];
+            !(redundant_text || redundant_cell)
+        })
+        .collect();
+    renumber(els, &keep)
+}
+
+fn renumber(els: Vec<UiElement>, keep: &[bool]) -> Vec<UiElement> {
+    let mut new_idx: Vec<Option<usize>> = vec![None; els.len()];
+    let mut next = 0;
+    for (i, &k) in keep.iter().enumerate() {
+        if k {
+            new_idx[i] = Some(next);
+            next += 1;
+        }
+    }
+    let parents: Vec<Option<usize>> = els.iter().map(|e| e.parent).collect();
+    let mut out = Vec::with_capacity(next);
+    for (i, mut e) in els.into_iter().enumerate() {
+        let Some(me) = new_idx[i] else { continue };
+        // Nearest surviving ancestor.
+        let mut p = parents[i];
+        while let Some(pi) = p {
+            if new_idx[pi].is_some() {
+                break;
+            }
+            p = parents[pi];
+        }
+        e.parent = p.and_then(|pi| new_idx[pi]);
+        e.id = format!("e{}", me + 1);
+        out.push(e);
+    }
+    out
 }
 
 /// Assigns stable `e{n}` IDs keyed on `(bus, path)`: the same AT-SPI2 object keeps its ID across
@@ -585,6 +688,135 @@ impl ElementMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rel(role: &str, name: &str, parent: Option<usize>) -> UiElement {
+        UiElement {
+            role: role.into(),
+            name: name.into(),
+            parent,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finalize_derives_names_and_drops_redundant_children() {
+        // Nautilus-like: named row with cells + labels, unnamed row named by a label child,
+        // and a button whose label duplicates it.
+        let els = vec![
+            rel("table row", "a.txt. File", None), // 0
+            rel("table cell", "a.txt", Some(0)),   // 1 dropped (named row)
+            rel("label", "0 bytes", Some(0)),      // 2 kept
+            rel("table row", "", None),            // 3 derives "b.txt"
+            rel("table cell", "", Some(3)),        // 4 stays unnamed
+            rel("label", "b.txt", Some(4)),        // 5 -> cell 4 gets name, row 3 (2 hops)
+            rel("push button", "Save", None),      // 6
+            rel("label", "Save", Some(6)),         // 7 dropped
+            rel("list item", "", None),            // 8
+            rel("a", "", Some(8)),                 // 9 (not text)
+            rel("label", "deep", Some(9)),         // 10 named via 2 hops
+        ];
+        let out = finalize(els);
+        let names: Vec<_> = out
+            .iter()
+            .map(|e| (e.id.as_str(), e.name.as_str()))
+            .collect();
+        assert_eq!(out.len(), 8);
+        assert_eq!(out[0].name, "a.txt. File");
+        assert!(
+            !out.iter()
+                .any(|e| e.role == "table cell" && e.name == "a.txt")
+        );
+        assert!(names.contains(&("e2", "0 bytes")));
+        // Row 3 and cell 4 both took "b.txt"; the label under cell 4 is then redundant.
+        let row = out
+            .iter()
+            .find(|e| e.role == "table row" && e.name == "b.txt");
+        assert!(row.is_some());
+        assert!(!out.iter().any(|e| e.role == "label" && e.name == "b.txt"));
+        assert!(!out.iter().any(|e| e.role == "label" && e.name == "Save"));
+        assert_eq!(
+            out.iter().find(|e| e.role == "list item").unwrap().name,
+            "deep"
+        );
+        // IDs are renumbered contiguously and parents remapped.
+        for (i, e) in out.iter().enumerate() {
+            assert_eq!(e.id, format!("e{}", i + 1));
+            assert!(e.parent.is_none_or(|p| p < i));
+        }
+    }
+
+    #[test]
+    fn finalize_drops_label_wrapping_same_named_control() {
+        let els = vec![
+            rel("label", "Name", None),
+            rel("entry", "Name", Some(0)),
+            rel("label", "Other", None),
+            rel("entry", "Email", Some(2)),
+        ];
+        let out = finalize(els);
+        let roles: Vec<_> = out
+            .iter()
+            .map(|e| (e.role.as_str(), e.name.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            [("entry", "Name"), ("label", "Other"), ("entry", "Email")]
+        );
+        assert_eq!(out[0].parent, None);
+        assert_eq!(out[2].parent, Some(1));
+    }
+
+    #[test]
+    fn finalize_name_derivation_is_bounded_to_three_hops() {
+        let els = vec![
+            rel("list item", "", None),
+            rel("x", "", Some(0)),
+            rel("x", "", Some(1)),
+            rel("x", "", Some(2)),
+            rel("label", "too deep", Some(3)), // 4 hops from the list item
+        ];
+        let out = finalize(els);
+        assert_eq!(out[0].name, "");
+    }
+
+    #[test]
+    fn text_roles_get_txt_abbrev_lowest_priority_and_interactive_only_drops_them() {
+        assert_eq!(role_abbrev("label"), "txt");
+        assert_eq!(role_abbrev("static"), "txt");
+        assert_eq!(role_abbrev("paragraph"), "p");
+        assert_eq!(role_abbrev("table row"), "row");
+        assert_eq!(role_abbrev("table cell"), "cell");
+        let mut map = ElementMap::from_elements(vec![
+            UiElement {
+                id: "e1".into(),
+                role: "paragraph".into(),
+                name: "Hello world".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            UiElement {
+                id: "e2".into(),
+                role: "table row".into(),
+                name: "f.txt. File".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ]);
+        let v = map.view(&ViewOpts::default()).unwrap();
+        assert_eq!(v.lines.len(), 2);
+        assert!(v.lines.iter().any(|(_, b)| b == "p \"Hello world\""));
+        assert!(v.lines.iter().any(|(_, b)| b == "row \"f.txt. File\""));
+        let v = map
+            .view(&ViewOpts {
+                interactive_only: true,
+                ..ViewOpts::default()
+            })
+            .unwrap();
+        assert_eq!(v.lines.len(), 1);
+        assert!(priority(&map.elements[0]) > priority(&map.elements[1]));
+        map.elements.clear();
+    }
 
     #[test]
     fn element_map_lookup_and_compact_text() {

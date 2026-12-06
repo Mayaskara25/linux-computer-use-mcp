@@ -178,6 +178,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
+                    "step_delay_ms": { "type": "integer", "description": "Pause between actions (default 60, 0-2000)." },
                     "actions": {
                         "type": "array",
                         "maxItems": 20,

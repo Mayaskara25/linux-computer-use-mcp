@@ -96,6 +96,7 @@ Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
 
 - No root daemon required: only standard `input` group access to `/dev/uinput`.
 - `--read-only` flag blocks all mutating input and focus tools for safe testing.
+- `--allow-workspace <name>` (repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) refuses input unless the focused window is on an allowed workspace, and `desktop_focus` may only target windows there. Read-only tools are unaffected. Recommended for test runs, e.g. `serve --allow-workspace 9`.
 - All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
 
 ## Safety & Visibility

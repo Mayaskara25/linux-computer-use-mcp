@@ -17,6 +17,19 @@ use linux_desktop_mcp::mcp::{McpServer, call_unix_socket, default_socket_path};
 use linux_desktop_mcp::types::Rect;
 use linux_desktop_mcp::vision::som;
 
+/// Write one line to stdout; a closed pipe (`... | head -1`) exits 0 quietly instead of panicking.
+fn out_line(line: &str) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: failed writing to stdout: {err}");
+        std::process::exit(1);
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "linux-desktop-mcp",
@@ -132,6 +145,12 @@ enum Commands {
         /// draws a blue (observing) / orange (controlling) / red (stopped) frame on every output.
         #[arg(long)]
         no_overlay: bool,
+
+        /// Only allow input while the focused window is on this workspace (repeatable; also
+        /// LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10). `desktop_focus` may only target windows on
+        /// these workspaces. Read-only tools are unaffected. Recommended for test runs.
+        #[arg(long = "allow-workspace", value_name = "NAME")]
+        allow_workspace: Vec<String>,
     },
 
     /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
@@ -372,8 +391,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             read_only,
             socket,
             no_overlay,
+            allow_workspace,
         } => {
             let mut server = McpServer::new(read_only)?;
+            let allowed = if allow_workspace.is_empty() {
+                std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES")
+                    .map(|v| v.split(',').map(str::to_string).collect())
+                    .unwrap_or_default()
+            } else {
+                allow_workspace
+            };
+            server.set_allowed_workspaces(allowed);
             let overlay_disabled =
                 std::env::var("LINUX_DESKTOP_MCP_NO_OVERLAY").is_ok_and(|v| v == "1");
             server.enable_activity(!no_overlay && !overlay_disabled);
@@ -414,13 +442,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
             };
             let mut last = render(&activity::aggregate(&dir));
-            println!("{last}");
+            out_line(&last);
             if follow {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let line = render(&activity::aggregate(&dir));
                     if line != last {
-                        println!("{line}");
+                        out_line(&line);
                         last = line;
                     }
                 }
@@ -465,7 +493,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 for item in content {
                     if item.get("type").and_then(|t| t.as_str()) == Some("text") {
                         if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                            println!("{text}");
+                            out_line(text);
                         }
                     } else if item.get("type").and_then(|t| t.as_str()) == Some("image") {
                         let mime = item
@@ -482,16 +510,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 std::fs::write(out, &bytes).with_context(|| {
                                     format!("Failed to write image to {}", out.display())
                                 })?;
-                                println!(
+                                out_line(&format!(
                                     "[image: {mime}, {:.1} KB saved to {}]",
                                     (bytes.len() as f64) / 1024.0,
                                     out.display()
-                                );
+                                ));
                             }
-                            None => println!(
+                            None => out_line(&format!(
                                 "[image: {mime}, {:.1} KB base64; pass --image-out <file> to save it]",
                                 (data.len() as f64) / 1024.0
-                            ),
+                            )),
                         }
                     }
                 }
@@ -499,7 +527,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 }
             } else {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
+                out_line(&serde_json::to_string_pretty(&resp)?);
             }
             Ok(ExitCode::SUCCESS)
         }

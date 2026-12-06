@@ -23,11 +23,18 @@ linux-desktop-mcp doctor            # all lines should be [OK]
 Register **two** entries everywhere: a read-only one (for observation-only
 tests) and a writable one. Use the installed binary, never `target/release/`.
 
+**Recommended for test runs:** pin the writable server to the scratch workspace with
+`--allow-workspace 9` (repeatable; or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`). Every
+mutating tool then first checks that the focused window is on an allowed workspace
+(`Input blocked: focused window kitty is on workspace 1 (allowed: 9)`), and `desktop_focus`
+refuses windows elsewhere. Read-only tools are unaffected. Add it to the `-rw` entries below,
+e.g. `serve --allow-workspace 9`.
+
 **Claude Code** (user scope):
 
 ```bash
 claude mcp add -s user linux-desktop    -- ~/.cargo/bin/linux-desktop-mcp serve --read-only
-claude mcp add -s user linux-desktop-rw -- ~/.cargo/bin/linux-desktop-mcp serve
+claude mcp add -s user linux-desktop-rw -- ~/.cargo/bin/linux-desktop-mcp serve --allow-workspace 9
 ```
 
 **Antigravity**: global config `~/.gemini/config/mcp_config.json`:

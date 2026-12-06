@@ -136,6 +136,8 @@ struct NodeRef {
     parent_el: Option<usize>,
     /// Innermost enclosing modal dialog (index into the modal list).
     modal: Option<usize>,
+    /// The owning toolkit never sets `STATE_SHOWING` (Gecko), so only `STATE_VISIBLE` is required.
+    lenient_showing: bool,
 }
 
 #[derive(Debug)]
@@ -221,6 +223,11 @@ impl A11yClient {
 
         let (start_nodes, matched_app) = self.select_target_apps(&root_children, window).await;
 
+        let mut start_nodes = start_nodes;
+        let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
+        for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
+            node.lenient_showing = toolkit_omits_showing(&toolkit);
+        }
         let mut queue: VecDeque<NodeRef> = start_nodes.into();
         let mut elements: Vec<UiElement> = Vec::with_capacity(max_elements.min(256));
         let mut modals: Vec<String> = Vec::new();
@@ -281,7 +288,13 @@ impl A11yClient {
                 };
                 let mut child_parent = data.node.parent_el;
 
-                if elements.len() < max_elements
+                // Static text and table cells are lowest priority: they may not crowd out controls.
+                let cap = if element_map::is_soft_role(&data.role) {
+                    max_elements * 3 / 4
+                } else {
+                    max_elements
+                };
+                if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(raw_rect) = data.extents
                 {
@@ -333,6 +346,7 @@ impl A11yClient {
                             depth: data.node.depth + 1,
                             parent_el: child_parent,
                             modal: my_modal,
+                            lenient_showing: data.node.lenient_showing,
                         });
                     }
                 }
@@ -342,7 +356,8 @@ impl A11yClient {
         Ok(SnapshotResult {
             matched_app,
             visited_nodes,
-            elements: ElementMap::from_elements(elements).with_modals(modals),
+            elements: ElementMap::from_elements(element_map::finalize(elements))
+                .with_modals(modals),
         })
     }
 
@@ -354,11 +369,12 @@ impl A11yClient {
         path: &str,
         max_chars: usize,
     ) -> Result<ElementText> {
-        let end = (max_chars.saturating_add(1)).min(i32::MAX as usize) as i32;
+        // One extra char lets the caller tell whether the text was truncated.
+        let limit = max_chars.saturating_add(1).min(i32::MAX as usize) as i32;
         let fut = async {
             tokio::join!(
                 get_name(&self.conn, bus, path),
-                get_text_prefix(&self.conn, bus, path, end),
+                get_text_prefix(&self.conn, bus, path, limit),
                 get_value(&self.conn, bus, path)
             )
         };
@@ -386,6 +402,7 @@ impl A11yClient {
                     depth: 0,
                     parent_el: None,
                     modal: None,
+                    lenient_showing: false,
                 })
                 .collect();
             return (all, None);
@@ -431,6 +448,7 @@ impl A11yClient {
                     depth: 0,
                     parent_el: None,
                     modal: None,
+                    lenient_showing: false,
                 }],
                 Some(label),
             );
@@ -453,6 +471,7 @@ impl A11yClient {
                     depth: 0,
                     parent_el: None,
                     modal: None,
+                    lenient_showing: false,
                 }],
                 Some(name.clone()),
             );
@@ -484,13 +503,7 @@ async fn fetch_node_data(
         return None;
     }
 
-    let is_container_root =
-        node.depth <= 1 || matches!(role.as_str(), "application" | "frame" | "dialog" | "window");
-
-    if !is_container_root
-        && !states.is_empty()
-        && (!has_state(&states, STATE_VISIBLE) || !has_state(&states, STATE_SHOWING))
-    {
+    if should_prune(&role, &states, node.depth, node.lenient_showing) {
         return None;
     }
 
@@ -500,11 +513,16 @@ async fn fetch_node_data(
     let wants_name = maybe_actionable || is_modal_role(&role);
     let (name, children, extents, value) = tokio::join!(
         async {
-            if wants_name {
-                get_name(&conn, bus, path).await
-            } else {
-                String::new()
+            if !wants_name {
+                return String::new();
             }
+            let name = get_name(&conn, bus, path).await;
+            // Firefox `<pre>`/paragraphs and some labels carry their text only in the Text
+            // interface: one extra call, only for these roles and only when the name is empty.
+            if name.trim().is_empty() && reads_text_as_name(&role) {
+                return get_text_all(&conn, bus, path).await.unwrap_or_default();
+            }
+            name
         },
         async {
             if want_children {
@@ -522,10 +540,13 @@ async fn fetch_node_data(
         },
         async {
             match role.as_str() {
-                "entry" => get_text_prefix(&conn, bus, path, (MAX_VALUE_CHARS + 1) as i32)
-                    .await
-                    .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
-                    .filter(|t| !t.is_empty()),
+                // Firefox's URL bar is a `combo box` with a Text interface; GTK combos have none.
+                "entry" | "combo box" => {
+                    get_text_prefix(&conn, bus, path, (MAX_VALUE_CHARS + 1) as i32)
+                        .await
+                        .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
+                        .filter(|t| !t.is_empty())
+                }
                 "slider" => get_slider_readout(&conn, bus, path).await,
                 "spin button" => get_value(&conn, bus, path).await.map(format_number),
                 _ => None,
@@ -604,6 +625,7 @@ fn role_name_from_id(id: u32) -> String {
         16 => "dialog",
         19 => "file chooser",
         23 => "frame",
+        28 => "internal frame",
         29 => "label",
         32 => "list item",
         33 => "menu",
@@ -616,13 +638,26 @@ fn role_name_from_id(id: u32) -> String {
         51 => "slider",
         52 => "spin button",
         61 => "text",
+        55 => "table",
+        56 => "table cell",
+        57 => "table column header",
+        58 => "table row header",
         62 => "toggle button",
+        66 => "tree table",
         69 => "window",
+        73 => "paragraph",
         75 => "application",
+        78 => "embedded component",
         79 => "entry",
+        81 => "caption",
+        82 => "document frame",
         83 => "heading",
+        85 => "section",
         88 => "link",
+        90 => "table row",
         91 => "tree item",
+        95 => "document web",
+        116 => "static",
         130 => "switch",
         other => return format!("role#{other}"),
     };
@@ -687,8 +722,55 @@ async fn get_extents(
     Some(Rect::new(x, y, w as u32, h as u32))
 }
 
-/// `org.a11y.atspi.Text.GetText(0, end)` (chars), `None` if the interface is missing.
+/// `org.a11y.atspi.Text.CharacterCount`, `None` if the interface is missing.
+async fn get_char_count(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<i32> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.a11y.atspi.Text", "CharacterCount"),
+        )
+        .await
+        .ok()?;
+    let val: OwnedValue = reply.body().deserialize().ok()?;
+    i32::try_from(val).ok()
+}
+
+/// Clamp a requested prefix length to the real character count: Gecko answers `GetText(0, end)`
+/// with an empty string when `end > CharacterCount`, so never ask for more than exists.
+fn clamp_text_end(count: i32, limit: i32) -> i32 {
+    limit.clamp(0, count.max(0))
+}
+
+/// First `limit` characters of the `Text` interface (`None` if the interface is missing).
 async fn get_text_prefix(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    path: &str,
+    limit: i32,
+) -> Option<String> {
+    let count = get_char_count(conn, bus_name, path).await?;
+    let end = clamp_text_end(count, limit);
+    if end == 0 {
+        return Some(String::new());
+    }
+    call_get_text(conn, bus_name, path, end).await
+}
+
+/// Whole `Text` content in one call (`end = -1`), cleaned of object-replacement characters.
+async fn get_text_all(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
+    let t = call_get_text(conn, bus_name, path, -1).await?;
+    Some(strip_object_chars(&t))
+}
+
+/// Drop U+FFFC (embedded-object placeholders that Gecko leaves in container text).
+fn strip_object_chars(s: &str) -> String {
+    s.chars().filter(|&c| c != '\u{fffc}').collect()
+}
+
+async fn call_get_text(
     conn: &zbus::Connection,
     bus_name: &str,
     path: &str,
@@ -791,14 +873,96 @@ fn is_potentially_actionable_role(role: &str) -> bool {
             | "switch"
             | "text"
             | "heading"
+            | "table row"
+            | "table cell"
+            | "label"
+            | "static"
+            | "paragraph"
+            | "section"
+            | "caption"
     )
 }
 
+/// Named-only roles: static text is kept only when it has (or was given) a name.
 fn is_actionable_role(role: &str, name: &str) -> bool {
-    match role {
-        "text" | "heading" => !name.trim().is_empty(),
-        other => is_potentially_actionable_role(other),
+    if element_map::is_text_role(role) {
+        !name.trim().is_empty()
+    } else {
+        is_potentially_actionable_role(role)
     }
+}
+
+/// Text-bearing roles whose Text interface is read when the accessible name is empty
+/// (sections are excluded: they are mostly layout wrappers whose text is their children's).
+fn reads_text_as_name(role: &str) -> bool {
+    matches!(
+        role,
+        "label" | "static" | "paragraph" | "caption" | "heading" | "text"
+    )
+}
+
+/// Subtrees to skip before fetching anything else. Hidden/defunct nodes are pruned. Gecko only sets
+/// `STATE_SHOWING` on tab content (the active tab's `internal frame`/`document web`; background tabs
+/// are VISIBLE but not SHOWING), so `lenient_showing` requires VISIBLE alone except for those
+/// content containers, which still need SHOWING so hidden tabs are skipped. For other toolkits,
+/// document containers are never pruned for lacking SHOWING.
+fn should_prune(role: &str, states: &[u32], depth: usize, lenient_showing: bool) -> bool {
+    let is_container_root =
+        depth <= 1 || matches!(role, "application" | "frame" | "dialog" | "window");
+    if is_container_root || states.is_empty() {
+        return false;
+    }
+    if !has_state(states, STATE_VISIBLE) {
+        return true;
+    }
+    let is_content_container = matches!(
+        role,
+        "document web" | "document frame" | "internal frame" | "embedded component"
+    );
+    let lenient = if lenient_showing {
+        !is_content_container
+    } else {
+        is_content_container
+    };
+    !lenient && !has_state(states, STATE_SHOWING)
+}
+
+/// Toolkits that don't maintain `STATE_SHOWING` (Firefox/Gecko).
+fn toolkit_omits_showing(toolkit: &str) -> bool {
+    let t = toolkit.to_ascii_lowercase();
+    t.contains("gecko") || t.contains("mozilla")
+}
+
+/// `ToolkitName` of each start node's application (empty if unreadable), concurrently.
+async fn futures_toolkits(conn: &zbus::Connection, nodes: &[NodeRef]) -> Vec<String> {
+    let mut set = JoinSet::new();
+    for (slot, node) in nodes.iter().enumerate() {
+        let conn = conn.clone();
+        let (bus, path) = (node.bus_name.clone(), node.path.clone());
+        set.spawn(async move { (slot, get_toolkit_name(&conn, &bus, path.as_str()).await) });
+    }
+    let mut out = vec![String::new(); nodes.len()];
+    while let Some(Ok((slot, name))) = set.join_next().await {
+        out[slot] = name;
+    }
+    out
+}
+
+async fn get_toolkit_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> String {
+    let call = conn.call_method(
+        Some(bus_name),
+        path,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.a11y.atspi.Application", "ToolkitName"),
+    );
+    let Ok(Ok(reply)) = tokio::time::timeout(NODE_CALL_TIMEOUT, call).await else {
+        return String::new();
+    };
+    let Ok(val) = reply.body().deserialize::<OwnedValue>() else {
+        return String::new();
+    };
+    String::try_from(val).unwrap_or_default()
 }
 
 /// Convert window-relative AT-SPI2 extents (`ATSPI_COORD_TYPE_WINDOW`) into logical
@@ -882,6 +1046,67 @@ mod tests {
         assert_eq!(role_name_from_id(61), "text"); // GTK4 GetRoleName says "text box"
         assert_eq!(role_name_from_id(43), "push button");
         assert_eq!(role_name_from_id(9999), "role#9999");
+    }
+
+    #[test]
+    fn maps_table_document_and_text_roles() {
+        for (id, name) in [
+            (55, "table"),
+            (56, "table cell"),
+            (90, "table row"),
+            (66, "tree table"),
+            (28, "internal frame"),
+            (78, "embedded component"),
+            (95, "document web"),
+            (73, "paragraph"),
+            (116, "static"),
+            (85, "section"),
+            (81, "caption"),
+            (29, "label"),
+        ] {
+            assert_eq!(role_name_from_id(id), name);
+        }
+        assert!(is_actionable_role("table row", ""));
+        assert!(is_actionable_role("table cell", ""));
+        assert!(is_actionable_role("label", "Hi"));
+        assert!(!is_actionable_role("label", "  "));
+        assert!(!is_actionable_role("paragraph", ""));
+        assert!(!is_actionable_role("section", ""));
+        assert!(reads_text_as_name("paragraph") && !reads_text_as_name("section"));
+    }
+
+    #[test]
+    fn prune_is_lenient_for_gecko_and_documents() {
+        let vis = vec![1u32 << STATE_VISIBLE, 0];
+        let both = vec![(1u32 << STATE_VISIBLE) | (1u32 << STATE_SHOWING), 0];
+        let none = vec![0u32, 0];
+        // GTK-style: VISIBLE without SHOWING is hidden (inactive notebook page).
+        assert!(should_prune("push button", &vis, 5, false));
+        assert!(!should_prune("push button", &both, 5, false));
+        // Gecko: VISIBLE alone is enough, but invisible is still pruned.
+        assert!(!should_prune("push button", &vis, 5, true));
+        assert!(should_prune("push button", &none, 5, true));
+        // Document containers are never dropped for lacking SHOWING.
+        assert!(!should_prune("document web", &vis, 5, false));
+        // Gecko: background tabs are VISIBLE but not SHOWING; the active tab is both.
+        assert!(should_prune("document web", &vis, 5, true));
+        assert!(should_prune("internal frame", &vis, 4, true));
+        assert!(!should_prune("internal frame", &both, 4, true));
+        // Shallow/container roots and failed state reads are never pruned.
+        assert!(!should_prune("panel", &none, 1, false));
+        assert!(!should_prune("frame", &none, 7, false));
+        assert!(!should_prune("push button", &[], 7, false));
+        assert!(toolkit_omits_showing("Gecko") && !toolkit_omits_showing("GTK"));
+    }
+
+    #[test]
+    fn clamps_text_ranges_to_character_count() {
+        assert_eq!(clamp_text_end(5, 41), 5); // short value: never ask past the end
+        assert_eq!(clamp_text_end(100, 41), 41);
+        assert_eq!(clamp_text_end(41, 41), 41);
+        assert_eq!(clamp_text_end(0, 41), 0);
+        assert_eq!(clamp_text_end(-3, 41), 0);
+        assert_eq!(strip_object_chars("a\u{fffc} b\u{fffc}"), "a b");
     }
 
     #[test]

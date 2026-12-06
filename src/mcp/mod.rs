@@ -26,7 +26,7 @@ use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
 use crate::input::uinput::{UinputDriver, is_direct_typeable};
-use crate::types::Rect;
+use crate::types::{Rect, WindowInfo};
 use crate::vision::som;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -166,6 +166,107 @@ fn settle_ms(args: &Value) -> u64 {
         .min(5000)
 }
 
+/// Human label for the activity target: the class of the window `spec` names (id, `class:`
+/// selector, or class/title substring), else of the focused window; falls back to `spec` itself.
+fn target_label(windows: &[WindowInfo], spec: Option<&str>) -> String {
+    let Some(spec) = spec else {
+        return windows
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.class.clone())
+            .unwrap_or_default();
+    };
+    let lower = spec.to_ascii_lowercase();
+    let found = windows_for_selector(windows, spec)
+        .into_iter()
+        .next()
+        .or_else(|| {
+            windows.iter().find(|w| {
+                w.id == spec
+                    || w.class.to_ascii_lowercase().contains(&lower)
+                    || w.title.to_ascii_lowercase().contains(&lower)
+            })
+        });
+    found.map_or_else(|| spec.to_string(), |w| w.class.clone())
+}
+
+fn allowed_list(allowed: &[String]) -> String {
+    allowed.join(",")
+}
+
+/// Why input is refused: the focused window is missing or not on an allowed workspace.
+fn input_block_reason(allowed: &[String], windows: &[WindowInfo]) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    match windows.iter().find(|w| w.focused) {
+        None => Some(format!(
+            "Input blocked: no focused window (allowed workspaces: {})",
+            allowed_list(allowed)
+        )),
+        Some(w) if allowed.contains(&w.workspace) => None,
+        Some(w) => Some(format!(
+            "Input blocked: focused window {} is on workspace {} (allowed: {})",
+            w.class,
+            w.workspace,
+            allowed_list(allowed)
+        )),
+    }
+}
+
+/// Windows a `desktop_focus` selector refers to: a bare address, or `address:`/`class:`/
+/// `title:`/`pid:` selectors (class/title match case-insensitively as substrings).
+fn windows_for_selector<'a>(windows: &'a [WindowInfo], spec: &str) -> Vec<&'a WindowInfo> {
+    let spec = spec.trim();
+    let (kind, val) = spec.split_once(':').unwrap_or(("address", spec));
+    let val_l = val.to_ascii_lowercase();
+    windows
+        .iter()
+        .filter(|w| match kind {
+            "address" => w.id == val,
+            "class" => w.class.to_ascii_lowercase().contains(&val_l),
+            "title" => w.title.to_ascii_lowercase().contains(&val_l),
+            "pid" => w.pid.is_some_and(|p| p.to_string() == val),
+            _ => false,
+        })
+        .collect()
+}
+
+/// Why `desktop_focus` is refused: no window matches, or one matched window is off-limits.
+fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let matched = windows_for_selector(windows, spec);
+    if matched.is_empty() {
+        return Some(format!(
+            "Focus blocked: no window matches `{spec}` (allowed workspaces: {})",
+            allowed_list(allowed)
+        ));
+    }
+    matched
+        .iter()
+        .find(|w| !allowed.contains(&w.workspace))
+        .map(|w| {
+            format!(
+                "Focus blocked: window {} is on workspace {} (allowed: {})",
+                w.class,
+                w.workspace,
+                allowed_list(allowed)
+            )
+        })
+}
+
+const DEFAULT_STEP_DELAY_MS: u64 = 60;
+
+/// Pause between `desktop_batch` actions so slow toolkits (Swing) can process each one.
+fn step_delay_ms(args: &Value) -> u64 {
+    args.get("step_delay_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_STEP_DELAY_MS)
+        .min(2000)
+}
+
 /// Append `extra` to the first text block of `content`.
 fn append_text(content: &mut Vec<Value>, extra: &str) {
     if let Some(Value::String(t)) = content.first_mut().and_then(|c| c.get_mut("text")) {
@@ -180,7 +281,26 @@ fn append_text(content: &mut Vec<Value>, extra: &str) {
 struct PrevView {
     window_key: String,
     view_key: String,
+    /// Effective modal/root scope of that view (`View::scope_note`), empty when unscoped.
+    scope_key: String,
     lines: Vec<Line>,
+}
+
+/// Baseline lines for a diff and whether the effective scope changed since the last snapshot
+/// (a scope change, e.g. a modal closing, must print a full view instead of a giant diff).
+fn diff_baseline<'a>(
+    prev: Option<&'a PrevView>,
+    window_key: &str,
+    view_key: &str,
+    scope_key: &str,
+) -> (Option<&'a [Line]>, bool) {
+    let Some(p) = prev.filter(|p| p.window_key == window_key && p.view_key == view_key) else {
+        return (None, false);
+    };
+    if p.scope_key != scope_key {
+        return (None, true);
+    }
+    (Some(p.lines.as_slice()), false)
 }
 
 /// Stateful MCP server holding persistent compositor, AT-SPI2, `/dev/uinput`,
@@ -197,6 +317,9 @@ pub struct McpServer {
     last_window_arg: Option<String>,
     last_shot: Option<ShotTransform>,
     read_only: bool,
+    /// When non-empty, mutating tools only run while the focused window is on one of these
+    /// workspaces (and `desktop_focus` may only target windows on them).
+    allowed_workspaces: Vec<String>,
     activity: ActivityTracker,
 }
 
@@ -229,8 +352,18 @@ impl McpServer {
             last_window_arg: None,
             last_shot: None,
             read_only,
+            allowed_workspaces: Vec::new(),
             activity: ActivityTracker::new(state_dir, read_only, false, false),
         }
+    }
+
+    /// Restrict input to windows on these workspaces (`serve --allow-workspace`). Empty = off.
+    pub fn set_allowed_workspaces(&mut self, workspaces: Vec<String>) {
+        self.allowed_workspaces = workspaces
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
     }
 
     /// Publish `state-<pid>.json` so the overlay / `status` can see this process, optionally
@@ -403,16 +536,10 @@ impl McpServer {
     /// Best-effort label for what the agent is acting on: the `window_id` argument if given,
     /// else the class of the focused window.
     async fn activity_target(&self, args: &Value) -> String {
-        if let Some(w) = args.get("window_id").and_then(Value::as_str) {
-            return w.to_string();
-        }
+        let spec = args.get("window_id").and_then(Value::as_str);
         match self.backend.list_windows().await {
-            Ok(ws) => ws
-                .into_iter()
-                .find(|w| w.focused)
-                .map(|w| w.class)
-                .unwrap_or_default(),
-            Err(_) => String::new(),
+            Ok(ws) => target_label(&ws, spec),
+            Err(_) => spec.unwrap_or_default().to_string(),
         }
     }
 
@@ -439,6 +566,10 @@ impl McpServer {
 
     /// Run one tool without any post-action observation.
     async fn exec_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+        if is_mutating_tool(name) && !self.allowed_workspaces.is_empty() {
+            self.require_writable(name)?;
+            self.check_workspace(name, args).await?;
+        }
         match name {
             "desktop_list_windows" => self.tool_list_windows().await,
             "desktop_snapshot" => self.tool_snapshot(args).await,
@@ -513,9 +644,13 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("diff")
             .to_string();
+        let step_delay = step_delay_ms(args);
         let mut report = String::new();
         let mut failure: Option<String> = None;
         for (i, action) in actions.iter().enumerate() {
+            if i > 0 && step_delay > 0 {
+                tokio::time::sleep(Duration::from_millis(step_delay)).await;
+            }
             let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
             let mut a = action.get("args").cloned().unwrap_or_else(|| json!({}));
             if let Some(obj) = a.as_object_mut() {
@@ -550,6 +685,22 @@ impl McpServer {
         match failure {
             Some(msg) => bail!("{msg}\n{report}"),
             None => Ok(vec![json!({ "type": "text", "text": report })]),
+        }
+    }
+
+    /// Enforce `--allow-workspace`: input needs the focused window on an allowed workspace;
+    /// `desktop_focus` needs every window its selector matches on an allowed workspace.
+    async fn check_workspace(&self, tool: &str, args: &Value) -> Result<()> {
+        let windows = self.backend.list_windows().await?;
+        let reason = if tool == "desktop_focus" {
+            let spec = args.get("window_id").and_then(Value::as_str).unwrap_or("");
+            focus_block_reason(&self.allowed_workspaces, &windows, spec)
+        } else {
+            input_block_reason(&self.allowed_workspaces, &windows)
+        };
+        match reason {
+            Some(r) => bail!("{r}"),
+            None => Ok(()),
         }
     }
 
@@ -863,14 +1014,17 @@ impl McpServer {
         let lines = view.lines;
         let window_key = self.window_key.clone().unwrap_or_default();
         let view_key = format!("{opts:?}");
-        let prev_ok = self
-            .prev_view
-            .as_ref()
-            .filter(|p| p.window_key == window_key && p.view_key == view_key);
-        let list = render_snapshot(mode, prev_ok.map(|p| p.lines.as_slice()), &lines, verbose);
+        let scope_key = view.scope_note.clone().unwrap_or_default();
+        let (baseline, scope_changed) =
+            diff_baseline(self.prev_view.as_ref(), &window_key, &view_key, &scope_key);
+        let mut list = render_snapshot(mode, baseline, &lines, verbose);
+        if scope_changed {
+            list.insert_str(0, "(scope changed: full view)\n");
+        }
         self.prev_view = Some(PrevView {
             window_key,
             view_key,
+            scope_key,
             lines,
         });
         let more = if omitted > 0 {
@@ -1554,6 +1708,191 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .to_string()
+    }
+
+    fn win(id: &str, class: &str, ws: &str, focused: bool) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            class: class.into(),
+            title: format!("{class} title"),
+            workspace: ws.into(),
+            rect: Rect::new(0, 0, 100, 100),
+            focused,
+            pid: Some(7),
+        }
+    }
+
+    #[test]
+    fn workspace_guard_decisions() {
+        let allowed = vec!["9".to_string()];
+        let ws = vec![
+            win("0xa", "kitty", "1", true),
+            win("0xb", "calc", "9", false),
+        ];
+        assert_eq!(
+            input_block_reason(&allowed, &ws).unwrap(),
+            "Input blocked: focused window kitty is on workspace 1 (allowed: 9)"
+        );
+        let ws9 = vec![
+            win("0xa", "kitty", "1", false),
+            win("0xb", "calc", "9", true),
+        ];
+        assert!(input_block_reason(&allowed, &ws9).is_none());
+        assert!(input_block_reason(&[], &ws).is_none());
+        assert!(
+            input_block_reason(&allowed, &[win("0xa", "k", "9", false)])
+                .unwrap()
+                .contains("no focused window")
+        );
+        // Focus: by address, by class selector, unknown selector.
+        assert!(focus_block_reason(&allowed, &ws, "0xb").is_none());
+        assert!(focus_block_reason(&allowed, &ws, "class:calc").is_none());
+        assert!(
+            focus_block_reason(&allowed, &ws, "0xa")
+                .unwrap()
+                .contains("workspace 1 (allowed: 9)")
+        );
+        assert!(
+            focus_block_reason(&allowed, &ws, "nope")
+                .unwrap()
+                .contains("no window matches")
+        );
+    }
+
+    struct WsBackend(Vec<WindowInfo>);
+
+    #[async_trait::async_trait]
+    impl CompositorBackend for WsBackend {
+        fn name(&self) -> &'static str {
+            "ws"
+        }
+        async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+            Ok(self.0.clone())
+        }
+        async fn focus_window(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbaImage> {
+            Ok(RgbaImage::new(1, 1))
+        }
+        async fn desktop_bounds(&self) -> Result<Rect> {
+            Ok(Rect::new(0, 0, 1920, 1080))
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_workspace_blocks_input_focus_and_batch_but_not_reads() {
+        let windows = vec![
+            win("0xa", "kitty", "1", true),
+            win("0xb", "calc", "9", false),
+        ];
+        let mut srv = McpServer::with_backend(Box::new(WsBackend(windows)), false);
+        srv.set_allowed_workspaces(vec!["9".into()]);
+
+        // Focused window is on ws 1: every input tool is refused.
+        let r = call(
+            &mut srv,
+            "desktop_press",
+            json!({ "x": 1, "y": 1, "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(
+            text_of(&r)
+                .contains("Input blocked: focused window kitty is on workspace 1 (allowed: 9)"),
+            "{}",
+            text_of(&r)
+        );
+        // Focusing a ws-9 window is allowed (the way back); a ws-1 window is refused.
+        let r = call(
+            &mut srv,
+            "desktop_focus",
+            json!({ "window_id": "0xb", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(text_of(&r), "Focused window 0xb");
+        let r = call(
+            &mut srv,
+            "desktop_focus",
+            json!({ "window_id": "0xa", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(text_of(&r).contains("Focus blocked"), "{}", text_of(&r));
+        // Batch checks before each action: the wait passes, the press is blocked.
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({
+                "observe": "none",
+                "step_delay_ms": 0,
+                "actions": [
+                    { "tool": "desktop_wait", "args": { "ms": 1 } },
+                    { "tool": "desktop_press", "args": { "x": 1, "y": 1 } }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(t.contains("action 2") && t.contains("Input blocked"), "{t}");
+        // Read-only tools are unaffected.
+        let r = call(&mut srv, "desktop_list_windows", json!({})).await;
+        assert!(r.get("isError").is_none());
+
+        // Focused window on an allowed workspace: the guard passes (stale id error instead).
+        let windows = vec![win("0xb", "calc", "9", true)];
+        let mut srv = McpServer::with_backend(Box::new(WsBackend(windows)), false);
+        srv.set_allowed_workspaces(vec!["9".into()]);
+        let r = call(
+            &mut srv,
+            "desktop_press",
+            json!({ "element_id": "e1", "observe": "none" }),
+        )
+        .await;
+        assert!(text_of(&r).contains("stale"), "{}", text_of(&r));
+    }
+
+    #[test]
+    fn target_label_resolves_window_ids_to_class() {
+        let ws = vec![
+            win("0x55563f", "firefox", "9", false),
+            win("0x2", "kitty", "1", true),
+        ];
+        assert_eq!(target_label(&ws, Some("0x55563f")), "firefox");
+        assert_eq!(target_label(&ws, Some("class:kitty")), "kitty");
+        assert_eq!(target_label(&ws, Some("fire")), "firefox");
+        assert_eq!(target_label(&ws, None), "kitty");
+        assert_eq!(target_label(&ws, Some("0xdead")), "0xdead");
+    }
+
+    #[test]
+    fn diff_baseline_resets_on_scope_change() {
+        let prev = PrevView {
+            window_key: "w".into(),
+            view_key: "v".into(),
+            scope_key: "scoped to modal dialog \"Save\"".into(),
+            lines: vec![("e1".into(), "btn OK".into())],
+        };
+        // Same scope: diff against the previous lines.
+        let (b, changed) = diff_baseline(Some(&prev), "w", "v", "scoped to modal dialog \"Save\"");
+        assert!(b.is_some() && !changed);
+        // Modal closed: no baseline, flagged as a scope change.
+        let (b, changed) = diff_baseline(Some(&prev), "w", "v", "");
+        assert!(b.is_none() && changed);
+        // Different window or view: plain full snapshot, no note.
+        let (b, changed) = diff_baseline(Some(&prev), "other", "v", "");
+        assert!(b.is_none() && !changed);
+        assert!(diff_baseline(None, "w", "v", "").0.is_none());
+    }
+
+    #[test]
+    fn step_delay_ms_defaults_and_clamps() {
+        assert_eq!(step_delay_ms(&json!({})), 60);
+        assert_eq!(step_delay_ms(&json!({ "step_delay_ms": 0 })), 0);
+        assert_eq!(step_delay_ms(&json!({ "step_delay_ms": 250 })), 250);
+        assert_eq!(step_delay_ms(&json!({ "step_delay_ms": 99999 })), 2000);
+        assert_eq!(step_delay_ms(&json!({ "step_delay_ms": -5 })), 60);
     }
 
     #[test]
