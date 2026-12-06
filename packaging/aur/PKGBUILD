@@ -1,0 +1,49 @@
+# Maintainer: mayaskara <https://github.com/Mayaskara25>
+pkgname=linux-desktop-mcp
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Computer-use MCP server for Linux/Wayland (AT-SPI2 accessibility trees + /dev/uinput input)"
+arch=('x86_64')
+url="https://github.com/Mayaskara25/linux-desktop-mcp"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'at-spi2-core')
+makedepends=('cargo')
+optdepends=(
+  'grim: Wayland screenshots (Hyprland / Sway)'
+  'wl-clipboard: Unicode typing and clipboard on Wayland'
+  'xclip: clipboard on X11'
+  'wmctrl: X11 window enumeration'
+  'xdotool: X11 window focus'
+  'scrot: X11 screenshots'
+)
+install=$pkgname.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # run `updpkgsums` once the v$pkgver tag is pushed
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 packaging/udev/70-linux-desktop-mcp.rules -t "$pkgdir/usr/lib/udev/rules.d/"
+  install -Dm644 packaging/modules-load.d/linux-desktop-mcp.conf -t "$pkgdir/usr/lib/modules-load.d/"
+}

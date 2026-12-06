@@ -1,0 +1,614 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use linux_desktop_mcp::a11y::{A11yClient, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
+use linux_desktop_mcp::backends::detect_backend;
+use linux_desktop_mcp::backends::hyprland::HyprlandBackend;
+use linux_desktop_mcp::doctor::run_doctor;
+use linux_desktop_mcp::input::MouseButton;
+use linux_desktop_mcp::input::clipboard;
+use linux_desktop_mcp::input::uinput::{UinputDriver, is_direct_typeable};
+use linux_desktop_mcp::mcp::{McpServer, call_unix_socket, default_socket_path};
+use linux_desktop_mcp::types::Rect;
+use linux_desktop_mcp::vision::som;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "linux-desktop-mcp",
+    version,
+    about = "Native Computer-Use MCP server for Linux & Wayland (AT-SPI2 + /dev/uinput)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Check /dev/uinput, AT-SPI2 D-Bus, compositor IPC, and helper tools
+    Doctor,
+
+    /// List open windows from the active compositor backend
+    Windows {
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Focus a window by its backend ID (e.g. 0x55563eb219f0 on Hyprland)
+    Focus {
+        /// Window identifier from `windows`
+        window_id: String,
+    },
+
+    /// Capture a screenshot via the active compositor backend
+    Screenshot {
+        /// Optional output PNG file path (if omitted, verifies capture and prints dimensions)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Optional capture region formatted as `x,y,width,height`
+        #[arg(short, long)]
+        region: Option<String>,
+    },
+
+    /// Move virtual cursor to (x, y) and click via /dev/uinput
+    TestClick {
+        x: i32,
+        y: i32,
+        #[arg(short, long, default_value = "left")]
+        button: MouseButton,
+    },
+
+    /// Type text via /dev/uinput (or wl-copy + Ctrl+V for Unicode / --clipboard)
+    TestType {
+        text: String,
+        #[arg(long)]
+        clipboard: bool,
+        #[arg(long, default_value_t = 4)]
+        delay_ms: u64,
+    },
+
+    /// Press a hotkey chord via /dev/uinput (e.g. `test-hotkey ctrl shift p`)
+    TestHotkey {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+
+    /// Inspect the live AT-SPI2 accessibility tree of the active (or target) window
+    /// and optionally save a Set-of-Mark annotated PNG
+    Inspect {
+        /// Optional window ID or class substring (defaults to currently focused window;
+        /// pass `all` to inspect all registered AT-SPI2 apps)
+        #[arg(short, long)]
+        window: Option<String>,
+
+        /// Optional output PNG path to save a Set-of-Mark annotated screenshot
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// Maximum interactive elements to return
+        #[arg(long, default_value_t = DEFAULT_MAX_ELEMENTS)]
+        max_elements: usize,
+
+        /// Maximum AT-SPI2 traversal depth
+        #[arg(long, default_value_t = DEFAULT_MAX_DEPTH)]
+        max_depth: usize,
+
+        /// Output JSON instead of compact Playwright-style text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run quantized warm-latency, footprint, AT-SPI2, SoM, and cursor-accuracy benchmarks
+    Bench {
+        /// Number of warm iterations per primitive
+        #[arg(short, long, default_value_t = 5)]
+        runs: usize,
+
+        /// Skip non-destructive /dev/uinput pointer accuracy test
+        #[arg(long)]
+        skip_pointer: bool,
+    },
+
+    /// Start the MCP server over stdio (or a local UNIX socket daemon with --socket)
+    Serve {
+        /// Disable all mutating input/focus tools (safe inspection mode)
+        #[arg(long)]
+        read_only: bool,
+
+        /// Listen on a UNIX domain socket instead of stdio (enables warm `<1 ms` CLI calls).
+        /// Pass `--socket` with no value to use `$XDG_RUNTIME_DIR/linux-desktop-mcp.sock`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "default")]
+        socket: Option<String>,
+    },
+
+    /// Send a fast JSON-RPC tool call to a running `serve --socket` daemon
+    Call {
+        /// Tool name (e.g. `desktop_list_windows`, `desktop_snapshot`, `desktop_press`)
+        tool: String,
+
+        /// JSON object of tool arguments (defaults to `{}`)
+        #[arg(default_value = "{}")]
+        args: String,
+
+        /// Optional custom UNIX socket path (defaults to `$XDG_RUNTIME_DIR/linux-desktop-mcp.sock`)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Commands::Doctor => {
+            let ok = run_doctor().await;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Windows { json } => {
+            let backend = detect_backend()?;
+            let windows = backend.list_windows().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&windows)?);
+            } else if windows.is_empty() {
+                println!("No mapped windows found (backend: {}).", backend.name());
+            } else {
+                for w in &windows {
+                    let focus_mark = if w.focused { "*" } else { " " };
+                    println!(
+                        "{focus_mark} {}  ws={:<4} {:>4},{:<4} {:>4}x{:<4}  [{:<18}] {}",
+                        w.id,
+                        w.workspace,
+                        w.rect.x,
+                        w.rect.y,
+                        w.rect.width,
+                        w.rect.height,
+                        w.class,
+                        w.title
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Focus { window_id } => {
+            let backend = detect_backend()?;
+            backend.focus_window(&window_id).await?;
+            println!("Focused window {window_id} via {} backend.", backend.name());
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Screenshot { output, region } => {
+            let backend = detect_backend()?;
+            let parsed_region = match region {
+                Some(spec) => Some(parse_region(&spec)?),
+                None => None,
+            };
+            let img = backend.capture_screen(parsed_region).await?;
+            let (w, h) = img.dimensions();
+            if let Some(path) = output {
+                img.save(&path)
+                    .with_context(|| format!("Failed to save screenshot to {}", path.display()))?;
+                println!("Saved {w}x{h} screenshot to {}", path.display());
+            } else {
+                println!(
+                    "Captured {w}x{h} RGBA frame via {} backend (pass --output <file.png> to save).",
+                    backend.name()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::TestClick { x, y, button } => {
+            let backend = detect_backend()?;
+            let bounds = backend.desktop_bounds().await?;
+            let mut driver = UinputDriver::new(bounds).await?;
+            driver.press(x, y, button).await?;
+            println!(
+                "Clicked {:?} at ({x}, {y}) within desktop bounds {:?}.",
+                button, bounds
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::TestType {
+            text,
+            clipboard: force_clipboard,
+            delay_ms,
+        } => {
+            let backend = detect_backend()?;
+            let bounds = backend.desktop_bounds().await?;
+            let mut driver = UinputDriver::new(bounds).await?;
+            let use_clipboard = force_clipboard || !is_direct_typeable(&text);
+            if use_clipboard {
+                clipboard::copy_text(&text).await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                driver
+                    .hotkey(&["ctrl".to_string(), "v".to_string()])
+                    .await?;
+                println!("Pasted {} bytes via clipboard + Ctrl+V.", text.len());
+            } else {
+                driver.type_ascii(&text, delay_ms).await?;
+                println!(
+                    "Typed {} ASCII chars via /dev/uinput.",
+                    text.chars().count()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::TestHotkey { keys } => {
+            let backend = detect_backend()?;
+            let bounds = backend.desktop_bounds().await?;
+            let mut driver = UinputDriver::new(bounds).await?;
+            driver.hotkey(&keys).await?;
+            println!("Sent hotkey chord: {}", keys.join("+"));
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Inspect {
+            window,
+            output,
+            max_elements,
+            max_depth,
+            json,
+        } => {
+            let backend = detect_backend()?;
+            let (windows, a11y) = tokio::join!(backend.list_windows(), A11yClient::connect());
+            let windows = windows?;
+            let a11y = a11y?;
+
+            let target_window = match window.as_deref() {
+                Some("all") => None,
+                Some(spec) => {
+                    let lower = spec.to_ascii_lowercase();
+                    let found = windows.iter().find(|w| {
+                        w.id == spec
+                            || w.class.to_ascii_lowercase().contains(&lower)
+                            || w.title.to_ascii_lowercase().contains(&lower)
+                    });
+                    if found.is_none() {
+                        bail!("No mapped window matched `{spec}`");
+                    }
+                    found
+                }
+                None => windows.iter().find(|w| w.focused),
+            };
+
+            let t0 = Instant::now();
+            let snap = a11y
+                .snapshot_window(target_window, max_elements, max_depth)
+                .await?;
+            let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(snap.elements.elements())?
+                );
+            } else {
+                let win_desc = match target_window {
+                    Some(w) => format!("[{}] {} ({})", w.class, w.title, w.id),
+                    None => "all registered AT-SPI2 apps".to_string(),
+                };
+                println!(
+                    "Window: {win_desc}\nAT-SPI2 app: {} | visited={} | elements={} | walk={walk_ms:.2}ms | ~{} tokens\n",
+                    snap.matched_app.as_deref().unwrap_or("(none)"),
+                    snap.visited_nodes,
+                    snap.elements.len(),
+                    snap.elements.estimated_tokens()
+                );
+                print!("{}", snap.elements.to_verbose_text());
+            }
+
+            if let Some(path) = output {
+                let mut img = backend.capture_screen(None).await?;
+                let t_som = Instant::now();
+                som::annotate_in_place(&mut img, snap.elements.elements());
+                let som_ms = t_som.elapsed().as_secs_f64() * 1000.0;
+                img.save(&path).with_context(|| {
+                    format!("Failed to save annotated PNG to {}", path.display())
+                })?;
+                eprintln!(
+                    "Saved Set-of-Mark annotated screenshot ({} elements, overlay={som_ms:.2}ms) to {}",
+                    snap.elements.len(),
+                    path.display()
+                );
+            }
+
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Bench { runs, skip_pointer } => {
+            run_bench(runs.max(1), skip_pointer).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Serve { read_only, socket } => {
+            let mut server = McpServer::new(read_only)?;
+            if let Some(sock_arg) = socket {
+                let path = if sock_arg == "default" {
+                    default_socket_path()
+                } else {
+                    PathBuf::from(sock_arg)
+                };
+                server.run_unix_socket(&path).await?;
+            } else {
+                server.run_stdio().await?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Call { tool, args, socket } => {
+            let path = socket.unwrap_or_else(default_socket_path);
+            let parsed_args: serde_json::Value =
+                serde_json::from_str(&args).context("Invalid JSON in `args`")?;
+            let resp = call_unix_socket(&path, &tool, parsed_args).await?;
+            if let Some(content) = resp
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for item in content {
+                    if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                            println!("{text}");
+                        }
+                    } else if item.get("type").and_then(|t| t.as_str()) == Some("image") {
+                        let mime = item
+                            .get("mimeType")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("image");
+                        let len = item
+                            .get("data")
+                            .and_then(|d| d.as_str())
+                            .map(|s| s.len())
+                            .unwrap_or(0);
+                        println!("[image: {mime}, {:.1} KB base64]", (len as f64) / 1024.0);
+                    }
+                }
+                if resp["result"].get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(ExitCode::FAILURE);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn run_bench(runs: usize, skip_pointer: bool) -> Result<()> {
+    let backend = detect_backend()?;
+    println!(
+        "linux-desktop-mcp bench (backend={}, runs={runs})\n",
+        backend.name()
+    );
+
+    // 1. Warm desktop_bounds() latency (1 unmeasured warmup)
+    let mut bounds = backend.desktop_bounds().await?;
+    let mut bounds_ms = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        bounds = backend.desktop_bounds().await?;
+        bounds_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    print_metric("desktop_bounds (warm)", &mut bounds_ms, "ms");
+
+    // 2. Warm list_windows() latency (1 unmeasured warmup)
+    let mut windows = backend.list_windows().await?;
+    let mut win_ms = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        windows = backend.list_windows().await?;
+        win_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    print_metric(
+        &format!("list_windows (warm, {} win)", windows.len()),
+        &mut win_ms,
+        "ms",
+    );
+
+    // 3. Warm full-screen capture_screen() latency (1 unmeasured warmup)
+    let mut last_img = backend.capture_screen(None).await?;
+    let mut cap_ms = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        last_img = backend.capture_screen(None).await?;
+        cap_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let dims = last_img.dimensions();
+    print_metric(
+        &format!("capture_screen ({}x{})", dims.0, dims.1),
+        &mut cap_ms,
+        "ms",
+    );
+
+    // 4. Live AT-SPI2 walk + in-place Set-of-Mark overlay latency
+    if let Ok(a11y) = A11yClient::connect().await {
+        // Pick an accessible window (prefer focused, else any window matching an AT-SPI2 app, else all)
+        let focused = windows.iter().find(|w| w.focused);
+        let probe = a11y
+            .snapshot_window(focused, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+            .await?;
+        let target = if !probe.elements.is_empty() {
+            focused
+        } else {
+            None
+        };
+
+        let mut a11y_ms = Vec::with_capacity(runs);
+        let mut som_us = Vec::with_capacity(runs);
+        let mut last_snap = probe;
+
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            last_snap = a11y
+                .snapshot_window(target, DEFAULT_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+                .await?;
+            a11y_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t_som = Instant::now();
+            som::annotate_in_place(&mut last_img, last_snap.elements.elements());
+            som_us.push(t_som.elapsed().as_secs_f64() * 1_000_000.0);
+        }
+
+        print_metric(
+            &format!(
+                "a11y_walk ({} els, {} visited)",
+                last_snap.elements.len(),
+                last_snap.visited_nodes
+            ),
+            &mut a11y_ms,
+            "ms",
+        );
+        print_metric("som_annotate (in-place)", &mut som_us, "us");
+        println!(
+            "  {:<34} {} bytes (~{} tokens)",
+            "snapshot_size (compact text)",
+            last_snap.elements.to_verbose_text().len(),
+            last_snap.elements.estimated_tokens()
+        );
+        let compact = last_snap.elements.to_compact_text(false);
+        println!(
+            "  {:<34} {} bytes (~{} tokens)",
+            "snapshot_size (new compact)",
+            compact.len(),
+            compact.len().div_ceil(4)
+        );
+    }
+
+    // 5. /dev/uinput init + warm move latency + pixel accuracy (5 points, non-destructive)
+    if !skip_pointer {
+        let t_init = Instant::now();
+        let mut driver = UinputDriver::new(bounds).await?;
+        let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  {:<34} {:>8.2} ms (includes 120ms udev settle)",
+            "uinput_init (one-time)", init_ms
+        );
+
+        let hypr = HyprlandBackend::from_env().ok();
+        let orig_pos = match &hypr {
+            Some(h) => h.cursor_pos().await.ok(),
+            None => None,
+        };
+
+        let targets = [
+            (
+                bounds.x + (bounds.width as i32) / 5,
+                bounds.y + (bounds.height as i32) / 5,
+            ),
+            (
+                bounds.x + (bounds.width as i32) / 2,
+                bounds.y + (bounds.height as i32) / 2,
+            ),
+            (
+                bounds.x + (bounds.width as i32) * 4 / 5,
+                bounds.y + (bounds.height as i32) / 4,
+            ),
+            (
+                bounds.x + (bounds.width as i32) / 3,
+                bounds.y + (bounds.height as i32) * 3 / 4,
+            ),
+            (
+                bounds.x + (bounds.width as i32) * 2 / 3,
+                bounds.y + (bounds.height as i32) * 2 / 3,
+            ),
+        ];
+
+        let mut move_us = Vec::with_capacity(targets.len());
+        let mut max_err_px = 0.0f64;
+        let mut sum_err_px = 0.0f64;
+        let mut measured_pts = 0usize;
+
+        for &(tx, ty) in &targets {
+            let t0 = Instant::now();
+            driver.move_to(tx, ty)?;
+            move_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+
+            if let Some(h) = &hypr {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if let Ok((ax, ay)) = h.cursor_pos().await {
+                    let dx = (ax - tx) as f64;
+                    let dy = (ay - ty) as f64;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    max_err_px = max_err_px.max(dist);
+                    sum_err_px += dist;
+                    measured_pts += 1;
+                }
+            }
+        }
+
+        if let Some((ox, oy)) = orig_pos {
+            let _ = driver.move_to(ox, oy);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        print_metric("uinput_move_to (warm)", &mut move_us, "us");
+        if measured_pts > 0 {
+            let mean_err = sum_err_px / (measured_pts as f64);
+            println!(
+                "  {:<34} mean={:.2} px  max={:.2} px  (across {measured_pts} points)",
+                "cursor_accuracy (Hyprland)", mean_err, max_err_px
+            );
+        }
+    }
+
+    // 6. Process footprint from /proc/self/status
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        let mut vm_hwm = None;
+        let mut threads = None;
+        for line in status.lines() {
+            if let Some(v) = line.strip_prefix("VmHWM:") {
+                vm_hwm = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("Threads:") {
+                threads = Some(v.trim().to_string());
+            }
+        }
+        println!(
+            "\nFootprint: peak_rss={}  threads={}",
+            vm_hwm.as_deref().unwrap_or("?"),
+            threads.as_deref().unwrap_or("?")
+        );
+    }
+
+    Ok(())
+}
+
+fn print_metric(label: &str, samples: &mut [f64], unit: &str) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let min = samples[0];
+    let p50 = samples[samples.len() / 2];
+    let max = samples[samples.len() - 1];
+    println!(
+        "  {:<34} min={:>7.2} {unit}  p50={:>7.2} {unit}  max={:>7.2} {unit}",
+        label, min, p50, max
+    );
+}
+
+fn parse_region(spec: &str) -> Result<Rect> {
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() != 4 {
+        bail!("Invalid region `{spec}`: expected `x,y,width,height`");
+    }
+    let x: i32 = parts[0].trim().parse().context("Invalid region x")?;
+    let y: i32 = parts[1].trim().parse().context("Invalid region y")?;
+    let width: u32 = parts[2].trim().parse().context("Invalid region width")?;
+    let height: u32 = parts[3].trim().parse().context("Invalid region height")?;
+    let rect = Rect::new(x, y, width, height);
+    if !rect.is_non_empty() {
+        bail!("Region width and height must both be > 0");
+    }
+    Ok(rect)
+}

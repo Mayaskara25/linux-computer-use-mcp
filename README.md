@@ -1,0 +1,96 @@
+# linux-desktop-mcp
+
+> Native Computer-Use **MCP server & warm UNIX-socket CLI daemon** for Linux & Wayland (Hyprland, Sway, GNOME, KDE, X11) written in **Rust** — using live **AT-SPI2** accessibility trees + direct **`/dev/uinput`** virtual input, built for **Claude Code**, **Codex**, and **Antigravity**.
+
+## Supported Desktops
+
+| Desktop / Compositor | Status | Screen Capture | Window List & Focus | Input (`/dev/uinput`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hyprland (Wayland)** | ✅ Ready | `grim` (direct P6 PPM) | Direct `.socket.sock` IPC | ✅ Exact `0.00 px` error |
+| **Sway / wlroots** | 🧪 Untested | `grim` (direct P6 PPM) | `swaymsg` JSON IPC | ✅ Direct `/dev/uinput` |
+| **X11 / Headless Xvfb** | 🧪 Untested | `import` / `scrot` | `wmctrl` + `xdotool` | ✅ Direct `/dev/uinput` |
+| **GNOME (Mutter) & KDE (KWin)** | 🚧 Portal | `xdg-desktop-portal` (`zbus`) | ❌ Not yet — PRs welcome (`CONTRIBUTING.md`) | ✅ Direct `/dev/uinput` |
+
+## Install
+
+**Arch Linux (AUR):** `yay -S linux-desktop-mcp` (or `paru -S linux-desktop-mcp`), then `sudo usermod -aG input $USER` and log out/in.
+
+**From source:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
+
+## Quick Start (< 60 Seconds)
+
+```bash
+cargo build --release
+./target/release/linux-desktop-mcp doctor
+```
+
+If `/dev/uinput` needs permission, `doctor` prints the exact one-time `udev` rule + `usermod -aG input $USER` commands (zero `sudo` at runtime).
+
+### MCP Client Config (Antigravity / Claude Code / Codex)
+
+```json
+{
+  "mcpServers": {
+    "linux-desktop": {
+      "command": "/path/to/linux-desktop-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+*(Pass `"--read-only"` in `args` to allow inspection/snapshots while blocking all clicks and keystrokes.)*
+
+### Warm UNIX-Socket Daemon Mode (For Bash/CLI-First Agents)
+
+Agents that prefer chaining CLI commands with `&&` can run a persistent local daemon so every CLI call reuses warm Hyprland, AT-SPI2, `/dev/uinput`, and `ElementMap` state (`< 1 ms` RTT, no `120 ms` `uinput` re-init):
+
+```bash
+linux-desktop-mcp serve --socket &
+linux-desktop-mcp call desktop_snapshot '{"include_screenshot": false}'
+linux-desktop-mcp call desktop_press '{"element_id": "e1"}'
+```
+
+### Chromium / Electron / Qt accessibility
+
+linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus when it first connects (`linux-desktop-mcp doctor` shows the current value). Apps that were already running, or toolkits that need an explicit opt-in, may still expose no tree:
+
+- Chromium / Electron: launch with `--force-renderer-accessibility` (or `ACCESSIBILITY_ENABLED=1`).
+- Qt: launch with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`.
+
+## MCP Tools
+
+| Tool | Behavior |
+| :--- | :--- |
+| `desktop_snapshot` | Compact element list with stable IDs (`e17 btn Save`, `e18 in "Search" =hello *`, `e19 chk Wrap ✓ !dis`). IDs survive UI changes within a window. `mode`: `auto` (default; diffs after the first full snapshot) / `full` / `diff`; `root`, `filter {role,name}`, `interactive_only`, `denoise`, `scope: "window"` (open modal dialogs are scoped to by default); `max_tokens` (default 1500, priority-ordered), `max_elements`; `coords` (`@x,y,wxh`, implied by `include_screenshot`), `text_format: "verbose"` for the legacy format; optional Set-of-Mark screenshot (`max_width`, `format`: `jpeg`/`png`, `quality`) |
+| `desktop_get_text` | Full name, Text-interface content and Value of `element_id` (`max_chars`, default 2000); snapshot names are cut to 40 chars |
+| `desktop_list_windows` / `desktop_focus` | Window enumeration and focus control |
+| `desktop_press` / `desktop_double_click` / `desktop_long_press` | Click by `element_id` or `(x, y)` with `left`/`right`/`middle` |
+| `desktop_drag` / `desktop_scroll` | Smooth interpolated dragging and wheel scrolling |
+| `desktop_type` / `desktop_hotkey` | US keycodes via `/dev/uinput` + automatic `wl-copy`/`xclip` + `Ctrl+V` Unicode fallback |
+| `desktop_batch` | Up to 20 `{tool, args}` actions in order (stops at the first error and reports its index), then one observation |
+| `desktop_wait` | Settle delay for UI transitions |
+
+Every mutating tool (`desktop_press`, `double_click`, `long_press`, `drag`, `scroll`, `type`, `hotkey`, `focus`) and `desktop_batch` accepts `observe` (`none` / `diff` (default) / `full`) and `settle_ms` (default 150, 0-5000) and appends the resulting snapshot to its result, so no separate snapshot call is needed after an action.
+
+## Quantized Performance ([BENCHMARKS.md](BENCHMARKS.md))
+
+Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
+- **Stripped release binary:** ~3.4 MB (single static-ish Rust binary, zero Python/GI deps)
+- **Hyprland IPC (`list_windows` / `desktop_bounds`):** `0.08–0.10 ms` warm (`0.33 ms` over MCP stdio)
+- **AT-SPI2 text snapshot over MCP stdio:** `0.63 ms` warm
+- **Virtual pointer move (`/dev/uinput`):** `10.3 µs` warm, **`0.00 px` mean & max error** verified against Hyprland `cursorpos`
+
+## Security & Safety
+
+- No root daemon required: only standard `input` group access to `/dev/uinput`.
+- `--read-only` flag blocks all mutating input and focus tools for safe testing.
+- All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
+
+## Project Docs
+
+- **[BENCHMARKS.md](BENCHMARKS.md)** — Quantized latency, accuracy, payload, and footprint ledger across phases.
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — Add a new compositor backend in ~60 lines.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
