@@ -13,9 +13,21 @@
 
 ## Install
 
-**Arch Linux (AUR):** `yay -S linux-desktop-mcp` (or `paru -S linux-desktop-mcp`), then `sudo usermod -aG input $USER` and log out/in.
+**Prebuilt binary (x86_64):**
+```bash
+curl -L https://github.com/Mayaskara25/linux-desktop-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+install -Dm755 linux-desktop-mcp ~/.local/bin/linux-desktop-mcp
+```
+
+**Arch Linux:** the AUR package is coming soon (AUR sign-ups are currently paused). Until then, build the same package from this repo:
+```bash
+git clone https://github.com/Mayaskara25/linux-desktop-mcp && cd linux-desktop-mcp/packaging/aur
+makepkg -si
+```
 
 **From source:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
+
+Then give yourself `/dev/uinput` access (one-time): `sudo usermod -aG input $USER`, log out/in, and run `linux-desktop-mcp doctor`.
 
 ## Quick Start (< 60 Seconds)
 

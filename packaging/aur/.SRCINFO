@@ -1,0 +1,22 @@
+pkgbase = linux-desktop-mcp
+	pkgdesc = Computer-use MCP server for Linux/Wayland (AT-SPI2 accessibility trees + /dev/uinput input)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Mayaskara25/linux-desktop-mcp
+	install = linux-desktop-mcp.install
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	depends = at-spi2-core
+	optdepends = grim: Wayland screenshots (Hyprland / Sway)
+	optdepends = wl-clipboard: Unicode typing and clipboard on Wayland
+	optdepends = xclip: clipboard on X11
+	optdepends = wmctrl: X11 window enumeration
+	optdepends = xdotool: X11 window focus
+	optdepends = scrot: X11 screenshots
+	source = linux-desktop-mcp-0.1.0.tar.gz::https://github.com/Mayaskara25/linux-desktop-mcp/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = 78b6a96eba12458c3bf7c6e3602f9ed5f7128d1ae3508b0f41f79644f018ccd7
+
+pkgname = linux-desktop-mcp
