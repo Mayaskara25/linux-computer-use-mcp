@@ -172,6 +172,7 @@ bindsym $mod+Shift+Escape exec linux-desktop-mcp stop
 
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Quantized latency, accuracy, payload, and footprint ledger across phases.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Add a new compositor backend in ~60 lines.
+- **[docs/TESTING.md](docs/TESTING.md)** — Live test plan: app matrix, test cases, results template and a copy-paste agent prompt.
 
 ## License
 
