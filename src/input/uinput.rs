@@ -26,7 +26,20 @@ pub struct UinputDriver {
     bounds: Rect,
     /// When set, the panic-stop file in this directory aborts long-running input.
     stop_dir: Option<PathBuf>,
+    /// Last logical position we moved the pointer to (`None` until the first move).
+    last_pos: Option<(i32, i32)>,
 }
+
+/// Intermediate motion steps when gliding to a click target, so toolkits see a real
+/// pointer-enter/motion sequence instead of a teleport (GTK4 hover-only buttons, Swing).
+const GLIDE_STEPS: u32 = 4;
+const GLIDE_STEP_MS: u64 = 4;
+/// Pause after arriving before pressing, so hover state (enter/prelight) is registered.
+const HOVER_SETTLE_MS: u64 = 30;
+/// Delay between individual scroll-wheel notches.
+const SCROLL_NOTCH_MS: u64 = 6;
+/// Upper bound on notches per scroll call (keeps one call from scrolling forever).
+const MAX_SCROLL_NOTCHES: i32 = 60;
 
 impl UinputDriver {
     /// Create and register persistent virtual pointer and keyboard devices for `bounds`.
@@ -88,6 +101,7 @@ impl UinputDriver {
             keyboard,
             bounds,
             stop_dir: None,
+            last_pos: None,
         })
     }
 
@@ -122,24 +136,44 @@ impl UinputDriver {
         ];
         self.pointer
             .emit(&events)
-            .context("Failed to emit pointer move events")
+            .context("Failed to emit pointer move events")?;
+        self.last_pos = Some((x, y));
+        Ok(())
     }
 
-    /// Move to `(x, y)` and click the specified mouse button.
-    pub async fn press(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
-        self.move_to(x, y)?;
+    /// Glide to `(x, y)` like a real mouse and let hover settle:
+    /// a few interpolated motion events from the last position (or a 1 px nudge when the
+    /// pointer is already there, because the kernel drops unchanged ABS values and the
+    /// app would see no motion at all), then a short pause before any button press.
+    pub async fn approach(&mut self, x: i32, y: i32) -> Result<()> {
+        for (px, py) in glide_path(self.last_pos, (x, y), GLIDE_STEPS) {
+            self.move_to(px, py)?;
+            tokio::time::sleep(Duration::from_millis(GLIDE_STEP_MS)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(HOVER_SETTLE_MS)).await;
+        Ok(())
+    }
+
+    async fn click_here(&mut self, button: MouseButton) -> Result<()> {
         let key = button_to_key(button);
         self.emit_pointer_key(key, 1)?;
         tokio::time::sleep(Duration::from_millis(12)).await;
         self.emit_pointer_key(key, 0)
     }
 
-    /// Move to `(x, y)` and double-click the specified mouse button.
+    /// Glide to `(x, y)` and click the specified mouse button.
+    pub async fn press(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+        self.approach(x, y).await?;
+        self.click_here(button).await
+    }
+
+    /// Glide to `(x, y)` and double-click (no motion between the two clicks).
     pub async fn double_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
-        self.press(x, y, button).await?;
+        self.approach(x, y).await?;
+        self.click_here(button).await?;
         tokio::time::sleep(Duration::from_millis(45)).await;
         self.check_stop()?;
-        self.press(x, y, button).await
+        self.click_here(button).await
     }
 
     /// Move to `(x, y)`, hold the mouse button down for `duration_ms`, and release.
@@ -150,7 +184,7 @@ impl UinputDriver {
         button: MouseButton,
         duration_ms: u64,
     ) -> Result<()> {
-        self.move_to(x, y)?;
+        self.approach(x, y).await?;
         let key = button_to_key(button);
         self.emit_pointer_key(key, 1)?;
         tokio::time::sleep(Duration::from_millis(duration_ms)).await;
@@ -161,9 +195,10 @@ impl UinputDriver {
     /// Releases `BTN_LEFT` even if an intermediate move fails.
     pub async fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, steps: u32) -> Result<()> {
         let steps = steps.max(1);
-        self.move_to(x1, y1)?;
+        self.approach(x1, y1).await?;
         self.emit_pointer_key(Key::BTN_LEFT, 1)?;
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Give toolkits (e.g. Swing/Logisim) time to register the press before motion.
+        tokio::time::sleep(Duration::from_millis(40)).await;
 
         let mut step_err = None;
         for i in 1..=steps {
@@ -180,6 +215,10 @@ impl UinputDriver {
             }
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
+        if step_err.is_none() {
+            // Hover over the drop target briefly so it can accept the drop.
+            tokio::time::sleep(Duration::from_millis(HOVER_SETTLE_MS)).await;
+        }
 
         let release_res = self.emit_pointer_key(Key::BTN_LEFT, 0);
         if let Some(err) = step_err {
@@ -188,32 +227,38 @@ impl UinputDriver {
         release_res
     }
 
-    /// Optionally move to `(x, y)` and emit relative scroll wheel notches.
+    /// Optionally glide to `(x, y)`, then emit scroll-wheel notches **one at a time**
+    /// (a single event carrying e.g. -40 is clamped or ignored by some toolkits).
     /// Positive `dy` scrolls up; negative `dy` scrolls down.
     /// Positive `dx` scrolls right; negative `dx` scrolls left.
-    pub fn scroll(&mut self, pos: Option<(i32, i32)>, dx: i32, dy: i32) -> Result<()> {
+    pub async fn scroll(&mut self, pos: Option<(i32, i32)>, dx: i32, dy: i32) -> Result<()> {
         if let Some((x, y)) = pos {
-            self.move_to(x, y)?;
+            self.approach(x, y).await?;
         }
-        let mut events = Vec::with_capacity(2);
-        if dy != 0 {
-            events.push(InputEvent::new(
-                EventType::RELATIVE,
-                RelativeAxisType::REL_WHEEL.0,
-                dy,
-            ));
-        }
-        if dx != 0 {
-            events.push(InputEvent::new(
-                EventType::RELATIVE,
-                RelativeAxisType::REL_HWHEEL.0,
-                dx,
-            ));
-        }
-        if !events.is_empty() {
+        let dy = dy.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+        let dx = dx.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
+        let notches = dy.abs().max(dx.abs());
+        for i in 0..notches {
+            self.check_stop()?;
+            let mut events = Vec::with_capacity(2);
+            if i < dy.abs() {
+                events.push(InputEvent::new(
+                    EventType::RELATIVE,
+                    RelativeAxisType::REL_WHEEL.0,
+                    dy.signum(),
+                ));
+            }
+            if i < dx.abs() {
+                events.push(InputEvent::new(
+                    EventType::RELATIVE,
+                    RelativeAxisType::REL_HWHEEL.0,
+                    dx.signum(),
+                ));
+            }
             self.pointer
                 .emit(&events)
                 .context("Failed to emit scroll wheel events")?;
+            tokio::time::sleep(Duration::from_millis(SCROLL_NOTCH_MS)).await;
         }
         Ok(())
     }
@@ -324,6 +369,25 @@ impl UinputDriver {
 /// Returns `true` if every character in `text` can be typed directly via US keycodes.
 pub fn is_direct_typeable(text: &str) -> bool {
     text.chars().all(|c| ascii_to_key(c).is_some())
+}
+
+/// Points to visit when gliding from `from` to `to`: `steps` evenly spaced points ending
+/// exactly at `to`. With no known start, or when already at `to`, nudge 1 px first so the
+/// kernel emits a real motion event.
+fn glide_path(from: Option<(i32, i32)>, to: (i32, i32), steps: u32) -> Vec<(i32, i32)> {
+    let nudge = (to.0 + if to.0 > 0 { -1 } else { 1 }, to.1);
+    match from {
+        Some(f) if f != to => (1..=steps.max(1))
+            .map(|i| {
+                let t = f64::from(i) / f64::from(steps.max(1));
+                (
+                    (f64::from(f.0) + f64::from(to.0 - f.0) * t).round() as i32,
+                    (f64::from(f.1) + f64::from(to.1 - f.1) * t).round() as i32,
+                )
+            })
+            .collect(),
+        _ => vec![nudge, to],
+    }
 }
 
 pub fn map_logical_to_abs(bounds: Rect, x: i32, y: i32) -> (i32, i32) {
@@ -598,6 +662,20 @@ fn all_supported_keys() -> AttributeSet<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glide_path_ends_on_target_and_nudges_when_stationary() {
+        let p = glide_path(Some((0, 0)), (100, 40), 4);
+        assert_eq!(p.len(), 4);
+        assert_eq!(*p.last().unwrap(), (100, 40));
+        assert_eq!(p[1], (50, 20));
+        // Already at the target, or unknown start: nudge 1 px then land on target.
+        assert_eq!(
+            glide_path(Some((10, 10)), (10, 10), 4),
+            vec![(9, 10), (10, 10)]
+        );
+        assert_eq!(glide_path(None, (0, 5), 4), vec![(1, 5), (0, 5)]);
+    }
 
     #[test]
     fn maps_negative_origin_multi_monitor_coords() {

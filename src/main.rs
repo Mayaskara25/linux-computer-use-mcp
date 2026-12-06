@@ -167,6 +167,11 @@ enum Commands {
         /// Optional custom UNIX socket path (defaults to `$XDG_RUNTIME_DIR/linux-desktop-mcp.sock`)
         #[arg(long)]
         socket: Option<PathBuf>,
+
+        /// Save any returned screenshot to this file (e.g. /tmp/shot.jpg) so CLI agents can
+        /// open it; the printed line then includes the path
+        #[arg(long)]
+        image_out: Option<PathBuf>,
     },
 }
 
@@ -442,7 +447,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Call { tool, args, socket } => {
+        Commands::Call {
+            tool,
+            args,
+            socket,
+            image_out,
+        } => {
             let path = socket.unwrap_or_else(default_socket_path);
             let parsed_args: serde_json::Value =
                 serde_json::from_str(&args).context("Invalid JSON in `args`")?;
@@ -462,12 +472,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             .get("mimeType")
                             .and_then(|m| m.as_str())
                             .unwrap_or("image");
-                        let len = item
-                            .get("data")
-                            .and_then(|d| d.as_str())
-                            .map(|s| s.len())
-                            .unwrap_or(0);
-                        println!("[image: {mime}, {:.1} KB base64]", (len as f64) / 1024.0);
+                        let data = item.get("data").and_then(|d| d.as_str()).unwrap_or("");
+                        match &image_out {
+                            Some(out) => {
+                                use base64::Engine as _;
+                                let bytes = base64::engine::general_purpose::STANDARD
+                                    .decode(data)
+                                    .context("Invalid base64 image from daemon")?;
+                                std::fs::write(out, &bytes).with_context(|| {
+                                    format!("Failed to write image to {}", out.display())
+                                })?;
+                                println!(
+                                    "[image: {mime}, {:.1} KB saved to {}]",
+                                    (bytes.len() as f64) / 1024.0,
+                                    out.display()
+                                );
+                            }
+                            None => println!(
+                                "[image: {mime}, {:.1} KB base64; pass --image-out <file> to save it]",
+                                (data.len() as f64) / 1024.0
+                            ),
+                        }
                     }
                 }
                 if resp["result"].get("isError").and_then(|v| v.as_bool()) == Some(true) {

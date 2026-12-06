@@ -962,7 +962,7 @@ impl McpServer {
         };
         let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32;
         let dy = args.get("dy").and_then(Value::as_i64).unwrap_or(-3) as i32;
-        self.ensure_uinput().await?.scroll(pos, dx, dy)?;
+        self.ensure_uinput().await?.scroll(pos, dx, dy).await?;
         Ok(vec![json!({
             "type": "text",
             "text": format!("Scrolled dx={dx} dy={dy} at {:?}", pos)
