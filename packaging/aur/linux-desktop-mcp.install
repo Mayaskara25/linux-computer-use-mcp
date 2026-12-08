@@ -1,9 +1,10 @@
 post_install() {
   cat <<'MSG'
 ==> linux-desktop-mcp needs write access to /dev/uinput.
-    Add yourself to the `input` group, then log out and back in:
-        sudo usermod -aG input "$USER"
-    Note: members of `input` can read every input device (incl. keyboards).
+    The installed udev rule grants it to the user logged in at the seat (uaccess).
+    Apply it now (or reboot):
+        sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+    No `input` group membership is needed (that group can read every keyboard).
     Check your setup any time with:  linux-desktop-mcp doctor
 MSG
 }

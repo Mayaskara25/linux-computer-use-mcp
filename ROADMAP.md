@@ -92,7 +92,7 @@ the main user's session, and test agents can't touch real files.
 ```bash
 sudo pacman -S --needed plasma-desktop kwin plasma-workspace konsole dolphin kate      # ~130 MB download
 sudo pacman -S --needed gnome-shell gnome-session mutter gnome-control-center           # ~100 MB download
-sudo useradd -m -G input mcptest && sudo passwd mcptest   # input group: /dev/uinput via the udev rule
+sudo useradd -m mcptest && sudo passwd mcptest   # /dev/uinput comes from the uaccess udev rule while logged in at the seat
 ```
 
 Log out, choose `mcptest`, then pick **Plasma (Wayland)** or **GNOME** at the login screen (sddm/greetd).

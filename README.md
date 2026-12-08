@@ -27,7 +27,14 @@ makepkg -si
 
 **From source:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
 
-Then give yourself `/dev/uinput` access (one-time): `sudo usermod -aG input $USER`, log out/in, and run `linux-desktop-mcp doctor`.
+Then give your desktop session `/dev/uinput` access (one-time; the AUR package installs this rule for you):
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/70-linux-desktop-mcp.rules
+sudo modprobe uinput && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+```
+
+and run `linux-desktop-mcp doctor`. `uaccess` grants access only to the user logged in at the seat. Avoid the `input` group: it can read every keyboard and mouse.
 
 ## Quick Start (< 60 Seconds)
 
@@ -36,7 +43,7 @@ cargo build --release
 ./target/release/linux-desktop-mcp doctor
 ```
 
-If `/dev/uinput` needs permission, `doctor` prints the exact one-time `udev` rule + `usermod -aG input $USER` commands (zero `sudo` at runtime).
+If `/dev/uinput` needs permission, `doctor` prints the exact one-time `udev` rule (zero `sudo` at runtime).
 
 ### MCP Client Config (Antigravity / Claude Code / Codex)
 
