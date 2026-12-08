@@ -1,0 +1,29 @@
+name: Feature request
+description: Suggest a tool, option or desktop/toolkit integration.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check ROADMAP.md first: GNOME/KDE integration (0.3.0) and the vision fallback with OCR (0.4.0) are already
+        planned. Comments on those plans are welcome here too.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you (or your agent) trying to do?
+      description: The task, and where the current tools fall short. Number of model turns, tokens or failures help.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: The tool/argument/behaviour you'd like. Example calls are great.
+
+  - type: input
+    id: env
+    attributes:
+      label: Desktop / compositor and agent client
+      placeholder: GNOME 49 (Wayland), Claude Code

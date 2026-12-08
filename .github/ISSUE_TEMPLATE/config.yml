@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue
+    url: https://github.com/Mayaskara25/linux-desktop-mcp/security/advisories/new
+    about: Report vulnerabilities privately (this tool controls real input devices). Please don't open a public issue.
+  - name: Roadmap
+    url: https://github.com/Mayaskara25/linux-desktop-mcp/blob/main/ROADMAP.md
+    about: What's planned next (GNOME/KDE support, vision fallback, OCR).

@@ -1,0 +1,88 @@
+name: App support report
+description: "An app's accessibility tree is empty, incomplete or wrong (or works great: tell us that too)."
+labels: ["app-support", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project reads apps through their **AT-SPI2 accessibility tree** and supports some toolkits fully
+        (see the README "Tested with" and ROADMAP.md). Other apps fall back to screenshots. These reports decide
+        which toolkits and apps get attention.
+
+        Before filing:
+        - **Qt apps:** start them with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`.
+        - **Chromium / Electron apps:** start them with `--force-renderer-accessibility`.
+        - **Java apps** need the ATK bridge (`java-atk-wrapper`), otherwise they expose no tree.
+
+        **Privacy:** `inspect` output lists window titles, labels and on-screen text. Check it and redact anything
+        private before pasting.
+
+  - type: input
+    id: app
+    attributes:
+      label: App and version
+      placeholder: VLC 3.0.24
+    validations:
+      required: true
+
+  - type: dropdown
+    id: toolkit
+    attributes:
+      label: Toolkit
+      options:
+        - GTK3
+        - GTK4 / libadwaita
+        - Qt5
+        - Qt6
+        - Firefox / Gecko
+        - Chromium / Electron
+        - Java (Swing / JavaFX)
+        - Other / don't know
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: What you see
+      options:
+        - No tree at all (elements=0)
+        - Tree present but elements missing
+        - Elements present but unnamed or wrong role
+        - Elements present but clicks land in the wrong place
+        - Works well (success report)
+    validations:
+      required: true
+
+  - type: input
+    id: desktop
+    attributes:
+      label: Desktop / compositor and linux-desktop-mcp version
+      placeholder: KDE Plasma 6.5 (Wayland), linux-desktop-mcp 0.2.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: missing
+    attributes:
+      label: What's missing or wrong
+      description: Which controls you expected to see or use (e.g. "the file list rows", "the Save button in the export dialog").
+    validations:
+      required: true
+
+  - type: textarea
+    id: inspect
+    attributes:
+      label: "`linux-desktop-mcp inspect -w <app>` output"
+      description: Run it with the app window open (`-w` takes a window id or class substring). Redact private content.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`linux-desktop-mcp doctor` output"
+      render: text
+    validations:
+      required: true

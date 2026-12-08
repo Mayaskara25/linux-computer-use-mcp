@@ -1,0 +1,114 @@
+name: Bug report
+description: Something doesn't work as documented (wrong click, crash, error, missing output).
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The more of the fields below you fill in, the faster this can be reproduced.
+        **Privacy:** snapshots, `inspect` output and screenshots can contain window titles, file names and on-screen
+        text. Check them before pasting and redact anything private. Never paste API tokens or credentials.
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `linux-desktop-mcp --version`
+      placeholder: linux-desktop-mcp 0.2.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed via
+      options:
+        - crates.io (cargo install linux-desktop-mcp)
+        - GitHub release binary
+        - PKGBUILD / AUR
+        - From git / source
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop / compositor
+      options:
+        - Hyprland
+        - Sway / other wlroots
+        - GNOME (Wayland)
+        - KDE Plasma (Wayland)
+        - X11 (any desktop)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and compositor version
+      placeholder: Arch Linux, Hyprland 0.57.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client
+    attributes:
+      label: How the server was used
+      options:
+        - MCP over stdio (Claude Code)
+        - MCP over stdio (Antigravity / Gemini)
+        - MCP over stdio (Codex)
+        - MCP over stdio (other client)
+        - CLI (`linux-desktop-mcp call` / daemon)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: app
+    attributes:
+      label: App involved (if any)
+      description: Name, version and toolkit if you know it (GTK3, GTK4/libadwaita, Qt5/Qt6, Firefox, Chromium/Electron, Java, other)
+      placeholder: nautilus 49 (GTK4)
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Include the exact tool call(s) and their output, or the error text.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open gnome-text-editor
+        2. desktop_snapshot {}
+        3. desktop_press {"target":{"name":"Save","role":"btn"}}
+        4. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`linux-desktop-mcp doctor` output"
+      description: Paste the full output.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Snapshot / inspect output, logs, screenshots (optional)
+      description: |
+        Helpful for wrong clicks or missing elements: `desktop_snapshot {"coords":true}` output, or
+        `linux-desktop-mcp inspect -w <app>`. Review it for private content first.
+      render: text
