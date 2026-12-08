@@ -1,5 +1,7 @@
 # linux-desktop-mcp
 
+[![crates.io](https://img.shields.io/crates/v/linux-desktop-mcp.svg)](https://crates.io/crates/linux-desktop-mcp) [![CI](https://github.com/Mayaskara25/linux-desktop-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mayaskara25/linux-desktop-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 > Native Computer-Use **MCP server & warm UNIX-socket CLI daemon** for Linux & Wayland (Hyprland, Sway, GNOME, KDE, X11) written in **Rust** — using live **AT-SPI2** accessibility trees + direct **`/dev/uinput`** virtual input, built for **Claude Code**, **Codex**, and **Antigravity**.
 
 ## Supported Desktops
@@ -13,6 +15,11 @@
 
 ## Install
 
+**From crates.io:**
+```bash
+cargo install --locked linux-desktop-mcp
+```
+
 **Prebuilt binary (x86_64):**
 ```bash
 curl -L https://github.com/Mayaskara25/linux-desktop-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz | tar -xz
@@ -25,7 +32,7 @@ git clone https://github.com/Mayaskara25/linux-desktop-mcp && cd linux-desktop-m
 makepkg -si
 ```
 
-**From source:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
+**Latest from git:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
 
 Then give your desktop session `/dev/uinput` access (one-time; the AUR package installs this rule for you):
 
