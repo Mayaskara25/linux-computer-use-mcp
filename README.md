@@ -83,13 +83,16 @@ linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus whe
 | Tool | Behavior |
 | :--- | :--- |
 | `desktop_snapshot` | Compact element list with stable IDs (`e17 btn Save`, `e18 in "Search" =hello *`, `e19 chk Wrap ✓ !dis`). IDs survive UI changes within a window. `mode`: `auto` (default; diffs after the first full snapshot) / `full` / `diff`; `root`, `filter {role,name}`, `interactive_only`, `denoise`, `scope: "window"` (open modal dialogs are scoped to by default); `max_tokens` (default 1500, priority-ordered), `max_elements`; `coords` (`@x,y,wxh`, implied by `include_screenshot`), `text_format: "verbose"` for the legacy format; optional Set-of-Mark screenshot (`max_width`, `format`: `jpeg`/`png`, `quality`) |
-| `desktop_get_text` | Full name, Text-interface content and Value of `element_id` (`max_chars`, default 2000); snapshot names are cut to 40 chars |
+| `desktop_get_text` | Full name, Text-interface content and Value of `element_id` or a name `target` (`max_chars`, default 2000); snapshot names are cut to 40 chars |
 | `desktop_list_windows` / `desktop_focus` | Window enumeration and focus control |
-| `desktop_press` / `desktop_double_click` / `desktop_long_press` | Click by `element_id` or `(x, y)` with `left`/`right`/`middle` |
-| `desktop_drag` / `desktop_scroll` | Smooth interpolated dragging and wheel scrolling |
+| `desktop_press` / `desktop_double_click` / `desktop_long_press` | Click by `element_id`, name `target` or `(x, y)` with `left`/`right`/`middle` |
+| `desktop_drag` / `desktop_scroll` | Smooth interpolated dragging (`from_target`/`to_target` accepted) and wheel scrolling |
 | `desktop_type` / `desktop_hotkey` | US keycodes via `/dev/uinput` + automatic `wl-copy`/`xclip` + `Ctrl+V` Unicode fallback |
-| `desktop_batch` | Up to 20 `{tool, args}` actions in order (stops at the first error and reports its index), then one observation |
+| `desktop_batch` | Up to 20 `{tool, args, expect?}` actions in order (`stop_on_error` default true: stops at the first error or unmet `expect` and reports the step, last state, completed steps and the current UI), then one observation |
+| `desktop_wait_for` | Poll until a `target` or `window` `appears`/`disappears`, is `enabled`/`focused` or has a `value` (`timeout_ms` default 5000, max 30000); read-only, also usable inside a batch |
 | `desktop_wait` | Settle delay for UI transitions |
+
+**Name targets.** Anywhere an `element_id` is accepted (including `from_target`/`to_target` for drag and inside `desktop_batch`) you can pass `target: {"name": "Save", "role": "btn", "nth": 0, "exact": false}`. It is resolved at execution time from a fresh walk of the focused window (an open modal dialog is searched first): role by abbreviation (`btn`, `in`, `cmb`, `mi`, `tab`, `chk`...) or full name, name as a case-insensitive substring unless `exact`, `nth` in document order. No match retries until `timeout_ms` (default 1500, max 10000), then fails listing up to 8 candidates; several matches without `nth` use the first and say so (`matched 3; used first`). Prefer one `desktop_batch` with name targets and `expect` over several turns, e.g. `[{press target{name:"Save As",role:"mi"}, expect{window{title:"Save As"}}}, {type "x.odt"}, {press target{name:"Save",role:"btn"}, expect{target{name:"Save As"},state:"disappears"}}]`.
 
 `desktop_batch` waits `step_delay_ms` (default 60, 0-2000) between actions, which helps slow toolkits (GTK dialogs, Electron) register one step before the next.
 

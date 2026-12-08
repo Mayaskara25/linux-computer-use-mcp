@@ -169,6 +169,9 @@ tasks. Record the token cost of each tool result (`chars / 4` is fine) and the
 | C21 | Overlay | Watch the screen during C02 and C04 | Blue while observing, orange while acting, gone ~2 s after idle |
 | C22 | Panic stop | Start a long `desktop_type` (~500 chars) into a scratch field, then press the panic key | Typing stops within ~32 chars; border red; next action refused; `resume` works |
 | C23 | Focus switching | `desktop_focus` app A, then app B, then press an old ID from A | IDs reset; old ID refused |
+| C24 | Name targets (F1) | `desktop_press` with `target:{name:"<button>",role:"btn"}` without a prior snapshot; then a name that matches several controls; then one that matches none | Clicks the control; result notes `matched N; used first`; the miss fails after ~1.5 s listing up to 8 candidates; `nth` picks the Nth match |
+| C25 | One-call dialog flow (F1+F3) | One `desktop_batch`: press the menu item opening a dialog by name (`expect` the dialog window), `desktop_type` a name, press the dialog's confirm button by name (`expect` the dialog `disappears`) | Whole flow in one call; every step shows `[expect ok Nms]`; a deliberately wrong button name stops the batch at that step with the last state and the current UI |
+| C26 | wait_for (F2) | `desktop_wait_for` for a window that never appears (`timeout_ms:1500`); then trigger a dialog and `desktop_wait_for` its window; also on `--read-only` | Timeout error carries the last state; the second returns elapsed ms plus the diff; allowed read-only |
 
 ### 3.2 App-specific tasks (end-to-end)
 
@@ -213,7 +216,7 @@ Copy one block per run into `docs/test-results/<date>-<agent>-<model>.md`.
 Desktop: Hyprland <ver>, <res>@<scale>  ·  linux-desktop-mcp <version>
 
 ## Core suite
-| App | C01 | C02 | C03 | C04 | C05 | C06 | C07 | C08 | C09 | C10 | C11 | C12 | C13 | C14 | C15 | C16 | C17 | C18 | C19 | C20 | C21 | C22 | C23 |
+| App | C01 | C02 | C03 | C04 | C05 | C06 | C07 | C08 | C09 | C10 | C11 | C12 | C13 | C14 | C15 | C16 | C17 | C18 | C19 | C20 | C21 | C22 | C23 | C24 | C25 | C26 |
 |-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|-----|
 | A1  |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |     |
 

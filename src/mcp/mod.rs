@@ -1,3 +1,4 @@
+mod targets;
 pub mod tools;
 
 use std::fmt::Write as _;
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
+use self::targets::Condition;
 use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
@@ -200,6 +202,7 @@ fn shot_transform(logical: Rect, out_w: u32, out_h: u32) -> ShotTransform {
 
 const MAX_BATCH_ACTIONS: usize = 20;
 const DEFAULT_SETTLE_MS: u64 = 150;
+const EXPECT_DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 /// Tools that change desktop state and therefore observe afterwards.
 fn is_mutating_tool(name: &str) -> bool {
@@ -307,6 +310,32 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
 const DEFAULT_STEP_DELAY_MS: u64 = 60;
 
 /// Pause between `desktop_batch` actions so slow toolkits (Swing) can process each one.
+/// Window a `window_id` argument selects: `all` = none, a selector/id/class/title substring, or
+/// (absent) the focused window.
+fn pick_window(windows: &[WindowInfo], window_arg: Option<&str>) -> Result<Option<WindowInfo>> {
+    Ok(match window_arg {
+        Some("all") => None,
+        Some(spec) => {
+            let lower = spec.to_ascii_lowercase();
+            let found = windows_for_selector(windows, spec)
+                .into_iter()
+                .next()
+                .or_else(|| {
+                    windows.iter().find(|w| {
+                        w.id == spec
+                            || w.class.to_ascii_lowercase().contains(&lower)
+                            || w.title.to_ascii_lowercase().contains(&lower)
+                    })
+                });
+            if found.is_none() {
+                bail!("No mapped window matched `{spec}`");
+            }
+            found.cloned()
+        }
+        None => windows.iter().find(|w| w.focused).cloned(),
+    })
+}
+
 fn step_delay_ms(args: &Value) -> u64 {
     args.get("step_delay_ms")
         .and_then(Value::as_u64)
@@ -413,6 +442,9 @@ pub struct McpServer {
     /// workspaces (and `desktop_focus` may only target windows on them).
     allowed_workspaces: Vec<String>,
     activity: ActivityTracker,
+    /// Test seam: maps returned by successive fresh walks (the last one repeats).
+    #[cfg(test)]
+    fake_walks: std::collections::VecDeque<ElementMap>,
 }
 
 impl McpServer {
@@ -449,6 +481,8 @@ impl McpServer {
             read_only,
             allowed_workspaces: Vec::new(),
             activity: ActivityTracker::new(state_dir, read_only, false, false),
+            #[cfg(test)]
+            fake_walks: Default::default(),
         }
     }
 
@@ -766,10 +800,18 @@ impl McpServer {
         }
         self.recent_paste_settled = false;
         let mut content = self.exec_tool(name, args, prefetched_windows).await?;
-        if is_mutating_tool(name) {
+        if is_mutating_tool(name) || name == "desktop_wait_for" {
             let mode = parse_observe_mode(args)?;
             if mode != "none" {
-                let mut wait_ms = settle_ms(args);
+                // wait_for already waited for its condition: no default settle.
+                let mut wait_ms = if name == "desktop_wait_for" {
+                    args.get("settle_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(5000)
+                } else {
+                    settle_ms(args)
+                };
                 // Clipboard paste+restore already slept 150 ms; avoid stacking another 150 ms.
                 if self.recent_paste_settled {
                     wait_ms = wait_ms.saturating_sub(150);
@@ -798,7 +840,23 @@ impl McpServer {
                     .await?;
             }
         }
+        if let Some((resolved, notes)) = self.resolve_args_targets(name, args).await? {
+            // Name targets walked fresh: window lists fetched earlier may be stale.
+            let mut content = self.exec_resolved(name, &resolved, None).await?;
+            Self::apply_target_notes(&mut content, &notes);
+            return Ok(content);
+        }
+        self.exec_resolved(name, args, prefetched_windows).await
+    }
+
+    async fn exec_resolved(
+        &mut self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+    ) -> Result<Vec<Value>> {
         match name {
+            "desktop_wait_for" => self.tool_wait_for(args).await,
             "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
             "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
@@ -888,9 +946,14 @@ impl McpServer {
         }
         let mode = parse_observe_mode(args)?.to_string();
         let step_delay = step_delay_ms(args);
+        let stop_on_error = args
+            .get("stop_on_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let empty_obj = Value::Object(Default::default());
         let mut report = String::new();
         let mut failure: Option<String> = None;
+        let mut failed = 0usize;
         let mut executed = 0usize;
         let mut prev_was_wait = false;
 
@@ -899,36 +962,73 @@ impl McpServer {
             if i > 0 && step_delay > 0 && !prev_was_wait && is_mutating_tool(tool) {
                 tokio::time::sleep(Duration::from_millis(step_delay)).await;
             }
-            let a = match action.get("args") {
-                None | Some(Value::Null) => &empty_obj,
-                Some(v @ Value::Object(_)) => v,
-                Some(_) => {
-                    failure = Some(format!(
-                        "batch stopped at action {} (`{tool}`): `args` must be a JSON object ({i} earlier actions ran)",
-                        i + 1
-                    ));
-                    break;
-                }
-            };
-            match self.exec_tool(tool, a, None).await {
-                Ok(content) => {
-                    executed += 1;
-                    prev_was_wait = tool == "desktop_wait";
-                    let line = content
-                        .first()
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("ok");
-                    let line = line.lines().next().unwrap_or("ok");
-                    let _ = writeln!(report, "{}. {tool}: {line}", i + 1);
-                }
-                Err(err) => {
-                    failure = Some(format!(
+            // Everything that can fail is a step error: `Err(msg)` stops the batch (or is
+            // recorded and skipped past when `stop_on_error` is false).
+            let step: std::result::Result<(), String> = async {
+                let a = match action.get("args") {
+                    None | Some(Value::Null) => &empty_obj,
+                    Some(v @ Value::Object(_)) => v,
+                    Some(_) => {
+                        return Err(format!(
+                            "batch stopped at action {} (`{tool}`): `args` must be a JSON object ({i} earlier actions ran)",
+                            i + 1
+                        ));
+                    }
+                };
+                // Validate `expect` before the action runs so a typo has no side effects.
+                let expect = match action.get("expect").filter(|v| !v.is_null()) {
+                    None => None,
+                    Some(v) => Some(
+                        Condition::parse(v, EXPECT_DEFAULT_TIMEOUT_MS).map_err(|e| {
+                            format!(
+                                "batch stopped at action {} (`{tool}`): invalid `expect`: {e:#} ({i} earlier actions ran)",
+                                i + 1
+                            )
+                        })?,
+                    ),
+                };
+                let content = self.exec_tool(tool, a, None).await.map_err(|err| {
+                    format!(
                         "batch stopped at action {} (`{tool}`): {err:#} ({i} earlier actions ran)",
                         i + 1
-                    ));
+                    )
+                })?;
+                executed += 1;
+                prev_was_wait = matches!(tool, "desktop_wait" | "desktop_wait_for");
+                let line = content
+                    .first()
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .and_then(|t| t.lines().next())
+                    .unwrap_or("ok");
+                let _ = write!(report, "{}. {tool}: {line}", i + 1);
+                let Some(c) = expect else {
+                    report.push('\n');
+                    return Ok(());
+                };
+                let out = self.wait_condition(&c, c.timeout_ms).await;
+                if out.met {
+                    let _ = writeln!(report, " [expect ok {}ms]", out.elapsed_ms);
+                    Ok(())
+                } else {
+                    report.push_str(" [expect FAILED]\n");
+                    Err(format!(
+                        "batch stopped at action {} (`{tool}`): expect failed: {} not met within {}ms; last state: {} ({i} earlier actions ran, this one ran too)",
+                        i + 1,
+                        c.describe(),
+                        out.elapsed_ms,
+                        out.state
+                    ))
+                }
+            }
+            .await;
+            if let Err(msg) = step {
+                if stop_on_error {
+                    failure = Some(msg);
                     break;
                 }
+                failed += 1;
+                let _ = writeln!(report, "{}. {tool}: ERROR {msg}", i + 1);
             }
         }
         if mode != "none" && executed > 0 {
@@ -938,9 +1038,12 @@ impl McpServer {
             };
             let _ = write!(report, "{extra}");
         }
-        match failure {
-            Some(msg) => bail!("{msg}\n{report}"),
-            None => Ok(vec![json!({ "type": "text", "text": report })]),
+        match (failure, failed) {
+            (Some(msg), _) => bail!("{msg}\n{report}"),
+            (None, 0) => Ok(vec![json!({ "type": "text", "text": report })]),
+            (None, n) => {
+                bail!("batch finished with {n} failed action(s) (stop_on_error=false)\n{report}")
+            }
         }
     }
 
@@ -1218,27 +1321,7 @@ impl McpServer {
             self.bounds_updated_at = Some(Instant::now());
         }
 
-        let target_window = match window_arg {
-            Some("all") => None,
-            Some(spec) => {
-                let lower = spec.to_ascii_lowercase();
-                let found = windows_for_selector(&windows, spec)
-                    .into_iter()
-                    .next()
-                    .or_else(|| {
-                        windows.iter().find(|w| {
-                            w.id == spec
-                                || w.class.to_ascii_lowercase().contains(&lower)
-                                || w.title.to_ascii_lowercase().contains(&lower)
-                        })
-                    });
-                if found.is_none() {
-                    bail!("No mapped window matched `{spec}`");
-                }
-                found.cloned()
-            }
-            None => windows.iter().find(|w| w.focused).cloned(),
-        };
+        let target_window = pick_window(&windows, window_arg)?;
 
         // Intersect window capture region with desktop_bounds so off-screen windows don't stretch transforms.
         let capture_region = target_window.as_ref().map(|w| {
@@ -2110,7 +2193,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
         let wins = srv
             .handle_request(json!({
@@ -2738,5 +2821,364 @@ mod tests {
         let r = call(&mut srv, "desktop_get_text", json!({ "element_id": "e7" })).await;
         assert_eq!(r["isError"], true);
         assert!(text_of(&r).contains("stale"));
+    }
+
+    fn mk(role: &str, name: &str, path: &str) -> crate::a11y::element_map::UiElement {
+        crate::a11y::element_map::UiElement {
+            bus: ":1.1".into(),
+            path: path.into(),
+            role: role.into(),
+            name: name.into(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn dialog_map() -> ElementMap {
+        ElementMap::from_elements(vec![
+            mk("push button", "Save", "/a"),
+            mk("push button", "Save As", "/b"),
+            mk("entry", "Name", "/c"),
+            mk("combo box", "Filter", "/d"),
+            mk("push button", "Save", "/e"),
+        ])
+    }
+
+    fn fake_server(maps: Vec<ElementMap>) -> McpServer {
+        let mut srv =
+            McpServer::with_state_dir(Box::new(DummyBackend), false, temp_state_dir("targets"));
+        srv.fake_walks = maps.into();
+        srv
+    }
+
+    #[tokio::test]
+    async fn name_target_resolves_role_nth_exact_and_keeps_ids_stable() {
+        let mut srv = fake_server(vec![dialog_map()]);
+        let (id, note) = srv
+            .resolve_name_target(&json!({"name": "save", "role": "btn"}))
+            .await
+            .unwrap();
+        assert_eq!(srv.elements.get(&id).unwrap().path, "/a");
+        assert!(note.contains("matched 3; used first"), "{note}");
+        let (id2, note2) = srv
+            .resolve_name_target(&json!({"name": "save", "role": "btn", "nth": 2}))
+            .await
+            .unwrap();
+        assert_eq!(srv.elements.get(&id2).unwrap().path, "/e");
+        assert!(!note2.contains("used first"));
+        let (id3, _) = srv
+            .resolve_name_target(&json!({"name": "Save", "role": "btn", "exact": true, "nth": 0}))
+            .await
+            .unwrap();
+        // Same bus+path -> same id across fresh walks.
+        assert_eq!(id3, id);
+        let (cmb, note) = srv
+            .resolve_name_target(&json!({"role": "cmb"}))
+            .await
+            .unwrap();
+        assert_eq!(srv.elements.get(&cmb).unwrap().name, "Filter");
+        assert!(note.is_empty());
+        // `nth` out of range and bad specs are errors.
+        let e = srv
+            .resolve_name_target(&json!({"name": "Save", "role": "btn", "nth": 9, "timeout_ms": 0}))
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("out of range"), "{e}");
+        assert!(srv.resolve_name_target(&json!({})).await.is_err());
+        assert!(srv.resolve_name_target(&json!("Save")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn name_target_no_match_lists_candidates_after_timeout() {
+        let mut srv = fake_server(vec![dialog_map()]);
+        let t0 = std::time::Instant::now();
+        let e = srv
+            .resolve_name_target(&json!({"name": "Savee", "role": "btn", "timeout_ms": 250}))
+            .await
+            .unwrap_err();
+        let msg = format!("{e}");
+        assert!(t0.elapsed() >= Duration::from_millis(250));
+        assert!(msg.contains("No element matched"), "{msg}");
+        assert!(
+            msg.contains("candidates:") && msg.contains("btn \"Save As\""),
+            "{msg}"
+        );
+        // No role/name overlap at all: points at snapshot.
+        let e = srv
+            .resolve_name_target(&json!({"name": "zzz", "timeout_ms": 0}))
+            .await
+            .unwrap_err();
+        assert!(format!("{e}").contains("no similar elements"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn name_target_retries_until_element_appears() {
+        let empty = ElementMap::from_elements(vec![mk("label", "Loading", "/z")]);
+        let mut srv = fake_server(vec![empty.clone(), empty, dialog_map()]);
+        let (id, _) = srv
+            .resolve_name_target(&json!({"name": "Save As", "role": "btn", "timeout_ms": 2000}))
+            .await
+            .unwrap();
+        assert_eq!(srv.elements.get(&id).unwrap().path, "/b");
+    }
+
+    #[tokio::test]
+    async fn args_targets_fill_element_ids_and_reject_ambiguity() {
+        let mut srv = fake_server(vec![dialog_map()]);
+        let (a, notes) = srv
+            .resolve_args_targets(
+                "desktop_drag",
+                &json!({"from_target": {"name": "Name"}, "to_target": {"name": "Filter"}, "steps": 3}),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(a["steps"], 3);
+        assert!(a.get("from_target").is_none());
+        assert_eq!(
+            srv.elements
+                .get(a["from_id"].as_str().unwrap())
+                .unwrap()
+                .path,
+            "/c"
+        );
+        assert_eq!(
+            srv.elements.get(a["to_id"].as_str().unwrap()).unwrap().path,
+            "/d"
+        );
+        assert!(notes.is_empty());
+        // Element-id path is untouched.
+        assert!(
+            srv.resolve_args_targets("desktop_press", &json!({"element_id": "e1"}))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            srv.resolve_args_targets(
+                "desktop_press",
+                &json!({"element_id": "e1", "target": {"name": "Save"}})
+            )
+            .await
+            .is_err()
+        );
+        let mut c = vec![json!({"type": "text", "text": "Clicked Left at (1, 2)\nmore"})];
+        McpServer::apply_target_notes(&mut c, &["matched 3; used first".into()]);
+        assert_eq!(
+            c[0]["text"],
+            "Clicked Left at (1, 2) [matched 3; used first]\nmore"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_immediate_after_polls_timeout_and_windows() {
+        // Immediate success.
+        let mut srv = fake_server(vec![dialog_map()]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"name": "Filter", "role": "cmb"}, "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert!(
+            text_of(&r).contains("Condition met after"),
+            "{}",
+            text_of(&r)
+        );
+        assert!(text_of(&r).contains("1 poll(s)"));
+
+        // Success after N polls: two walks without the element, then it appears.
+        let empty = ElementMap::from_elements(vec![mk("label", "x", "/z")]);
+        let mut srv = fake_server(vec![empty.clone(), empty, dialog_map()]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"name": "Save As"}, "timeout_ms": 3000, "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert!(text_of(&r).contains("3 poll(s)"), "{}", text_of(&r));
+
+        // disappears: present, present, gone.
+        let mut srv = fake_server(vec![dialog_map(), dialog_map(), ElementMap::default()]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"name": "Save As"}, "state": "disappears", "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert!(text_of(&r).contains("3 poll(s)"));
+
+        // Timeout reports the last state seen.
+        let mut srv = fake_server(vec![dialog_map()]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"name": "Nope"}, "timeout_ms": 200, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(
+            t.contains("Timed out after") && t.contains("last state: no match"),
+            "{t}"
+        );
+
+        // enabled / value states.
+        let mut el = mk("entry", "Name", "/n");
+        el.value = Some("x.odt".into());
+        el.enabled = false;
+        let map = ElementMap::from_elements(vec![el]);
+        let mut srv = fake_server(vec![map]);
+        let ok = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"role": "in"}, "state": "value", "value": ".odt", "observe": "none"}),
+        )
+        .await;
+        assert!(ok["isError"].is_null(), "{ok}");
+        let bad = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"target": {"role": "in"}, "state": "enabled", "timeout_ms": 0, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(bad["isError"], true);
+
+        // Window waits use the window list only (DummyBackend: class `test`, focused).
+        let mut srv = fake_server(vec![]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"window": {"class": "TEST"}, "state": "focused", "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"window": {"title": "Save As"}, "state": "disappears", "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"window": {"title": "Save As"}, "timeout_ms": 150, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(
+            text_of(&r).contains("no matching window"),
+            "{}",
+            text_of(&r)
+        );
+        // Invalid specs.
+        for bad in [
+            json!({}),
+            json!({"window": {"class": "x"}, "target": {"name": "y"}}),
+            json!({"window": {"class": "x"}, "state": "enabled"}),
+            json!({"target": {"name": "y"}, "state": "value"}),
+            json!({"target": {"name": "y"}, "state": "bogus"}),
+        ] {
+            assert_eq!(
+                call(&mut srv, "desktop_wait_for", bad).await["isError"],
+                true
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_is_allowed_read_only_and_in_workspace_guard() {
+        let mut srv =
+            McpServer::with_state_dir(Box::new(DummyBackend), true, temp_state_dir("wf-ro"));
+        srv.set_allowed_workspaces(vec!["9".into()]);
+        let r = call(
+            &mut srv,
+            "desktop_wait_for",
+            json!({"window": {"class": "test"}, "observe": "none"}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn batch_expect_met_failed_and_absent() {
+        // expect met on a window condition (DummyBackend window class `test`).
+        let mut srv = fake_server(vec![dialog_map()]);
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({"observe": "none", "actions": [
+                {"tool": "desktop_wait", "args": {"ms": 1}, "expect": {"window": {"class": "test"}}},
+                {"tool": "desktop_wait_for", "args": {"target": {"name": "Filter"}, "observe": "none"}},
+                {"tool": "desktop_wait", "args": {"ms": 1}}
+            ]}),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        let t = text_of(&r);
+        assert!(t.contains("1. desktop_wait: Waited 1ms [expect ok"), "{t}");
+        assert!(t.contains("2. desktop_wait_for: Condition met"), "{t}");
+        assert!(t.contains("3. desktop_wait: Waited 1ms\n"), "{t}");
+
+        // expect failed: stops, reports step, expectation, last state, completed steps.
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({"observe": "none", "actions": [
+                {"tool": "desktop_wait", "args": {"ms": 1}},
+                {"tool": "desktop_wait", "args": {"ms": 1},
+                 "expect": {"target": {"name": "Ghost"}, "timeout_ms": 200}},
+                {"tool": "desktop_wait", "args": {"ms": 1}}
+            ]}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(t.contains("stopped at action 2"), "{t}");
+        assert!(t.contains("expect failed") && t.contains("Ghost"), "{t}");
+        assert!(t.contains("last state: no match"), "{t}");
+        assert!(t.contains("1. desktop_wait: Waited 1ms"), "{t}");
+        assert!(
+            t.contains("2. desktop_wait: Waited 1ms [expect FAILED]"),
+            "{t}"
+        );
+        assert!(!t.contains("3. desktop_wait"), "{t}");
+
+        // stop_on_error=false: continue past the failed expect and unknown tool, fail at the end.
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({"observe": "none", "stop_on_error": false, "actions": [
+                {"tool": "desktop_wait", "args": {"ms": 1},
+                 "expect": {"target": {"name": "Ghost"}, "timeout_ms": 0}},
+                {"tool": "desktop_nope"},
+                {"tool": "desktop_wait", "args": {"ms": 1}}
+            ]}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(t.contains("2 failed action(s)"), "{t}");
+        assert!(t.contains("3. desktop_wait: Waited 1ms"), "{t}");
+
+        // A malformed expect fails before the action runs.
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({"observe": "none", "actions": [
+                {"tool": "desktop_wait", "args": {"ms": 1}, "expect": {"state": "bogus"}}
+            ]}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(
+            t.contains("invalid `expect`") && !t.contains("Waited"),
+            "{t}"
+        );
     }
 }

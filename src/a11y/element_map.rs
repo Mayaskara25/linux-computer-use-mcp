@@ -588,6 +588,38 @@ impl IdRegistry {
     }
 }
 
+/// True if `role` (full AT-SPI2 name or its compact abbreviation, e.g. `push button`/`btn`)
+/// matches `want`, which must already be ASCII-lowercase. Shared by snapshot `filter` and name targets.
+pub fn role_matches(role: &str, want: &str) -> bool {
+    let want = match want {
+        "button" => "btn",
+        "checkbox" => "chk",
+        "radio" => "rad",
+        "menuitem" => "mi",
+        "textbox" | "input" | "textfield" => "in",
+        "combobox" | "dropdown" => "cmb",
+        "listitem" => "li",
+        "treeitem" => "ti",
+        "link" => "lnk",
+        other => other,
+    };
+    role_abbrev(role) == want || role.to_ascii_lowercase() == want
+}
+
+/// Case-insensitive name match against an ASCII-lowercase `want`: substring, or equality if `exact`.
+pub fn name_matches(name: &str, want: &str, exact: bool) -> bool {
+    let n = name.to_ascii_lowercase();
+    if exact { n == want } else { n.contains(want) }
+}
+
+/// A by-name element query (`{"name","role","exact"}`), resolved against a fresh walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameQuery {
+    pub name: String,
+    pub role: Option<String>,
+    pub exact: bool,
+}
+
 /// Ephemeral element cache mapping `e1..eN` to `UiElement` for O(1) action lookup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ElementMap {
@@ -648,6 +680,77 @@ impl ElementMap {
         self.index.get(id).and_then(|&idx| self.elements.get(idx))
     }
 
+    /// Innermost modal dialog index that has elements, unless `scope_window` disables scoping.
+    fn active_modal(&self, scope_window: bool) -> Option<usize> {
+        if scope_window {
+            return None;
+        }
+        (0..self.modals.len())
+            .rev()
+            .find(|&m| self.elements.iter().any(|e| e.modal == Some(m)))
+    }
+
+    /// Elements matching `q` in document order. An open modal dialog is searched first; only if it
+    /// has no match is the whole window searched (popups such as combo lists are not tagged modal).
+    /// Without a role, interactive matches win over plain text labels.
+    pub fn find(&self, q: &NameQuery) -> Vec<&UiElement> {
+        let modal = self.active_modal(false);
+        let hits = self.find_in(q, modal);
+        if hits.is_empty() && modal.is_some() {
+            return self.find_in(q, None);
+        }
+        hits
+    }
+
+    fn find_in(&self, q: &NameQuery, modal: Option<usize>) -> Vec<&UiElement> {
+        let role = q.role.as_deref().map(str::to_ascii_lowercase);
+        let name = q.name.to_ascii_lowercase();
+        let mut hits: Vec<&UiElement> = self
+            .elements
+            .iter()
+            .filter(|e| modal.is_none() || e.modal == modal)
+            .filter(|e| role.as_deref().is_none_or(|r| role_matches(&e.role, r)))
+            .filter(|e| name_matches(&e.name, &name, q.exact))
+            .collect();
+        if role.is_none() && hits.iter().any(|e| !is_text_role(&e.role)) {
+            hits.retain(|e| !is_text_role(&e.role));
+        }
+        hits
+    }
+
+    /// Up to `limit` elements worth suggesting when `q` found nothing (modal scope first, then the
+    /// whole window): same role or containing any word of the wanted name.
+    pub fn near_candidates(&self, q: &NameQuery, limit: usize) -> Vec<String> {
+        let modal = self.active_modal(false);
+        let c = self.near_in(q, limit, modal);
+        if c.is_empty() && modal.is_some() {
+            return self.near_in(q, limit, None);
+        }
+        c
+    }
+
+    fn near_in(&self, q: &NameQuery, limit: usize, modal: Option<usize>) -> Vec<String> {
+        let role = q.role.as_deref().map(str::to_ascii_lowercase);
+        let words: Vec<String> = q
+            .name
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        self.elements
+            .iter()
+            .filter(|e| modal.is_none() || e.modal == modal)
+            .filter(|e| !e.name.is_empty())
+            .filter(|e| {
+                let n = e.name.to_ascii_lowercase();
+                role.as_deref().is_some_and(|r| role_matches(&e.role, r))
+                    || words.iter().any(|w| n.contains(w.as_str()))
+            })
+            .take(limit)
+            .map(|e| format!("{} {:?}", role_abbrev(&e.role), e.name))
+            .collect()
+    }
+
     /// Apply scoping, filters and noise removal and return the lines to print.
     pub fn view(&self, opts: &ViewOpts) -> Result<View> {
         let mut scope_note = None;
@@ -659,11 +762,7 @@ impl ElementMap {
             })?;
             idxs.retain(|&i| self.is_descendant(i, r));
             scope_note = Some(format!("descendants of {root}"));
-        } else if !opts.scope_window
-            && let Some(m) = (0..self.modals.len())
-                .rev()
-                .find(|&m| self.elements.iter().any(|e| e.modal == Some(m)))
-        {
+        } else if let Some(m) = self.active_modal(opts.scope_window) {
             idxs.retain(|&i| self.elements[i].modal == Some(m));
             scope_note = Some(format!(
                 "scoped to modal dialog {:?}; pass scope:\"window\" for all",
@@ -675,13 +774,10 @@ impl ElementMap {
             idxs.retain(|&i| !is_text_role(&self.elements[i].role));
         }
         if let Some(role) = opts.filter_role.as_deref().map(str::to_ascii_lowercase) {
-            idxs.retain(|&i| {
-                let r = &self.elements[i].role;
-                role_abbrev(r) == role || r.to_ascii_lowercase() == role
-            });
+            idxs.retain(|&i| role_matches(&self.elements[i].role, &role));
         }
         if let Some(name) = opts.filter_name.as_deref().map(str::to_ascii_lowercase) {
-            idxs.retain(|&i| self.elements[i].name.to_ascii_lowercase().contains(&name));
+            idxs.retain(|&i| name_matches(&self.elements[i].name, &name, false));
         }
         if opts.denoise {
             idxs.retain(|&i| {
@@ -1584,5 +1680,53 @@ mod tests {
             assert!(out.contains("no AT-SPI2 elements"), "{out}");
             assert!(!out.contains("no changes"), "{out}");
         }
+    }
+
+    #[test]
+    fn find_matches_role_abbrev_substring_exact_and_modal_scope() {
+        let els = vec![
+            fx("e1", "push button", "Save"),
+            fx("e2", "label", "Save changes?"),
+            fx("e3", "push button", "Save As"),
+            with(fx("e4", "push button", "Save"), |e| e.modal = Some(0)),
+            with(fx("e5", "check box", "Save backup"), |e| e.modal = Some(0)),
+        ];
+        let q = |name: &str, role: Option<&str>, exact: bool| NameQuery {
+            name: name.into(),
+            role: role.map(str::to_string),
+            exact,
+        };
+        // A modal is showing: only its elements are searched.
+        let map = ElementMap::from_elements(els.clone()).with_modals(vec!["Save As".into()]);
+        let ids = |m: &ElementMap, q: &NameQuery| {
+            m.find(q).iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&map, &q("save", Some("btn"), false)), ["e4"]);
+        assert_eq!(ids(&map, &q("save", Some("chk"), false)), ["e5"]);
+        assert_eq!(ids(&map, &q("save", Some("check box"), false)), ["e5"]);
+        assert_eq!(ids(&map, &q("save", Some("checkbox"), false)), ["e5"]);
+        assert_eq!(ids(&map, &q("save", Some("Button"), false)), ["e4"]);
+        // Nothing matches inside the modal: fall back to the whole window (e.g. combo popups).
+        assert_eq!(ids(&map, &q("Save As", Some("btn"), true)), ["e3"]);
+        // No modal: whole window, document order, substring vs exact (case-insensitive).
+        let m2 = ElementMap::from_elements(
+            els.into_iter()
+                .map(|mut e| {
+                    e.modal = None;
+                    e
+                })
+                .collect(),
+        );
+        assert_eq!(ids(&m2, &q("SAVE", Some("btn"), false)), ["e1", "e3", "e4"]);
+        assert_eq!(ids(&m2, &q("save", Some("btn"), true)), ["e1", "e4"]);
+        assert_eq!(ids(&m2, &q("Save As", Some("push button"), true)), ["e3"]);
+        // No role: interactive matches win over the plain text label.
+        assert_eq!(ids(&m2, &q("save", None, false)), ["e1", "e3", "e4", "e5"]);
+        assert_eq!(ids(&m2, &q("changes", None, false)), ["e2"]);
+        // Near candidates: same role or sharing a word.
+        let c = m2.near_candidates(&q("Sav", Some("btn"), true), 8);
+        assert_eq!(c.len(), 5);
+        assert_eq!(m2.near_candidates(&q("Sav", Some("btn"), true), 2).len(), 2);
+        assert!(c[0].starts_with("btn "));
     }
 }

@@ -16,11 +16,42 @@ fn observed(mut props: Value) -> Value {
     props
 }
 
+/// Name-target object accepted wherever an element id is (see `desktop_press`).
+fn target_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Find by name instead of element_id (fresh walk, dialogs first).",
+        "properties": {
+            "name": { "type": "string", "description": "Substring, case-insensitive." },
+            "role": { "type": "string", "description": "btn, in, cmb, mi, tab, chk... or full role." },
+            "nth": { "type": "integer", "description": "Match index (default 0)." },
+            "exact": { "type": "boolean" },
+            "timeout_ms": { "type": "integer", "description": "Retry until found (default 1500, max 10000)." }
+        }
+    })
+}
+
+/// Terse reference to the full [`target_schema`] (keeps `tools/list` small).
+fn target_ref() -> Value {
+    json!({ "type": "object", "description": "Name target {name, role, nth, exact}; see desktop_press." })
+}
+
+/// Shared `target` / `window` / `state` condition properties for `desktop_wait_for` and batch `expect`.
+fn condition_props(timeout_desc: &str) -> Value {
+    json!({
+        "target": target_ref(),
+        "window": { "type": "object", "properties": { "class": { "type": "string" }, "title": { "type": "string" } } },
+        "state": { "type": "string", "enum": ["appears", "disappears", "enabled", "focused", "value"] },
+        "value": { "type": "string", "description": "For state=value (substring)." },
+        "timeout_ms": { "type": "integer", "description": timeout_desc }
+    })
+}
+
 fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 13 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 14 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -57,9 +88,9 @@ pub fn tool_definitions() -> &'static Value {
                 "type": "object",
                 "properties": {
                     "element_id": { "type": "string" },
+                    "target": target_ref(),
                     "max_chars": { "type": "integer" }
-                },
-                "required": ["element_id"]
+                }
             }
         },
         {
@@ -78,11 +109,12 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_press",
-            "description": "Click element_id or (x, y). GTK popups may eat the first click: repeat or press Return.",
+            "description": "Click element_id, name target or (x, y). GTK popups may eat the first click: repeat or Return.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
                     "element_id": { "type": "string" },
+                    "target": target_schema(),
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -97,6 +129,7 @@ pub fn tool_definitions() -> &'static Value {
                 "type": "object",
                 "properties": observed(json!({
                     "element_id": { "type": "string" },
+                    "target": target_ref(),
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -111,6 +144,7 @@ pub fn tool_definitions() -> &'static Value {
                 "type": "object",
                 "properties": observed(json!({
                     "element_id": { "type": "string" },
+                    "target": target_ref(),
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
@@ -126,9 +160,11 @@ pub fn tool_definitions() -> &'static Value {
                 "type": "object",
                 "properties": observed(json!({
                     "from_id": { "type": "string" },
+                    "from_target": target_ref(),
                     "x1": { "type": "integer" },
                     "y1": { "type": "integer" },
                     "to_id": { "type": "string" },
+                    "to_target": target_ref(),
                     "x2": { "type": "integer" },
                     "y2": { "type": "integer" },
                     "steps": { "type": "integer" },
@@ -143,6 +179,7 @@ pub fn tool_definitions() -> &'static Value {
                 "type": "object",
                 "properties": observed(json!({
                     "element_id": { "type": "string" },
+                    "target": target_ref(),
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "dx": { "type": "integer" },
@@ -178,23 +215,40 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_batch",
-            "description": "Run up to 20 actions in order (stops on error), then observe once.",
+            "description": "Run up to 20 actions in order, observe once. Prefer one desktop_batch with name targets and expect over several turns. E.g. [{tool:desktop_press,args:{target:{name:'Save As',role:'mi'}},expect:{window:{title:'Save As'}}},{tool:desktop_type,args:{text:'x.odt'}},{tool:desktop_press,args:{target:{name:'Save',role:'btn'}},expect:{target:{name:'Save As'},state:'disappears'}}].",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
                     "step_delay_ms": { "type": "integer", "description": "Pause between actions (default 60, 0-2000)." },
+                    "stop_on_error": { "type": "boolean", "description": "Stop at the first failed action or unmet expect (default true)." },
                     "actions": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 20,
                         "items": {
                             "type": "object",
-                            "properties": { "tool": { "type": "string" }, "args": { "type": "object" } },
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" },
+                                "expect": {
+                                    "type": "object",
+                                    "description": "Wait after the action; unmet = stop and report state.",
+                                    "properties": condition_props("Default 1500.")
+                                }
+                            },
                             "required": ["tool"]
                         }
                     }
                 })),
                 "required": ["actions"]
+            }
+        },
+        {
+            "name": "desktop_wait_for",
+            "description": "Wait until a target/window appears, disappears, is enabled/focused or has a value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": observed(condition_props("Default 5000, max 30000.")),
             }
         },
         {
@@ -217,6 +271,9 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
+    /// Hard ceiling after the Phase 6 additions (name targets, `desktop_wait_for`, `expect`).
+    const BYTES_BUDGET: usize = 9800;
+
     #[test]
     fn tool_list_is_small_and_complete() {
         let defs = tool_definitions();
@@ -226,14 +283,19 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for t in tools {
             let d = t["description"].as_str().unwrap();
-            assert!(d.len() <= 100, "{} description too long: {d}", t["name"]);
+            let max = if t["name"] == "desktop_batch" {
+                420
+            } else {
+                100
+            };
+            assert!(d.len() <= max, "{} description too long: {d}", t["name"]);
         }
-        // Two new tools and new args, yet smaller than before.
-        assert!(bytes < BYTES_BEFORE, "{bytes}");
-        for name in ["desktop_batch", "desktop_get_text"] {
+        // Name targets, wait_for and expect add schema; keep growth bounded (budget ~2.4k tokens).
+        assert!(bytes < BYTES_BUDGET, "{bytes}");
+        for name in ["desktop_batch", "desktop_get_text", "desktop_wait_for"] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }
         let press = tools.iter().find(|t| t["name"] == "desktop_press").unwrap();

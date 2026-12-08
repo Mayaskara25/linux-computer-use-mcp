@@ -1,0 +1,509 @@
+//! Name targets (`{"name","role","nth","exact"}`), the shared wait/expect condition engine and
+//! `desktop_wait_for`. All of it reuses one fresh AT-SPI2 walk ([`McpServer::fresh_map`]) and the
+//! matching helpers in [`crate::a11y::element_map`]; there is no second walker.
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::{McpServer, parse_observe_mode, pick_window};
+use crate::a11y::DEFAULT_MAX_DEPTH;
+use crate::a11y::element_map::{IdRegistry, NameQuery};
+use crate::types::WindowInfo;
+
+const TARGET_DEFAULT_TIMEOUT_MS: u64 = 1500;
+const TARGET_MAX_TIMEOUT_MS: u64 = 10_000;
+const WAIT_DEFAULT_TIMEOUT_MS: u64 = 5000;
+const WAIT_MAX_TIMEOUT_MS: u64 = 30_000;
+const POLL_MS: u64 = 120;
+const NAME_POLL_MS: u64 = 100;
+const MAX_CANDIDATES: usize = 8;
+/// Element cap of a name-target / wait walk (the snapshot maximum).
+const WALK_MAX_ELEMENTS: usize = 500;
+
+/// Parsed `target` object.
+#[derive(Debug, Clone)]
+pub(super) struct NameTarget {
+    q: NameQuery,
+    nth: Option<usize>,
+    timeout_ms: u64,
+    window: Option<String>,
+}
+
+impl NameTarget {
+    pub(super) fn parse(v: &Value) -> Result<Self> {
+        let obj = v.as_object().ok_or_else(|| {
+            anyhow!("`target` must be an object like {{\"name\":\"Save\",\"role\":\"btn\"}}")
+        })?;
+        let str_of = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+        };
+        let (name, role) = (str_of("name"), str_of("role"));
+        if name.is_none() && role.is_none() {
+            bail!("`target` needs at least one of `name` or `role`");
+        }
+        Ok(Self {
+            q: NameQuery {
+                name: name.unwrap_or_default(),
+                role,
+                exact: obj.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            },
+            nth: obj.get("nth").and_then(Value::as_u64).map(|n| n as usize),
+            timeout_ms: obj
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(TARGET_DEFAULT_TIMEOUT_MS)
+                .min(TARGET_MAX_TIMEOUT_MS),
+            window: str_of("window"),
+        })
+    }
+
+    fn describe(&self) -> String {
+        let mut s = String::new();
+        if let Some(r) = &self.q.role {
+            let _ = write!(s, "{r} ");
+        }
+        let _ = write!(
+            s,
+            "{:?}{}",
+            self.q.name,
+            if self.q.exact { " (exact)" } else { "" }
+        );
+        if let Some(n) = self.nth {
+            let _ = write!(s, " #{n}");
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Appears,
+    Disappears,
+    Enabled,
+    Focused,
+    Value,
+}
+
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            State::Appears => "appears",
+            State::Disappears => "disappears",
+            State::Enabled => "enabled",
+            State::Focused => "focused",
+            State::Value => "value",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Subject {
+    Element(NameTarget),
+    Window {
+        class: Option<String>,
+        title: Option<String>,
+    },
+}
+
+/// A wait / expect condition (`desktop_wait_for` and batch `expect`).
+#[derive(Debug, Clone)]
+pub(super) struct Condition {
+    subject: Subject,
+    state: State,
+    value: Option<String>,
+    pub(super) timeout_ms: u64,
+}
+
+impl Condition {
+    /// Parse `{"target"|"window", "state", "value", "timeout_ms"}`; `default_timeout` applies
+    /// when `timeout_ms` is absent.
+    pub(super) fn parse(v: &Value, default_timeout: u64) -> Result<Self> {
+        let state = match v.get("state").and_then(Value::as_str).unwrap_or("appears") {
+            "appears" => State::Appears,
+            "disappears" => State::Disappears,
+            "enabled" => State::Enabled,
+            "focused" => State::Focused,
+            "value" => State::Value,
+            other => bail!(
+                "Invalid `state` `{other}` (use appears, disappears, enabled, focused or value)"
+            ),
+        };
+        let subject = match (v.get("target"), v.get("window")) {
+            (Some(t), None) => Subject::Element(NameTarget::parse(t)?),
+            (None, Some(w)) => {
+                let s = |k: &str| w.get(k).and_then(Value::as_str).map(str::to_string);
+                let (class, title) = (s("class"), s("title"));
+                if class.is_none() && title.is_none() {
+                    bail!("`window` needs `class` or `title`");
+                }
+                if matches!(state, State::Enabled | State::Value) {
+                    bail!("window conditions support only appears, disappears and focused");
+                }
+                Subject::Window { class, title }
+            }
+            _ => bail!("Provide exactly one of `target` or `window`"),
+        };
+        let value = v.get("value").and_then(Value::as_str).map(str::to_string);
+        if state == State::Value && value.is_none() {
+            bail!("state `value` needs a `value` string");
+        }
+        Ok(Self {
+            subject,
+            state,
+            value,
+            timeout_ms: v
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_timeout)
+                .min(WAIT_MAX_TIMEOUT_MS),
+        })
+    }
+
+    pub(super) fn describe(&self) -> String {
+        let what = match &self.subject {
+            Subject::Element(t) => t.describe(),
+            Subject::Window { class, title } => {
+                let mut s = String::from("window");
+                if let Some(c) = class {
+                    let _ = write!(s, " class~{c:?}");
+                }
+                if let Some(t) = title {
+                    let _ = write!(s, " title~{t:?}");
+                }
+                s
+            }
+        };
+        match &self.value {
+            Some(v) => format!("{what} {} {v:?}", self.state.name()),
+            None => format!("{what} {}", self.state.name()),
+        }
+    }
+}
+
+/// Outcome of [`McpServer::wait_condition`].
+#[derive(Debug)]
+pub(super) struct WaitOutcome {
+    pub(super) met: bool,
+    pub(super) elapsed_ms: u128,
+    pub(super) polls: u32,
+    /// Last state seen (the satisfying state when `met`).
+    pub(super) state: String,
+}
+
+fn window_matches(w: &WindowInfo, class: Option<&str>, title: Option<&str>) -> bool {
+    let has = |hay: &str, needle: &str| {
+        hay.to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    };
+    class.is_none_or(|c| has(&w.class, c)) && title.is_none_or(|t| has(&w.title, t))
+}
+
+/// Replace the first line of the first text block's tail with `note` appended to that line.
+fn note_first_line(content: &mut [Value], note: &str) {
+    if let Some(Value::String(t)) = content.first_mut().and_then(|c| c.get_mut("text")) {
+        let end = t.find('\n').unwrap_or(t.len());
+        t.insert_str(end, &format!(" [{note}]"));
+    }
+}
+
+/// `(args key holding the target, element-id key it replaces)` pairs per tool.
+fn target_keys(tool: &str) -> &'static [(&'static str, &'static str)] {
+    match tool {
+        "desktop_press"
+        | "desktop_double_click"
+        | "desktop_long_press"
+        | "desktop_scroll"
+        | "desktop_get_text" => &[("target", "element_id")],
+        "desktop_drag" => &[("from_target", "from_id"), ("to_target", "to_id")],
+        _ => &[],
+    }
+}
+
+impl McpServer {
+    /// One FRESH walk of the scope (`window_spec`, else the focused window), committed to
+    /// `self.elements` / `self.ids` so ids stay stable for the same bus+path, exactly as a
+    /// `desktop_snapshot` would. The matcher then applies modal scoping via [`ElementMap::find`].
+    pub(super) async fn fresh_map(&mut self, window_spec: Option<&str>) -> Result<()> {
+        let windows = self.backend.list_windows().await?;
+        let target = pick_window(&windows, window_spec)?;
+        if window_spec.is_none() && target.is_none() {
+            bail!("No focused window to search");
+        }
+        #[cfg(test)]
+        let faked = self.fake_walks.pop_front().inspect(|m| {
+            if self.fake_walks.is_empty() {
+                self.fake_walks.push_back(m.clone());
+            }
+        });
+        #[cfg(not(test))]
+        let faked: Option<crate::a11y::element_map::ElementMap> = None;
+        let mut elements = match faked {
+            Some(m) => m,
+            None => {
+                let a11y = self.ensure_a11y().await?;
+                let snap = match a11y
+                    .snapshot_window(target.as_ref(), WALK_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.a11y = None;
+                        self.ensure_a11y()
+                            .await?
+                            .snapshot_window(target.as_ref(), WALK_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+                            .await?
+                    }
+                };
+                snap.elements
+            }
+        };
+        let key = target
+            .as_ref()
+            .map_or_else(|| "all".to_string(), |w| w.id.clone());
+        let window_changed = self.window_key.as_deref() != Some(key.as_str());
+        let mut next_ids = if window_changed {
+            IdRegistry::default()
+        } else {
+            self.ids.clone()
+        };
+        let ids_reset = next_ids.assign(&mut elements);
+        if window_changed {
+            self.last_shot = None;
+            self.last_frame_hash = None;
+        }
+        if ids_reset {
+            self.prev_view = None;
+        }
+        self.window_key = Some(key);
+        self.ids = next_ids;
+        self.elements = elements;
+        self.last_window_arg = window_spec.map(str::to_string);
+        Ok(())
+    }
+
+    /// Resolve a name target to `(element id, note)`; retries until the target's timeout.
+    pub(super) async fn resolve_name_target(&mut self, spec: &Value) -> Result<(String, String)> {
+        let t = NameTarget::parse(spec)?;
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(t.timeout_ms);
+        let want = t.nth.unwrap_or(0);
+        let mut last_err: Option<String>;
+        loop {
+            match self.fresh_map(t.window.as_deref()).await {
+                Ok(()) => {
+                    last_err = None;
+                    let hits = self.elements.find(&t.q);
+                    if let Some(el) = hits.get(want) {
+                        let note = if hits.len() > 1 && t.nth.is_none() {
+                            format!(
+                                "target {}: matched {}; used first",
+                                t.describe(),
+                                hits.len()
+                            )
+                        } else if hits.len() > 1 {
+                            format!("target {}: matched {}", t.describe(), hits.len())
+                        } else {
+                            String::new()
+                        };
+                        return Ok((el.id.clone(), note));
+                    }
+                }
+                Err(e) => last_err = Some(format!("{e:#}")),
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(NAME_POLL_MS)).await;
+        }
+        let waited = start.elapsed().as_millis();
+        if let Some(e) = last_err {
+            bail!(
+                "Could not resolve target {} within {waited}ms: walk failed: {e}",
+                t.describe()
+            );
+        }
+        let hits = self.elements.find(&t.q).len();
+        let mut msg = if hits > 0 {
+            format!(
+                "Target {} has only {hits} match(es); nth={want} is out of range (waited {waited}ms)",
+                t.describe()
+            )
+        } else {
+            format!(
+                "No element matched target {} (waited {waited}ms)",
+                t.describe()
+            )
+        };
+        let cands = self.elements.near_candidates(&t.q, MAX_CANDIDATES);
+        if cands.is_empty() {
+            msg.push_str("; no similar elements in scope (try desktop_snapshot)");
+        } else {
+            let _ = write!(msg, "; candidates: {}", cands.join(", "));
+        }
+        bail!("{msg}")
+    }
+
+    /// If `args` carries name targets for `tool`, resolve them (fresh walk each) and return a copy
+    /// of the args with the matching element ids filled in, plus notes for the result text.
+    /// Returns `None` (the untouched element-id fast path) when there are none.
+    pub(super) async fn resolve_args_targets(
+        &mut self,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Option<(Value, Vec<String>)>> {
+        let mut out: Option<(Value, Vec<String>)> = None;
+        for (tkey, idkey) in target_keys(tool) {
+            let Some(spec) = args.get(*tkey).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            if args.get(*idkey).is_some_and(|v| !v.is_null()) {
+                bail!("Give either `{tkey}` or `{idkey}`, not both");
+            }
+            let (id, note) = self.resolve_name_target(spec).await?;
+            let (a, notes) = out.get_or_insert_with(|| (args.clone(), Vec::new()));
+            let obj = a.as_object_mut().expect("args object");
+            obj.remove(*tkey);
+            obj.insert((*idkey).to_string(), json!(id));
+            if !note.is_empty() {
+                notes.push(note);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attach name-target notes to the first line of a tool result.
+    pub(super) fn apply_target_notes(content: &mut [Value], notes: &[String]) {
+        if !notes.is_empty() {
+            note_first_line(content, &notes.join("; "));
+        }
+    }
+
+    /// Evaluate `c` once. Never fails: problems become part of the returned state text.
+    pub(super) async fn check_condition(&mut self, c: &Condition) -> (bool, String) {
+        match &c.subject {
+            Subject::Window { class, title } => {
+                let windows = match self.backend.list_windows().await {
+                    Ok(w) => w,
+                    Err(e) => return (false, format!("window list failed: {e:#}")),
+                };
+                let hits: Vec<&WindowInfo> = windows
+                    .iter()
+                    .filter(|w| window_matches(w, class.as_deref(), title.as_deref()))
+                    .collect();
+                let state = if hits.is_empty() {
+                    format!("no matching window ({} open)", windows.len())
+                } else {
+                    let list: Vec<String> = hits
+                        .iter()
+                        .map(|w| {
+                            format!(
+                                "[{}] {:?}{}",
+                                w.class,
+                                w.title,
+                                if w.focused { " (focused)" } else { "" }
+                            )
+                        })
+                        .collect();
+                    format!("{} match: {}", hits.len(), list.join(", "))
+                };
+                let met = match c.state {
+                    State::Appears => !hits.is_empty(),
+                    State::Disappears => hits.is_empty(),
+                    State::Focused => hits.iter().any(|w| w.focused),
+                    State::Enabled | State::Value => false,
+                };
+                (met, state)
+            }
+            Subject::Element(t) => {
+                if let Err(e) = self.fresh_map(t.window.as_deref()).await {
+                    return (false, format!("walk failed: {e:#}"));
+                }
+                let hits = self.elements.find(&t.q);
+                let el = hits.get(t.nth.unwrap_or(0));
+                let state = match el {
+                    Some(e) => format!(
+                        "{} {:?} enabled={} focused={} value={:?}",
+                        crate::a11y::element_map::role_abbrev(&e.role),
+                        e.name,
+                        e.enabled,
+                        e.focused,
+                        e.value.as_deref().unwrap_or("")
+                    ),
+                    None => {
+                        let cands = self.elements.near_candidates(&t.q, 5);
+                        if cands.is_empty() {
+                            "no match".to_string()
+                        } else {
+                            format!("no match; nearby: {}", cands.join(", "))
+                        }
+                    }
+                };
+                let met = match (c.state, el) {
+                    (State::Appears, e) => e.is_some(),
+                    (State::Disappears, e) => e.is_none(),
+                    (State::Enabled, Some(e)) => e.enabled,
+                    (State::Focused, Some(e)) => e.focused,
+                    (State::Value, Some(e)) => e
+                        .value
+                        .as_deref()
+                        .is_some_and(|v| v.contains(c.value.as_deref().unwrap_or(""))),
+                    (_, None) => false,
+                };
+                (met, state)
+            }
+        }
+    }
+
+    /// Poll `c` every ~120 ms until it holds or `timeout_ms` elapses (always checks once).
+    pub(super) async fn wait_condition(&mut self, c: &Condition, timeout_ms: u64) -> WaitOutcome {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let mut polls = 0;
+        loop {
+            let (met, state) = self.check_condition(c).await;
+            polls += 1;
+            if met || Instant::now() >= deadline {
+                return WaitOutcome {
+                    met,
+                    elapsed_ms: start.elapsed().as_millis(),
+                    polls,
+                    state,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(POLL_MS)).await;
+        }
+    }
+
+    pub(super) async fn tool_wait_for(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let c = Condition::parse(args, WAIT_DEFAULT_TIMEOUT_MS)?;
+        // Validate `observe` up front so a bad value fails before waiting.
+        parse_observe_mode(args)?;
+        let out = self.wait_condition(&c, c.timeout_ms).await;
+        if !out.met {
+            bail!(
+                "Timed out after {}ms waiting for {}; last state: {}",
+                out.elapsed_ms,
+                c.describe(),
+                out.state
+            );
+        }
+        // The observation is appended by `dispatch_inner` (outside batches).
+        Ok(vec![json!({
+            "type": "text",
+            "text": format!(
+                "Condition met after {}ms ({} poll(s)): {} -> {}",
+                out.elapsed_ms,
+                out.polls,
+                c.describe(),
+                out.state
+            )
+        })])
+    }
+}

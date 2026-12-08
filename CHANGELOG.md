@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [0.2.0] - Unreleased
 
 ### Added
+- Name targets: `target {name, role, nth, exact, timeout_ms}` accepted wherever `element_id` is (press,
+  double_click, long_press, scroll, get_text, `from_target`/`to_target` for drag, and inside `desktop_batch`),
+  resolved from a fresh scoped walk so a batch can span a dialog opening. Misses retry, then list candidates.
+- `desktop_wait_for` (read-only): wait for a target or window to appear, disappear, be enabled/focused or hold a
+  value; also usable as a batch action.
+- `desktop_batch` per-action `expect` (same conditions): an unmet expectation stops the batch with the step, the
+  last state seen, completed steps and the current UI. New `stop_on_error` option (default true).
 - `serve --allow-workspace <name>` (repeatable) and `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES`: refuse input unless
   the focused window is on an allowed workspace; `desktop_focus` may only target windows there.
 - `desktop_batch` `step_delay_ms` (default 60 ms, 0-2000) between actions for slow toolkits.
