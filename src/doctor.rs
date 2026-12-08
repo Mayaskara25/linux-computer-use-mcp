@@ -1,8 +1,14 @@
 use std::env;
 use std::fs::OpenOptions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::backends::{CompositorKind, detect_backend, detect_compositor};
+
+const COMPOSITOR_TIMEOUT: Duration = Duration::from_secs(5);
+const DBUS_TIMEOUT: Duration = Duration::from_secs(3);
+const OVERLAY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -29,32 +35,54 @@ pub struct CheckResult {
     pub fix: Option<String>,
 }
 
-/// Run all Phase 1 environment readiness checks and print a structured report.
+/// Run all environment readiness checks and print a structured report.
 /// Returns `true` if there are no `Fail` results.
 pub async fn run_doctor() -> bool {
-    let (compositor, at_spi2, a11y_status) =
-        tokio::join!(check_compositor(), check_at_spi2(), check_a11y_status());
-    let checks = vec![
+    let kind = detect_compositor();
+    let session_fut = async {
+        match tokio::time::timeout(DBUS_TIMEOUT, zbus::Connection::session()).await {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!("timed out after {}s", DBUS_TIMEOUT.as_secs())),
+        }
+    };
+
+    let (compositor, overlay_support, session_res) = tokio::join!(
+        check_compositor(&kind),
+        check_overlay_support(),
+        session_fut
+    );
+
+    let (at_spi2, a11y_status) = match &session_res {
+        Ok(session) => tokio::join!(check_at_spi2(session), check_a11y_status(session)),
+        Err(err) => (
+            CheckResult {
+                name: "AT-SPI2 Accessibility Bus",
+                status: CheckStatus::Fail,
+                detail: format!("Cannot connect to session D-Bus: {err}"),
+                fix: Some(
+                    "Ensure `DBUS_SESSION_BUS_ADDRESS` is set in your desktop session.".to_string(),
+                ),
+            },
+            CheckResult {
+                name: "Accessibility flag (org.a11y.Status IsEnabled)",
+                status: CheckStatus::Warn,
+                detail: format!("session D-Bus unavailable: {err}"),
+                fix: None,
+            },
+        ),
+    };
+
+    let mut checks = vec![
         compositor,
         check_uinput(),
         at_spi2,
         a11y_status,
-        check_overlay_support(),
+        overlay_support,
         check_overlay_running(),
         check_stop_state(),
-        check_tool(
-            "Screen capture (grim)",
-            "grim",
-            true,
-            "Install `grim` (e.g. `sudo pacman -S grim` or `sudo apt install grim`).",
-        ),
-        check_tool(
-            "Clipboard helper (wl-copy)",
-            "wl-copy",
-            false,
-            "Install `wl-clipboard` (e.g. `sudo pacman -S wl-clipboard` or `sudo apt install wl-clipboard`) for Unicode paste fallback.",
-        ),
     ];
+    checks.extend(tool_checks_for_compositor(&kind));
 
     println!("linux-desktop-mcp doctor\n");
     let mut ok_count = 0usize;
@@ -79,9 +107,63 @@ pub async fn run_doctor() -> bool {
     fail_count == 0
 }
 
-fn check_overlay_support() -> CheckResult {
+fn tool_checks_for_compositor(kind: &CompositorKind) -> Vec<CheckResult> {
+    match kind {
+        CompositorKind::Hyprland | CompositorKind::Sway => vec![
+            check_tool(
+                "Screen capture (grim)",
+                "grim",
+                true,
+                "Install `grim` (e.g. `sudo pacman -S grim` or `sudo apt install grim`).",
+            ),
+            check_tool(
+                "Clipboard helper (wl-copy)",
+                "wl-copy",
+                false,
+                "Install `wl-clipboard` (e.g. `sudo pacman -S wl-clipboard` or `sudo apt install wl-clipboard`) for Unicode paste fallback.",
+            ),
+        ],
+        CompositorKind::Gnome | CompositorKind::Kde | CompositorKind::WaylandOther(_) => {
+            vec![check_tool(
+                "Clipboard helper (wl-copy)",
+                "wl-copy",
+                false,
+                "Install `wl-clipboard` (e.g. `sudo pacman -S wl-clipboard` or `sudo apt install wl-clipboard`) for Unicode paste fallback.",
+            )]
+        }
+        CompositorKind::X11 => vec![
+            check_tool(
+                "X11 window list (wmctrl)",
+                "wmctrl",
+                true,
+                "Install `wmctrl` (e.g. `sudo pacman -S wmctrl` or `sudo apt install wmctrl`).",
+            ),
+            check_tool(
+                "X11 window control (xdotool)",
+                "xdotool",
+                true,
+                "Install `xdotool` (e.g. `sudo pacman -S xdotool` or `sudo apt install xdotool`).",
+            ),
+            check_any_tool(
+                "Screen capture (import / scrot)",
+                &["import", "scrot"],
+                true,
+                "Install ImageMagick (`import`, recommended) or `scrot` for X11 screenshots.",
+            ),
+            check_tool(
+                "Clipboard helper (xclip)",
+                "xclip",
+                false,
+                "Install `xclip` (e.g. `sudo pacman -S xclip` or `sudo apt install xclip`) for Unicode paste fallback on X11.",
+            ),
+        ],
+        CompositorKind::Unknown => Vec::new(),
+    }
+}
+
+async fn check_overlay_support() -> CheckResult {
     let name = "Overlay support (wlr-layer-shell)";
-    if env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         return CheckResult {
             name,
             status: CheckStatus::Warn,
@@ -91,15 +173,22 @@ fn check_overlay_support() -> CheckResult {
             fix: None,
         };
     }
-    match crate::overlay::layer_shell_available() {
-        Ok(true) => CheckResult {
+
+    let probe = tokio::time::timeout(
+        OVERLAY_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(crate::overlay::layer_shell_available),
+    )
+    .await;
+
+    match probe {
+        Ok(Ok(Ok(true))) => CheckResult {
             name,
             status: CheckStatus::Ok,
             detail: "compositor advertises zwlr_layer_shell_v1 (screen border available)"
                 .to_string(),
             fix: None,
         },
-        Ok(false) => CheckResult {
+        Ok(Ok(Ok(false))) => CheckResult {
             name,
             status: CheckStatus::Warn,
             detail:
@@ -109,10 +198,25 @@ fn check_overlay_support() -> CheckResult {
                 "Install `libnotify` (notify-send) so the fallback notifications work.".to_string(),
             ),
         },
-        Err(err) => CheckResult {
+        Ok(Ok(Err(err))) => CheckResult {
             name,
             status: CheckStatus::Warn,
             detail: format!("could not query Wayland globals: {err:#}"),
+            fix: None,
+        },
+        Ok(Err(err)) => CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: format!("Wayland probe task failed: {err}"),
+            fix: None,
+        },
+        Err(_) => CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "timed out querying Wayland globals after {}s",
+                OVERLAY_PROBE_TIMEOUT.as_secs()
+            ),
             fix: None,
         },
     }
@@ -156,31 +260,75 @@ fn check_stop_state() -> CheckResult {
     }
 }
 
-async fn check_compositor() -> CheckResult {
-    let kind = detect_compositor();
-    match &kind {
-        CompositorKind::Hyprland => match detect_backend() {
+fn compositor_fix_hint(kind: &CompositorKind) -> String {
+    match kind {
+        CompositorKind::Hyprland => {
+            "Ensure you are running inside an active Hyprland session (`HYPRLAND_INSTANCE_SIGNATURE` set) and `hyprctl` is on PATH."
+                .to_string()
+        }
+        CompositorKind::Sway => {
+            "Ensure you are running inside an active Sway session (`SWAYSOCK` set) and `swaymsg` is on PATH."
+                .to_string()
+        }
+        CompositorKind::Gnome | CompositorKind::Kde => {
+            "Ensure `xdg-desktop-portal` (and the GNOME/KDE portal backend) is running on the session D-Bus."
+                .to_string()
+        }
+        CompositorKind::X11 => {
+            "Ensure `DISPLAY` is active and both `wmctrl` and `xdotool` are installed."
+                .to_string()
+        }
+        CompositorKind::WaylandOther(_) | CompositorKind::Unknown => {
+            "Supported backends: Hyprland, Sway, GNOME/KDE portal, and X11.".to_string()
+        }
+    }
+}
+
+async fn check_compositor(kind: &CompositorKind) -> CheckResult {
+    match kind {
+        CompositorKind::Hyprland
+        | CompositorKind::Sway
+        | CompositorKind::Gnome
+        | CompositorKind::Kde
+        | CompositorKind::X11 => match detect_backend() {
             Ok(backend) => {
-                let (size_res, win_res) =
-                    tokio::join!(backend.screen_size(), backend.list_windows());
-                match (size_res, win_res) {
-                    (Ok((w, h)), Ok(windows)) => CheckResult {
-                        name: "Compositor",
-                        status: CheckStatus::Ok,
-                        detail: format!(
-                            "{kind} — IPC active ({w}x{h}, {} mapped window(s))",
-                            windows.len()
-                        ),
-                        fix: None,
-                    },
-                    (Err(e), _) | (_, Err(e)) => CheckResult {
+                let query = tokio::time::timeout(COMPOSITOR_TIMEOUT, async {
+                    tokio::join!(backend.screen_size(), backend.list_windows())
+                })
+                .await;
+
+                match query {
+                    Ok((Ok((w, h)), Ok(windows))) => {
+                        let detail = match kind {
+                            CompositorKind::Gnome | CompositorKind::Kde => format!(
+                                "{kind} — backend active ({w}x{h}; window enumeration via AT-SPI2)"
+                            ),
+                            _ => format!(
+                                "{kind} — IPC active ({w}x{h}, {} mapped window(s))",
+                                windows.len()
+                            ),
+                        };
+                        CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Ok,
+                            detail,
+                            fix: None,
+                        }
+                    }
+                    Ok((Err(e), _)) | Ok((_, Err(e))) => CheckResult {
                         name: "Compositor",
                         status: CheckStatus::Fail,
-                        detail: format!("{kind} detected, but IPC query failed: {e}"),
-                        fix: Some(
-                            "Ensure you are running inside an active Hyprland session (`HYPRLAND_INSTANCE_SIGNATURE` set) and `hyprctl` is on PATH."
-                                .to_string(),
+                        detail: format!("{kind} detected, but backend probe failed: {e}"),
+                        fix: Some(compositor_fix_hint(kind)),
+                    },
+                    Err(_) => CheckResult {
+                        name: "Compositor",
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "{kind} detected, but backend probe timed out after {}s",
+                            COMPOSITOR_TIMEOUT.as_secs()
                         ),
+                        fix: Some(compositor_fix_hint(kind)),
                     },
                 }
             }
@@ -188,20 +336,17 @@ async fn check_compositor() -> CheckResult {
                 name: "Compositor",
                 status: CheckStatus::Fail,
                 detail: format!("{kind} backend init failed: {e}"),
-                fix: None,
+                fix: Some(compositor_fix_hint(kind)),
             },
         },
-        CompositorKind::Sway
-        | CompositorKind::Gnome
-        | CompositorKind::Kde
-        | CompositorKind::WaylandOther(_)
-        | CompositorKind::X11 => CheckResult {
+        CompositorKind::WaylandOther(_) => CheckResult {
             name: "Compositor",
             status: CheckStatus::Warn,
-            detail: format!("{kind} detected (v0.1 currently implements Hyprland; adapter planned in Phase 5)"),
+            detail: format!(
+                "{kind} detected (no built-in adapter yet; supported: Hyprland, Sway, GNOME/KDE portal, X11)"
+            ),
             fix: Some(
-                "See PLAN.md Phase 5 for wlroots, GNOME/KDE xdg-desktop-portal, and X11 backend support."
-                    .to_string(),
+                "See CONTRIBUTING.md to add a CompositorBackend adapter in ~60 lines.".to_string(),
             ),
         },
         CompositorKind::Unknown => CheckResult {
@@ -242,34 +387,25 @@ fn check_uinput() -> CheckResult {
             status: CheckStatus::Fail,
             detail: format!("Cannot open /dev/uinput read/write: {err}"),
             fix: Some(
-                "Add a udev rule and join the `input` group, then log out and back in:\n\
-                 echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/99-uinput.rules\n\
-                 sudo udevadm control --reload-rules && sudo udevadm trigger\n\
-                 sudo usermod -aG input $USER"
+                "Add a udev rule granting your active desktop session uaccess to /dev/uinput (no `input` group required):\n\
+                 echo 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/70-linux-desktop-mcp.rules\n\
+                 sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput"
                     .to_string(),
             ),
         },
     }
 }
 
-async fn check_a11y_status() -> CheckResult {
+async fn check_a11y_status(session: &zbus::Connection) -> CheckResult {
     let name = "Accessibility flag (org.a11y.Status IsEnabled)";
-    let Ok(session) = zbus::Connection::session().await else {
-        return CheckResult {
-            name,
-            status: CheckStatus::Warn,
-            detail: "session D-Bus unavailable".to_string(),
-            fix: None,
-        };
-    };
-    match crate::a11y::read_a11y_status_enabled(&session).await {
-        Some(true) => CheckResult {
+    match tokio::time::timeout(DBUS_TIMEOUT, crate::a11y::read_a11y_status_enabled(session)).await {
+        Ok(Some(true)) => CheckResult {
             name,
             status: CheckStatus::Ok,
             detail: "IsEnabled = true".to_string(),
             fix: None,
         },
-        Some(false) => CheckResult {
+        Ok(Some(false)) => CheckResult {
             name,
             status: CheckStatus::Warn,
             detail: "IsEnabled = false (linux-desktop-mcp sets it to true on first connect)"
@@ -279,42 +415,39 @@ async fn check_a11y_status() -> CheckResult {
                     .to_string(),
             ),
         },
-        None => CheckResult {
+        Ok(None) => CheckResult {
             name,
             status: CheckStatus::Warn,
             detail: "could not read org.a11y.Status IsEnabled".to_string(),
             fix: None,
         },
+        Err(_) => CheckResult {
+            name,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "timed out reading org.a11y.Status IsEnabled after {}s",
+                DBUS_TIMEOUT.as_secs()
+            ),
+            fix: None,
+        },
     }
 }
 
-async fn check_at_spi2() -> CheckResult {
-    let session = match zbus::Connection::session().await {
-        Ok(conn) => conn,
-        Err(err) => {
-            return CheckResult {
-                name: "AT-SPI2 Accessibility Bus",
-                status: CheckStatus::Fail,
-                detail: format!("Cannot connect to session D-Bus: {err}"),
-                fix: Some(
-                    "Ensure `DBUS_SESSION_BUS_ADDRESS` is set in your desktop session.".to_string(),
-                ),
-            };
-        }
-    };
-
-    let address_reply = session
-        .call_method(
+async fn check_at_spi2(session: &zbus::Connection) -> CheckResult {
+    let address_reply = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        session.call_method(
             Some("org.a11y.Bus"),
             "/org/a11y/bus",
             Some("org.a11y.Bus"),
             "GetAddress",
             &(),
-        )
-        .await;
+        ),
+    )
+    .await;
 
     let a11y_address: String = match address_reply {
-        Ok(msg) => match msg.body().deserialize() {
+        Ok(Ok(msg)) => match msg.body().deserialize() {
             Ok(addr) => addr,
             Err(err) => {
                 return CheckResult {
@@ -325,7 +458,7 @@ async fn check_at_spi2() -> CheckResult {
                 };
             }
         },
-        Err(err) => {
+        Ok(Err(err)) => {
             return CheckResult {
                 name: "AT-SPI2 Accessibility Bus",
                 status: CheckStatus::Fail,
@@ -335,6 +468,17 @@ async fn check_at_spi2() -> CheckResult {
                      gsettings set org.gnome.desktop.interface toolkit-accessibility true"
                         .to_string(),
                 ),
+            };
+        }
+        Err(_) => {
+            return CheckResult {
+                name: "AT-SPI2 Accessibility Bus",
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "Timed out calling org.a11y.Bus.GetAddress after {}s",
+                    DBUS_TIMEOUT.as_secs()
+                ),
+                fix: Some("Check `systemctl --user status at-spi-dbus-bus.service`.".to_string()),
             };
         }
     };
@@ -349,13 +493,26 @@ async fn check_at_spi2() -> CheckResult {
     }
 
     let a11y_conn = match zbus::connection::Builder::address(a11y_address.as_str()) {
-        Ok(builder) => match builder.build().await {
-            Ok(conn) => conn,
-            Err(err) => {
+        Ok(builder) => match tokio::time::timeout(DBUS_TIMEOUT, builder.build()).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
                 return CheckResult {
                     name: "AT-SPI2 Accessibility Bus",
                     status: CheckStatus::Fail,
                     detail: format!("Failed to connect to AT-SPI2 bus `{a11y_address}`: {err}"),
+                    fix: Some(
+                        "Check `systemctl --user status at-spi-dbus-bus.service`.".to_string(),
+                    ),
+                };
+            }
+            Err(_) => {
+                return CheckResult {
+                    name: "AT-SPI2 Accessibility Bus",
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "Timed out connecting to AT-SPI2 bus `{a11y_address}` after {}s",
+                        DBUS_TIMEOUT.as_secs()
+                    ),
                     fix: Some(
                         "Check `systemctl --user status at-spi-dbus-bus.service`.".to_string(),
                     ),
@@ -372,18 +529,20 @@ async fn check_at_spi2() -> CheckResult {
         }
     };
 
-    let registry_present: bool = match a11y_conn
-        .call_method(
+    let registry_present: bool = match tokio::time::timeout(
+        DBUS_TIMEOUT,
+        a11y_conn.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "NameHasOwner",
             &("org.a11y.atspi.Registry",),
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(reply) => reply.body().deserialize().unwrap_or(false),
-        Err(_) => false,
+        Ok(Ok(reply)) => reply.body().deserialize().unwrap_or(false),
+        _ => false,
     };
 
     if !registry_present {
@@ -416,16 +575,19 @@ async fn check_at_spi2() -> CheckResult {
 }
 
 async fn query_a11y_root_child_count(conn: &zbus::Connection) -> Option<i32> {
-    let reply = conn
-        .call_method(
+    let reply = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        conn.call_method(
             Some("org.a11y.atspi.Registry"),
             "/org/a11y/atspi/accessible/root",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &("org.a11y.atspi.Accessible", "ChildCount"),
-        )
-        .await
-        .ok()?;
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
     i32::try_from(val).ok()
 }
@@ -451,13 +613,97 @@ fn check_tool(name: &'static str, binary: &str, required: bool, fix_hint: &str) 
     }
 }
 
+fn check_any_tool(
+    name: &'static str,
+    binaries: &[&str],
+    required: bool,
+    fix_hint: &str,
+) -> CheckResult {
+    for &binary in binaries {
+        if let Some(path) = find_in_path(binary) {
+            return CheckResult {
+                name,
+                status: CheckStatus::Ok,
+                detail: format!("Found `{binary}` at {}", path.display()),
+                fix: None,
+            };
+        }
+    }
+    CheckResult {
+        name,
+        status: if required {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Warn
+        },
+        detail: format!("none of `{}` found in PATH", binaries.join("`, `")),
+        fix: Some(fix_hint.to_string()),
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositor_aware_tool_checks_match_session_type() {
+        let hypr_names: Vec<_> = tool_checks_for_compositor(&CompositorKind::Hyprland)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            hypr_names,
+            vec!["Screen capture (grim)", "Clipboard helper (wl-copy)"]
+        );
+
+        let gnome_names: Vec<_> = tool_checks_for_compositor(&CompositorKind::Gnome)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(gnome_names, vec!["Clipboard helper (wl-copy)"]);
+
+        let x11_names: Vec<_> = tool_checks_for_compositor(&CompositorKind::X11)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            x11_names,
+            vec![
+                "X11 window list (wmctrl)",
+                "X11 window control (xdotool)",
+                "Screen capture (import / scrot)",
+                "Clipboard helper (xclip)",
+            ]
+        );
+    }
+
+    #[test]
+    fn executable_check_requires_exec_bit() {
+        let path = std::env::temp_dir().join(format!("ldm-exec-test-{}", std::process::id()));
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&path));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&path));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

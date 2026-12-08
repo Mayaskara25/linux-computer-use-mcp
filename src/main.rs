@@ -220,13 +220,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let backend = detect_backend()?;
             let windows = backend.list_windows().await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&windows)?);
+                out_line(&serde_json::to_string_pretty(&windows)?);
             } else if windows.is_empty() {
-                println!("No mapped windows found (backend: {}).", backend.name());
+                out_line(&format!(
+                    "No mapped windows found (backend: {}).",
+                    backend.name()
+                ));
             } else {
                 for w in &windows {
                     let focus_mark = if w.focused { "*" } else { " " };
-                    println!(
+                    out_line(&format!(
                         "{focus_mark} {}  ws={:<4} {:>4},{:<4} {:>4}x{:<4}  [{:<18}] {}",
                         w.id,
                         w.workspace,
@@ -236,15 +239,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         w.rect.height,
                         w.class,
                         w.title
-                    );
+                    ));
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Focus { window_id } => {
+            activity::check_stop(&activity::state_dir())?;
             let backend = detect_backend()?;
             backend.focus_window(&window_id).await?;
-            println!("Focused window {window_id} via {} backend.", backend.name());
+            out_line(&format!(
+                "Focused window {window_id} via {} backend.",
+                backend.name()
+            ));
             Ok(ExitCode::SUCCESS)
         }
         Commands::Screenshot { output, region } => {
@@ -258,24 +265,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(path) = output {
                 img.save(&path)
                     .with_context(|| format!("Failed to save screenshot to {}", path.display()))?;
-                println!("Saved {w}x{h} screenshot to {}", path.display());
+                out_line(&format!("Saved {w}x{h} screenshot to {}", path.display()));
             } else {
-                println!(
-                    "Captured {w}x{h} RGBA frame via {} backend (pass --output <file.png> to save).",
+                out_line(&format!(
+                    "Captured {w}x{h} RGB frame via {} backend (pass --output <file.png> to save).",
                     backend.name()
-                );
+                ));
             }
             Ok(ExitCode::SUCCESS)
         }
         Commands::TestClick { x, y, button } => {
+            let state_dir = activity::state_dir();
+            activity::check_stop(&state_dir)?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;
+            driver.set_stop_dir(state_dir);
             driver.press(x, y, button).await?;
-            println!(
+            out_line(&format!(
                 "Clicked {:?} at ({x}, {y}) within desktop bounds {:?}.",
                 button, bounds
-            );
+            ));
             Ok(ExitCode::SUCCESS)
         }
         Commands::TestType {
@@ -283,9 +293,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             clipboard: force_clipboard,
             delay_ms,
         } => {
+            let state_dir = activity::state_dir();
+            activity::check_stop(&state_dir)?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;
+            driver.set_stop_dir(state_dir);
             let use_clipboard = force_clipboard || !is_direct_typeable(&text);
             if use_clipboard {
                 clipboard::copy_text(&text).await?;
@@ -293,22 +306,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 driver
                     .hotkey(&["ctrl".to_string(), "v".to_string()])
                     .await?;
-                println!("Pasted {} bytes via clipboard + Ctrl+V.", text.len());
+                out_line(&format!(
+                    "Pasted {} bytes via clipboard + Ctrl+V.",
+                    text.len()
+                ));
             } else {
                 driver.type_ascii(&text, delay_ms).await?;
-                println!(
+                out_line(&format!(
                     "Typed {} ASCII chars via /dev/uinput.",
                     text.chars().count()
-                );
+                ));
             }
             Ok(ExitCode::SUCCESS)
         }
         Commands::TestHotkey { keys } => {
+            let state_dir = activity::state_dir();
+            activity::check_stop(&state_dir)?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;
+            driver.set_stop_dir(state_dir);
             driver.hotkey(&keys).await?;
-            println!("Sent hotkey chord: {}", keys.join("+"));
+            out_line(&format!("Sent hotkey chord: {}", keys.join("+")));
             Ok(ExitCode::SUCCESS)
         }
         Commands::Inspect {
@@ -367,9 +386,22 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
 
             if let Some(path) = output {
-                let mut img = backend.capture_screen(None).await?;
+                let (img_res, bounds_res) =
+                    tokio::join!(backend.capture_screen(None), backend.desktop_bounds());
+                let mut img = img_res?;
+                let (img_w, img_h) = img.dimensions();
+                let bounds = bounds_res.unwrap_or_else(|_| Rect::new(0, 0, img_w, img_h));
+                let sx = f64::from(img_w) / f64::from(bounds.width.max(1));
+                let sy = f64::from(img_h) / f64::from(bounds.height.max(1));
                 let t_som = Instant::now();
-                som::annotate_in_place(&mut img, snap.elements.elements());
+                som::annotate_in_place_transformed(
+                    &mut img,
+                    snap.elements.elements(),
+                    bounds.x,
+                    bounds.y,
+                    sx,
+                    sy,
+                );
                 let som_ms = t_som.elapsed().as_secs_f64() * 1000.0;
                 img.save(&path).with_context(|| {
                     format!("Failed to save annotated PNG to {}", path.display())
@@ -394,14 +426,26 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             allow_workspace,
         } => {
             let mut server = McpServer::new(read_only)?;
-            let allowed = if allow_workspace.is_empty() {
-                std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES")
-                    .map(|v| v.split(',').map(str::to_string).collect())
-                    .unwrap_or_default()
+            let (ws_explicit, raw_allowed) = if !allow_workspace.is_empty() {
+                (true, allow_workspace)
+            } else if let Ok(env_val) = std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES") {
+                (true, vec![env_val])
             } else {
-                allow_workspace
+                (false, Vec::new())
             };
-            server.set_allowed_workspaces(allowed);
+            let parsed_allowed: Vec<String> = raw_allowed
+                .into_iter()
+                .flat_map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if ws_explicit && parsed_allowed.is_empty() {
+                bail!("Workspace allow-list was specified but contained no valid workspace names");
+            }
+            server.set_allowed_workspaces(parsed_allowed);
             let overlay_disabled =
                 std::env::var("LINUX_DESKTOP_MCP_NO_OVERLAY").is_ok_and(|v| v == "1");
             server.enable_activity(!no_overlay && !overlay_disabled);
@@ -528,6 +572,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
             } else {
                 out_line(&serde_json::to_string_pretty(&resp)?);
+                return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -595,6 +640,24 @@ async fn run_bench(runs: usize, skip_pointer: bool) -> Result<()> {
         "ms",
     );
 
+    // 3b. Warm downscaled 1280px capture_screen_scaled() via `grim -s`
+    if bounds.width > 1280 {
+        let scale = 1280.0 / f64::from(bounds.width);
+        let mut scaled_img = backend.capture_screen_scaled(None, Some(scale)).await?;
+        let mut scaled_ms = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            scaled_img = backend.capture_screen_scaled(None, Some(scale)).await?;
+            scaled_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let sdims = scaled_img.dimensions();
+        print_metric(
+            &format!("capture_scaled ({}x{})", sdims.0, sdims.1),
+            &mut scaled_ms,
+            "ms",
+        );
+    }
+
     // 4. Live AT-SPI2 walk + in-place Set-of-Mark overlay latency
     if let Ok(a11y) = A11yClient::connect().await {
         // Pick an accessible window (prefer focused, else any window matching an AT-SPI2 app, else all)
@@ -636,7 +699,7 @@ async fn run_bench(runs: usize, skip_pointer: bool) -> Result<()> {
         print_metric("som_annotate (in-place)", &mut som_us, "us");
         println!(
             "  {:<34} {} bytes (~{} tokens)",
-            "snapshot_size (compact text)",
+            "snapshot_size (verbose text)",
             last_snap.elements.to_verbose_text().len(),
             last_snap.elements.estimated_tokens()
         );

@@ -1,8 +1,10 @@
 pub mod element_map;
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::task::JoinSet;
@@ -18,11 +20,16 @@ const MAX_CONCURRENT_QUERIES: usize = 24;
 const MAX_NODES_VISITED: usize = 2500;
 const MAX_NAME_CHARS: usize = 40;
 const MAX_VALUE_CHARS: usize = 40;
+const MAX_TEXT_NAME_CHARS: i32 = 256;
+const APP_NAME_TIMEOUT: Duration = Duration::from_millis(250);
 const NODE_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+const CACHE_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const SOFT_SNAPSHOT_DEADLINE: Duration = Duration::from_millis(4500);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 // AT-SPI2 state bit positions: values of `AtspiStateType` in
-// /usr/include/at-spi-2.0/atspi/atspi-constants.h (ATSPI_STATE_DEFUNCT = 6, ...).
+// /usr/include/at-spi-2.0/atspi/atspi-constants.h.
+const STATE_ACTIVE: usize = 1;
 const STATE_CHECKED: usize = 4;
 const STATE_COLLAPSED: usize = 5;
 const STATE_DEFUNCT: usize = 6;
@@ -30,19 +37,53 @@ const STATE_EDITABLE: usize = 7;
 const STATE_ENABLED: usize = 8;
 const STATE_EXPANDED: usize = 10;
 const STATE_FOCUSED: usize = 12;
+const STATE_ICONIFIED: usize = 15;
 const STATE_MODAL: usize = 16;
+const STATE_PRESSED: usize = 20;
 const STATE_SELECTED: usize = 23;
 const STATE_SENSITIVE: usize = 24;
 const STATE_SHOWING: usize = 25;
 const STATE_VISIBLE: usize = 30;
 
+const ATSPI_NULL_PATH: &str = "/org/a11y/atspi/null";
+
+type ObjRef = (String, OwnedObjectPath);
+type NodeKey = (Arc<str>, OwnedObjectPath);
+
+/// AT-SPI2 `org.a11y.atspi.Cache.GetItems()` item with explicit child references (`a(so)`).
+type RawCacheItemChildren = (
+    ObjRef,      // accessible object
+    ObjRef,      // application
+    ObjRef,      // parent
+    Vec<ObjRef>, // children
+    Vec<String>, // interfaces
+    String,      // name
+    u32,         // role
+    String,      // description
+    Vec<u32>,    // states
+);
+
+/// AT-SPI2 `org.a11y.atspi.Cache.GetItems()` item with `(index_in_parent, child_count)` (`ii`).
+type RawCacheItemIndexed = (
+    ObjRef,      // accessible object
+    ObjRef,      // application
+    ObjRef,      // parent
+    i32,         // index_in_parent
+    i32,         // child_count
+    Vec<String>, // interfaces
+    String,      // name
+    u32,         // role
+    String,      // description
+    Vec<u32>,    // states
+);
+
 static A11Y_ENABLE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
-/// Best-effort, once per process: set `org.a11y.Status.IsEnabled = true` on the session bus so
-/// toolkits (Chromium/Electron, Qt) that watch this flag start exposing their accessibility tree.
-/// Errors are logged to stderr only.
+/// Best-effort, once per process (retried until a call succeeds): set `org.a11y.Status.IsEnabled =
+/// true` on the session bus so toolkits (Chromium/Electron, Qt) that watch this flag start exposing
+/// their accessibility tree. Errors are logged to stderr only.
 async fn enable_a11y_status(session: &zbus::Connection) {
-    if A11Y_ENABLE_ATTEMPTED.swap(true, Ordering::SeqCst) {
+    if A11Y_ENABLE_ATTEMPTED.load(Ordering::Acquire) {
         return;
     }
     let res = session
@@ -54,8 +95,13 @@ async fn enable_a11y_status(session: &zbus::Connection) {
             &("org.a11y.Status", "IsEnabled", Value::from(true)),
         )
         .await;
-    if let Err(err) = res {
-        eprintln!("linux-desktop-mcp: could not set org.a11y.Status.IsEnabled: {err}");
+    match res {
+        Ok(_) => {
+            A11Y_ENABLE_ATTEMPTED.store(true, Ordering::Release);
+        }
+        Err(err) => {
+            eprintln!("linux-desktop-mcp: could not set org.a11y.Status.IsEnabled: {err}");
+        }
     }
 }
 
@@ -94,6 +140,36 @@ fn is_modal_role(role: &str) -> bool {
     matches!(role, "dialog" | "alert" | "file chooser")
 }
 
+/// Document roles inside which ARIA `role="alert"` is a non-modal live region rather than a
+/// window-blocking dialog.
+fn is_document_role(role: &str) -> bool {
+    matches!(
+        role,
+        "document web" | "document frame" | "document email" | "document text"
+    )
+}
+
+/// Decide whether a node opens a modal scope.
+///
+/// - libadwaita's `AdwAlertDialog` is an in-window `alert` without `STATE_MODAL` outside any
+///   document, so `!in_document && role == "alert"` still opens a modal scope when showing.
+/// - Inside documents (`in_document`), ARIA `role="alert"` is a non-modal toast/banner unless
+///   `STATE_MODAL` is explicitly set.
+/// - Gecko (`lenient_showing`) may omit `STATE_SHOWING` on modal dialogs, so `STATE_VISIBLE`
+///   suffices when `lenient_showing && has_state(states, STATE_MODAL)`.
+fn opens_modal_scope(role: &str, states: &[u32], in_document: bool, lenient_showing: bool) -> bool {
+    if !is_modal_role(role) {
+        return false;
+    }
+    let has_modal = has_state(states, STATE_MODAL);
+    let is_modal = has_modal || (role == "alert" && !in_document);
+    if !is_modal {
+        return false;
+    }
+    has_state(states, STATE_SHOWING)
+        || (lenient_showing && has_modal && has_state(states, STATE_VISIBLE))
+}
+
 /// Full (untruncated) readout of one element, see [`A11yClient::element_text`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ElementText {
@@ -127,9 +203,16 @@ impl ElementText {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SnapshotLimits {
+    max_elements: usize,
+    max_depth: usize,
+    deadline: Instant,
+}
+
 #[derive(Debug, Clone)]
 struct NodeRef {
-    bus_name: String,
+    bus_name: Arc<str>,
     path: OwnedObjectPath,
     depth: usize,
     /// Nearest ancestor that became an element (index into the element list).
@@ -138,16 +221,83 @@ struct NodeRef {
     modal: Option<usize>,
     /// The owning toolkit never sets `STATE_SHOWING` (Gecko), so only `STATE_VISIBLE` is required.
     lenient_showing: bool,
+    /// Whether this node lies inside a web/email/text document.
+    in_document: bool,
+    /// Visible region (screen coordinates) imposed by the nearest scrollable ancestor.
+    clip: Option<Rect>,
 }
 
 #[derive(Debug)]
 struct NodeData {
     node: NodeRef,
-    role: String,
+    role: Cow<'static, str>,
     name: String,
     states: Vec<u32>,
-    children: Vec<(String, OwnedObjectPath)>,
+    children: Vec<ObjRef>,
     extents: Option<Rect>,
+    value: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Depth1Candidate {
+    role: Cow<'static, str>,
+    name: String,
+    states: Vec<u32>,
+}
+
+#[derive(Debug)]
+struct CachedItem {
+    bus: Arc<str>,
+    path: OwnedObjectPath,
+    children: Vec<NodeKey>,
+    interfaces: Vec<String>,
+    name: String,
+    role: u32,
+    description: String,
+    states: Vec<u32>,
+    declared_child_count: Option<usize>,
+}
+
+#[derive(Debug)]
+struct CacheCandidate {
+    bus: Arc<str>,
+    path: OwnedObjectPath,
+    role: Cow<'static, str>,
+    name: String,
+    states: Vec<u32>,
+    depth: usize,
+    parent_cand: Option<usize>,
+    modal: Option<usize>,
+    needs_text_name: bool,
+    fetch_value: ValueFetchKind,
+    lenient_showing: bool,
+    /// Nearest scrollable ancestor candidate (index into the candidate list).
+    clip_cand: Option<usize>,
+    /// Scroll container kept only to supply its rect as a clip region (never an element).
+    clip_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueFetchKind {
+    None,
+    TextPrefix,
+    SliderReadout,
+    SpinNumber,
+}
+
+struct CacheFetchTask {
+    bus: Arc<str>,
+    path: OwnedObjectPath,
+    coord_type: u32,
+    needs_text_name: bool,
+    fetch_value: ValueFetchKind,
+    lenient_showing: bool,
+}
+
+#[derive(Debug)]
+struct CacheDynamicData {
+    extents: Option<Rect>,
+    text_name: Option<String>,
     value: Option<String>,
 }
 
@@ -213,6 +363,12 @@ impl A11yClient {
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
+        let limits = SnapshotLimits {
+            max_elements,
+            max_depth,
+            deadline: Instant::now() + SOFT_SNAPSHOT_DEADLINE,
+        };
+
         let root_children = get_children(
             &self.conn,
             "org.a11y.atspi.Registry",
@@ -221,38 +377,244 @@ impl A11yClient {
         .await
         .context("Failed to list registered AT-SPI2 applications")?;
 
-        let (start_nodes, matched_app) = self.select_target_apps(&root_children, window).await;
+        let (mut start_nodes, matched_app) = self.select_target_apps(&root_children, window).await;
+        if start_nodes.is_empty() {
+            return Ok(SnapshotResult {
+                matched_app,
+                visited_nodes: 0,
+                elements: ElementMap::default(),
+            });
+        }
 
-        let mut start_nodes = start_nodes;
         let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
         for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
             node.lenient_showing = toolkit_omits_showing(&toolkit);
         }
-        let mut queue: VecDeque<NodeRef> = start_nodes.into();
-        let mut elements: Vec<UiElement> = Vec::with_capacity(max_elements.min(256));
+
+        // Fast path: for a single matched application, try `org.a11y.atspi.Cache.GetItems()`
+        // (1 RTT for the entire tree) before falling back to live BFS.
+        if start_nodes.len() == 1
+            && let Some((visited_nodes, elements)) = self
+                .try_snapshot_via_cache(&start_nodes[0], window, limits)
+                .await
+        {
+            return Ok(SnapshotResult {
+                matched_app,
+                visited_nodes,
+                elements,
+            });
+        }
+
+        Ok(self
+            .snapshot_via_live_bfs(start_nodes, matched_app, window, limits)
+            .await)
+    }
+
+    /// Try to snapshot a matched app via `org.a11y.atspi.Cache.GetItems()` on
+    /// `/org/a11y/atspi/cache`. Returns `None` on any error, empty/incomplete cache, or uncached
+    /// surviving subtree so the caller falls back seamlessly to live BFS.
+    async fn try_snapshot_via_cache(
+        &self,
+        app_node: &NodeRef,
+        window: Option<&WindowInfo>,
+        limits: SnapshotLimits,
+    ) -> Option<(usize, ElementMap)> {
+        let remaining = limits.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let cache = tokio::time::timeout(
+            CACHE_CALL_TIMEOUT.min(remaining),
+            fetch_app_cache(&self.conn, &app_node.bus_name),
+        )
+        .await
+        .ok()??;
+
+        let (candidates, modals, visited_nodes) =
+            cache_walk_candidates(&cache, app_node, window, limits.max_depth)?;
+
+        let window_rect = window.map(|w| w.rect);
+        let coord_type: u32 = if window_rect.is_some() { 1 } else { 0 };
+        let mut elements: Vec<UiElement> = Vec::with_capacity(limits.max_elements.min(256));
+        let mut cand_to_el: Vec<Option<usize>> = vec![None; candidates.len()];
+        let mut clips: Vec<Option<Rect>> = vec![None; candidates.len()];
+
+        // Sliding-window concurrent fetch of dynamic data (`GetExtents`, text names, values)
+        // strictly for the surviving actionable candidates, preserving deterministic BFS order.
+        let mut set: JoinSet<(usize, CacheDynamicData)> = JoinSet::new();
+        let mut ready: BTreeMap<usize, CacheDynamicData> = BTreeMap::new();
+        let mut next_spawn = 0usize;
+        let mut next_consume = 0usize;
+
+        while elements.len() < limits.max_elements
+            && Instant::now() < limits.deadline
+            && (next_spawn < candidates.len() || !set.is_empty())
+        {
+            while set.len() < MAX_CONCURRENT_QUERIES
+                && next_spawn < candidates.len()
+                && Instant::now() < limits.deadline
+            {
+                let seq = next_spawn;
+                next_spawn += 1;
+                let cand = &candidates[seq];
+                let conn = self.conn.clone();
+                let task = CacheFetchTask {
+                    bus: Arc::clone(&cand.bus),
+                    path: cand.path.clone(),
+                    coord_type,
+                    needs_text_name: cand.needs_text_name,
+                    fetch_value: cand.fetch_value,
+                    lenient_showing: cand.lenient_showing,
+                };
+                set.spawn(async move {
+                    let dyn_data = tokio::time::timeout(
+                        NODE_CALL_TIMEOUT,
+                        fetch_cache_candidate_dynamic(conn, task),
+                    )
+                    .await
+                    .unwrap_or(CacheDynamicData {
+                        extents: None,
+                        text_name: None,
+                        value: None,
+                    });
+                    (seq, dyn_data)
+                });
+            }
+
+            if set.is_empty() {
+                break;
+            }
+
+            let rem = limits.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let joined = match tokio::time::timeout(rem, set.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) | Err(_) => break,
+            };
+            if let Ok((seq, dyn_data)) = joined {
+                ready.insert(seq, dyn_data);
+            }
+
+            while let Some(dyn_data) = ready.remove(&next_consume) {
+                let idx = next_consume;
+                next_consume += 1;
+
+                let cand = &candidates[idx];
+                let parent_clip = cand.clip_cand.and_then(|c| clips[c]).or(window_rect);
+                if cand.clip_only {
+                    if let Some(raw_rect) = dyn_data.extents {
+                        clips[idx] = Some(narrow_clip(
+                            parent_clip,
+                            normalize_rect(raw_rect, window_rect),
+                        ));
+                    } else {
+                        clips[idx] = parent_clip;
+                    }
+                    continue;
+                }
+                let name = if cand.name.trim().is_empty() {
+                    dyn_data.text_name.unwrap_or_default()
+                } else {
+                    cand.name.clone()
+                };
+                let parent_el = resolve_parent_el(&candidates, &cand_to_el, cand.parent_cand);
+                let cap = effective_element_cap(
+                    &cand.role,
+                    &name,
+                    &elements,
+                    parent_el,
+                    limits.max_elements,
+                );
+                if elements.len() < cap
+                    && is_actionable_role(&cand.role, &name)
+                    && let Some(raw_rect) = dyn_data.extents
+                {
+                    let rect = normalize_rect(raw_rect, window_rect);
+                    if rect.is_non_empty()
+                        && is_on_screen(rect, window_rect)
+                        && mostly_visible(rect, parent_clip)
+                    {
+                        let el_idx = elements.len();
+                        cand_to_el[idx] = Some(el_idx);
+                        elements.push(build_ui_element(
+                            el_idx,
+                            &cand.bus,
+                            cand.path.as_str(),
+                            &cand.role,
+                            &name,
+                            &cand.states,
+                            rect,
+                            cand.depth,
+                            dyn_data.value,
+                            parent_el,
+                            cand.modal,
+                        ));
+                        if elements.len() >= limits.max_elements {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        set.abort_all();
+
+        Some((
+            visited_nodes,
+            ElementMap::from_elements(element_map::finalize(elements)).with_modals(modals),
+        ))
+    }
+
+    /// Sliding-window concurrent live BFS over AT-SPI2 nodes with cycle guard, depth-1
+    /// multi-window filtering, deterministic BFS ordering, and soft deadline partial results.
+    async fn snapshot_via_live_bfs(
+        &self,
+        start_nodes: Vec<NodeRef>,
+        matched_app: Option<String>,
+        window: Option<&WindowInfo>,
+        limits: SnapshotLimits,
+    ) -> SnapshotResult {
+        let mut queue: VecDeque<NodeRef> = VecDeque::with_capacity(start_nodes.len());
+        let mut visited: HashSet<NodeKey> = HashSet::with_capacity(start_nodes.len() * 4);
+        let mut bus_pool: HashMap<String, Arc<str>> = HashMap::new();
+
+        for node in start_nodes {
+            bus_pool
+                .entry(node.bus_name.as_ref().to_string())
+                .or_insert_with(|| Arc::clone(&node.bus_name));
+            if visited.insert((Arc::clone(&node.bus_name), node.path.clone())) {
+                queue.push_back(node);
+            }
+        }
+
+        let mut elements: Vec<UiElement> = Vec::with_capacity(limits.max_elements.min(256));
         let mut modals: Vec<String> = Vec::new();
         let mut visited_nodes = 0usize;
         let window_rect = window.map(|w| w.rect);
 
-        while !queue.is_empty()
-            && elements.len() < max_elements
-            && visited_nodes < MAX_NODES_VISITED
+        let mut set: JoinSet<(usize, Option<NodeData>)> = JoinSet::new();
+        let mut ready: BTreeMap<usize, Option<NodeData>> = BTreeMap::new();
+        let mut next_seq = 0usize;
+        let mut next_consume = 0usize;
+
+        while elements.len() < limits.max_elements
+            && Instant::now() < limits.deadline
+            && (!queue.is_empty() || !set.is_empty())
         {
-            let batch_limit = MAX_CONCURRENT_QUERIES.min(MAX_NODES_VISITED - visited_nodes);
-            let mut batch_nodes = Vec::with_capacity(batch_limit);
-            for _ in 0..batch_limit {
+            while set.len() < MAX_CONCURRENT_QUERIES
+                && visited_nodes < MAX_NODES_VISITED
+                && Instant::now() < limits.deadline
+            {
                 let Some(node) = queue.pop_front() else {
                     break;
                 };
+                let seq = next_seq;
+                next_seq += 1;
                 visited_nodes += 1;
-                batch_nodes.push(node);
-            }
 
-            let batch_len = batch_nodes.len();
-            let mut set = JoinSet::new();
-            for (slot, node) in batch_nodes.into_iter().enumerate() {
                 let conn = self.conn.clone();
-                let want_children = node.depth < max_depth;
+                let want_children = node.depth < limits.max_depth;
                 let has_window_rect = window_rect.is_some();
                 set.spawn(async move {
                     let res = tokio::time::timeout(
@@ -262,25 +624,38 @@ impl A11yClient {
                     .await
                     .ok()
                     .flatten();
-                    (slot, res)
+                    (seq, res)
                 });
             }
 
-            // Collect results by original queue slot so `e1..eN` IDs stay deterministic.
-            let mut ordered: Vec<Option<NodeData>> = (0..batch_len).map(|_| None).collect();
-            while let Some(joined) = set.join_next().await {
-                if let Ok((slot, data)) = joined {
-                    ordered[slot] = data;
-                }
+            if set.is_empty() {
+                break;
             }
 
-            for data in ordered.into_iter().flatten() {
-                // libadwaita's AdwAlertDialog is an in-window `alert` without STATE_MODAL,
-                // yet it blocks the window, so a showing alert always opens a modal scope.
-                let my_modal = if is_modal_role(&data.role)
-                    && (has_state(&data.states, STATE_MODAL) || data.role == "alert")
-                    && has_state(&data.states, STATE_SHOWING)
-                {
+            let remaining = limits.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let joined = match tokio::time::timeout(remaining, set.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) | Err(_) => break,
+            };
+            if let Ok((seq, data)) = joined {
+                ready.insert(seq, data);
+            }
+
+            while let Some(maybe_data) = ready.remove(&next_consume) {
+                next_consume += 1;
+                let Some(data) = maybe_data else {
+                    continue;
+                };
+
+                let my_modal = if opens_modal_scope(
+                    &data.role,
+                    &data.states,
+                    data.node.in_document,
+                    data.node.lenient_showing,
+                ) {
                     modals.push(truncate_clean(&data.name, MAX_NAME_CHARS));
                     Some(modals.len() - 1)
                 } else {
@@ -288,56 +663,80 @@ impl A11yClient {
                 };
                 let mut child_parent = data.node.parent_el;
 
-                // Static text and table cells are lowest priority: they may not crowd out controls.
-                let cap = if element_map::is_soft_role(&data.role) {
-                    max_elements * 3 / 4
-                } else {
-                    max_elements
-                };
+                let cap = effective_element_cap(
+                    &data.role,
+                    &data.name,
+                    &elements,
+                    data.node.parent_el,
+                    limits.max_elements,
+                );
+                let node_clip = data.node.clip.or(window_rect);
+                let mut child_clip = data.node.clip;
+                if wants_clip(&data.role, data.node.in_document, data.node.lenient_showing)
+                    && let Some(raw_rect) = data.extents
+                {
+                    child_clip = Some(narrow_clip(
+                        node_clip,
+                        normalize_rect(raw_rect, window_rect),
+                    ));
+                }
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(raw_rect) = data.extents
                 {
                     let rect = normalize_rect(raw_rect, window_rect);
-                    if rect.is_non_empty() && is_on_screen(rect, window_rect) {
-                        let id = format!("e{}", elements.len() + 1);
-                        child_parent = Some(elements.len());
-                        elements.push(UiElement {
-                            id,
-                            bus: data.node.bus_name.clone(),
-                            path: data.node.path.as_str().to_string(),
-                            role: data.role.clone(),
-                            name: truncate_clean(&data.name, MAX_NAME_CHARS),
+                    if rect.is_non_empty()
+                        && is_on_screen(rect, window_rect)
+                        && mostly_visible(rect, data.node.clip)
+                    {
+                        let el_idx = elements.len();
+                        child_parent = Some(el_idx);
+                        elements.push(build_ui_element(
+                            el_idx,
+                            &data.node.bus_name,
+                            data.node.path.as_str(),
+                            &data.role,
+                            &data.name,
+                            &data.states,
                             rect,
-                            depth: data.node.depth,
-                            focused: has_state(&data.states, STATE_FOCUSED),
-                            // GTK often sets only SENSITIVE (not ENABLED); treat either as enabled.
-                            enabled: data.states.is_empty()
-                                || has_state(&data.states, STATE_ENABLED)
-                                || has_state(&data.states, STATE_SENSITIVE),
-                            // Selected tabs / list items render with the same ✓ flag as checked boxes.
-                            checked: has_state(&data.states, STATE_CHECKED)
-                                || (matches!(
-                                    data.role.as_str(),
-                                    "page tab" | "list item" | "tree item"
-                                ) && has_state(&data.states, STATE_SELECTED)),
-                            expanded: if has_state(&data.states, STATE_EXPANDED) {
-                                Some(true)
-                            } else if has_state(&data.states, STATE_COLLAPSED) {
-                                Some(false)
-                            } else {
-                                None
-                            },
-                            value: data.value.clone(),
-                            parent: data.node.parent_el,
-                            modal: my_modal,
-                        });
+                            data.node.depth,
+                            data.value,
+                            data.node.parent_el,
+                            my_modal,
+                        ));
                     }
                 }
 
-                if data.node.depth < max_depth {
-                    for (child_bus, child_path) in data.children {
-                        if child_bus.is_empty() {
+                if elements.len() >= limits.max_elements {
+                    break;
+                }
+
+                if data.node.depth < limits.max_depth && !data.children.is_empty() {
+                    let children_to_push = if data.node.depth == 0
+                        && data.role == "application"
+                        && data.children.len() > 1
+                        && let Some(win) = window
+                    {
+                        filter_live_depth1_children(
+                            &self.conn,
+                            data.children,
+                            win,
+                            data.node.lenient_showing,
+                            limits.deadline,
+                        )
+                        .await
+                    } else {
+                        data.children
+                    };
+
+                    let child_in_document = data.node.in_document || is_document_role(&data.role);
+                    for (child_bus_raw, child_path) in children_to_push {
+                        if child_bus_raw.is_empty() {
+                            continue;
+                        }
+                        let child_bus =
+                            intern_bus(&child_bus_raw, &data.node.bus_name, &mut bus_pool);
+                        if !visited.insert((Arc::clone(&child_bus), child_path.clone())) {
                             continue;
                         }
                         queue.push_back(NodeRef {
@@ -347,18 +746,21 @@ impl A11yClient {
                             parent_el: child_parent,
                             modal: my_modal,
                             lenient_showing: data.node.lenient_showing,
+                            in_document: child_in_document,
+                            clip: child_clip,
                         });
                     }
                 }
             }
         }
+        set.abort_all();
 
-        Ok(SnapshotResult {
+        SnapshotResult {
             matched_app,
             visited_nodes,
             elements: ElementMap::from_elements(element_map::finalize(elements))
                 .with_modals(modals),
-        })
+        }
     }
 
     /// Read the full accessible name, `Text` interface content (first `max_chars` chars) and
@@ -374,7 +776,7 @@ impl A11yClient {
         let fut = async {
             tokio::join!(
                 get_name(&self.conn, bus, path),
-                get_text_prefix(&self.conn, bus, path, limit),
+                get_text_prefix(&self.conn, bus, path, limit, true),
                 get_value(&self.conn, bus, path)
             )
         };
@@ -388,37 +790,143 @@ impl A11yClient {
         })
     }
 
+    /// Whether the object currently has `STATE_SHOWING` (`None` if it cannot be queried).
+    pub async fn is_showing(&self, bus: &str, path: &str) -> Option<bool> {
+        let states = tokio::time::timeout(Duration::from_secs(2), get_state(&self.conn, bus, path))
+            .await
+            .ok()?;
+        if states.is_empty() || has_state(&states, STATE_DEFUNCT) {
+            return None;
+        }
+        Some(has_state(&states, STATE_SHOWING))
+    }
+
+    /// If `path` is an item of a combo box's popup menu (item -> menu -> combo box), return how
+    /// many `Down` presses reach it after `Home`: the enabled, visible menu items before it in
+    /// the menu's live child list. Read from AT-SPI2 parent/child links, which stay correct even
+    /// though the popup's rects are not (and the snapshot may list only some of its items).
+    /// `None` if the item is not in a combo popup or the chain cannot be read.
+    pub async fn combo_popup_item_downs(&self, bus: &str, path: &str) -> Option<usize> {
+        let fut = async {
+            let (menu_bus, menu_path) = get_parent(&self.conn, bus, path).await?;
+            let (combo_bus, combo_path) =
+                get_parent(&self.conn, &menu_bus, menu_path.as_str()).await?;
+            if get_role_name(&self.conn, &combo_bus, combo_path.as_str()).await? != "combo box" {
+                return None;
+            }
+            let siblings = get_children(&self.conn, &menu_bus, menu_path.as_str())
+                .await
+                .ok()?;
+            let mut downs = 0usize;
+            for (sib_bus, sib_path) in siblings {
+                let sib_bus = if sib_bus.is_empty() {
+                    menu_bus.clone()
+                } else {
+                    sib_bus
+                };
+                if sib_bus == bus && sib_path.as_str() == path {
+                    return Some(downs);
+                }
+                let (role, states) = tokio::join!(
+                    get_role_name(&self.conn, &sib_bus, sib_path.as_str()),
+                    get_state(&self.conn, &sib_bus, sib_path.as_str())
+                );
+                if role.is_some_and(|r| {
+                    matches!(
+                        r.as_ref(),
+                        "menu item" | "check menu item" | "radio menu item"
+                    )
+                }) && has_state(&states, STATE_SENSITIVE)
+                    && has_state(&states, STATE_VISIBLE)
+                {
+                    downs += 1;
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(3), fut)
+            .await
+            .ok()?
+    }
+
     async fn select_target_apps(
         &self,
-        root_children: &[(String, OwnedObjectPath)],
+        root_children: &[ObjRef],
         window: Option<&WindowInfo>,
     ) -> (Vec<NodeRef>, Option<String>) {
         let Some(win) = window else {
             let all = root_children
                 .iter()
                 .map(|(b, p)| NodeRef {
-                    bus_name: b.clone(),
+                    bus_name: Arc::from(b.as_str()),
                     path: p.clone(),
                     depth: 0,
                     parent_el: None,
                     modal: None,
                     lenient_showing: false,
+                    in_document: false,
+                    clip: None,
                 })
                 .collect();
             return (all, None);
         };
 
+        // 1. PID-first match: query ONLY `org.freedesktop.DBus.GetConnectionUnixProcessID`
+        // (handled by the bus daemon — never blocks on frozen apps), and only query `Name` on
+        // the matched application.
+        if let Some(target_pid) = win.pid.and_then(|p| u32::try_from(p).ok()) {
+            let mut set = JoinSet::new();
+            for (slot, (bus, path)) in root_children.iter().enumerate() {
+                let conn = self.conn.clone();
+                let bus = bus.clone();
+                let path = path.clone();
+                set.spawn(async move {
+                    let pid = get_bus_pid(&conn, &bus).await;
+                    (slot, bus, path, pid)
+                });
+            }
+
+            let mut pids = Vec::with_capacity(root_children.len());
+            while let Some(res) = set.join_next().await {
+                if let Ok(item) = res {
+                    pids.push(item);
+                }
+            }
+            pids.sort_by_key(|(slot, _, _, _)| *slot);
+
+            if let Some((_, bus, path, _)) = pids
+                .into_iter()
+                .find(|(_, _, _, pid)| *pid == Some(target_pid))
+            {
+                let name =
+                    get_name_timeout(&self.conn, &bus, path.as_str(), APP_NAME_TIMEOUT).await;
+                let label = if name.is_empty() { bus.clone() } else { name };
+                return (
+                    vec![NodeRef {
+                        bus_name: Arc::from(bus),
+                        path,
+                        depth: 0,
+                        parent_el: None,
+                        modal: None,
+                        lenient_showing: false,
+                        in_document: false,
+                        clip: None,
+                    }],
+                    Some(label),
+                );
+            }
+        }
+
+        // 2. Fallback (no PID or PID mismatch, e.g. sandboxed/Flatpak): query app names with a
+        // strict 250ms per-app timeout so a single frozen app cannot stall window selection.
         let mut set = JoinSet::new();
         for (slot, (bus, path)) in root_children.iter().enumerate() {
             let conn = self.conn.clone();
             let bus = bus.clone();
             let path = path.clone();
             set.spawn(async move {
-                let (pid, name) = tokio::join!(
-                    get_bus_pid(&conn, &bus),
-                    get_name(&conn, &bus, path.as_str())
-                );
-                (slot, bus, path, pid, name)
+                let name = get_name_timeout(&conn, &bus, path.as_str(), APP_NAME_TIMEOUT).await;
+                (slot, bus, path, name)
             });
         }
 
@@ -428,56 +936,755 @@ impl A11yClient {
                 apps.push(item);
             }
         }
-        apps.sort_by_key(|(slot, _, _, _, _)| *slot);
+        apps.sort_by_key(|(slot, _, _, _)| *slot);
 
-        // 1. Exact PID match (fastest and most reliable on Linux/Wayland).
-        if let Some(target_pid) = win.pid
-            && let Some((_, bus, path, _, name)) = apps
-                .iter()
-                .find(|(_, _, _, pid, _)| *pid == Some(target_pid as u32))
+        if let Some((_, bus, path, name)) = apps
+            .into_iter()
+            .find(|(_, _, _, name)| matches_app_name(name, &win.class, &win.title))
         {
-            let label = if name.is_empty() {
-                bus.clone()
-            } else {
-                name.clone()
-            };
             return (
                 vec![NodeRef {
-                    bus_name: bus.clone(),
-                    path: path.clone(),
+                    bus_name: Arc::from(bus),
+                    path,
                     depth: 0,
                     parent_el: None,
                     modal: None,
                     lenient_showing: false,
+                    in_document: false,
+                    clip: None,
                 }],
-                Some(label),
-            );
-        }
-
-        // 2. Fallback: case-insensitive match on window class or title.
-        let class_lower = win.class.to_ascii_lowercase();
-        let title_lower = win.title.to_ascii_lowercase();
-        if let Some((_, bus, path, _, name)) = apps.iter().find(|(_, _, _, _, name)| {
-            let n = name.to_ascii_lowercase();
-            !n.is_empty()
-                && ((!class_lower.is_empty()
-                    && (n.contains(&class_lower) || class_lower.contains(&n)))
-                    || (!title_lower.is_empty() && title_lower.contains(&n)))
-        }) {
-            return (
-                vec![NodeRef {
-                    bus_name: bus.clone(),
-                    path: path.clone(),
-                    depth: 0,
-                    parent_el: None,
-                    modal: None,
-                    lenient_showing: false,
-                }],
-                Some(name.clone()),
+                Some(name),
             );
         }
 
         (Vec::new(), None)
+    }
+}
+
+/// Fallback substring match on application name against window `class` or `title`.
+/// Requires `app_name.len() >= 3` (trimmed) so short names don't spuriously match unrelated titles.
+fn matches_app_name(app_name: &str, class: &str, title: &str) -> bool {
+    let n = app_name.trim().to_ascii_lowercase();
+    if n.len() < 3 {
+        return false;
+    }
+    let class_lower = class.trim().to_ascii_lowercase();
+    let title_lower = title.trim().to_ascii_lowercase();
+    let class_match = !class_lower.is_empty()
+        && (class_lower.contains(&n) || (class_lower.len() >= 3 && n.contains(&class_lower)));
+    let title_match = !title_lower.is_empty() && title_lower.contains(&n);
+    class_match || title_match
+}
+
+fn intern_bus(raw: &str, default_bus: &Arc<str>, pool: &mut HashMap<String, Arc<str>>) -> Arc<str> {
+    if raw.is_empty() || raw == default_bus.as_ref() {
+        Arc::clone(default_bus)
+    } else if let Some(existing) = pool.get(raw) {
+        Arc::clone(existing)
+    } else {
+        let arc: Arc<str> = Arc::from(raw);
+        pool.insert(raw.to_string(), Arc::clone(&arc));
+        arc
+    }
+}
+
+/// Select which depth-1 children of a matched `application` correspond to `win`.
+///
+/// - Defunct children are always dropped.
+/// - Showing `dialog`/`alert`/`file chooser` siblings (and other non-frame popups) are preserved.
+/// - Among `frame`/`window` children, iconified and non-showing frames are skipped (falling back
+///   to visible frames if no frame reports `STATE_SHOWING`), and if multiple frames remain, the
+///   single best match is chosen (preferring `STATE_ACTIVE` when `win.focused`, then title match).
+fn select_depth1_windows(
+    candidates: &[Depth1Candidate],
+    win: &WindowInfo,
+    lenient_showing: bool,
+) -> Vec<bool> {
+    let mut keep = vec![false; candidates.len()];
+    let mut frames: Vec<usize> = Vec::new();
+
+    for (i, c) in candidates.iter().enumerate() {
+        if has_state(&c.states, STATE_DEFUNCT) {
+            continue;
+        }
+        if matches!(c.role.as_ref(), "frame" | "window") {
+            if !has_state(&c.states, STATE_ICONIFIED) {
+                frames.push(i);
+            }
+        } else if is_modal_role(&c.role) {
+            let showing = has_state(&c.states, STATE_SHOWING)
+                || (lenient_showing && has_state(&c.states, STATE_VISIBLE));
+            if !has_state(&c.states, STATE_ICONIFIED) && (c.states.is_empty() || showing) {
+                keep[i] = true;
+            }
+        } else {
+            let showing = if lenient_showing {
+                has_state(&c.states, STATE_VISIBLE)
+            } else {
+                has_state(&c.states, STATE_SHOWING)
+            };
+            if !has_state(&c.states, STATE_ICONIFIED) && (c.states.is_empty() || showing) {
+                keep[i] = true;
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return keep;
+    }
+
+    // Prefer showing frames; if a toolkit omits STATE_SHOWING on frames, fall back to visible ones.
+    let showing_frames: Vec<usize> = frames
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let s = &candidates[i].states;
+            if s.is_empty() {
+                true
+            } else if lenient_showing {
+                has_state(s, STATE_VISIBLE)
+            } else {
+                has_state(s, STATE_SHOWING)
+            }
+        })
+        .collect();
+
+    let eligible = if !showing_frames.is_empty() {
+        showing_frames
+    } else {
+        frames
+            .into_iter()
+            .filter(|&i| {
+                let s = &candidates[i].states;
+                s.is_empty() || has_state(s, STATE_VISIBLE)
+            })
+            .collect()
+    };
+
+    if eligible.is_empty() {
+        return keep;
+    }
+    if eligible.len() == 1 {
+        keep[eligible[0]] = true;
+        return keep;
+    }
+
+    let win_title = win.title.trim().to_ascii_lowercase();
+    let best = eligible.iter().copied().max_by_key(|&i| {
+        let c = &candidates[i];
+        let active = has_state(&c.states, STATE_ACTIVE);
+        let name_lower = c.name.trim().to_ascii_lowercase();
+        let title_score: u8 = if !win_title.is_empty() && !name_lower.is_empty() {
+            if name_lower == win_title {
+                2
+            } else if name_lower.contains(&win_title) || win_title.contains(&name_lower) {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let focused_active = if win.focused { u8::from(active) } else { 0 };
+        let unfocused_inactive = if !win.focused { u8::from(!active) } else { 0 };
+        // Prefer STATE_ACTIVE when `win.focused`, then title match, then inactive when
+        // targeting an unfocused window, and earlier index on exact tie.
+        (
+            focused_active,
+            title_score,
+            unfocused_inactive,
+            usize::MAX - i,
+        )
+    });
+
+    if let Some(idx) = best {
+        keep[idx] = true;
+    }
+    keep
+}
+
+/// Probe `(role, states, name)` for depth-1 children of a multi-window application in live BFS
+/// and return only the children selected by [`select_depth1_windows`].
+async fn filter_live_depth1_children(
+    conn: &zbus::Connection,
+    children: Vec<ObjRef>,
+    win: &WindowInfo,
+    lenient_showing: bool,
+    deadline: Instant,
+) -> Vec<ObjRef> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return children;
+    }
+    let probe_timeout = NODE_CALL_TIMEOUT.min(remaining);
+    let mut set = JoinSet::new();
+    for (slot, (bus, path)) in children.iter().enumerate() {
+        let conn = conn.clone();
+        let bus = bus.clone();
+        let path = path.clone();
+        set.spawn(async move {
+            let probed = tokio::time::timeout(probe_timeout, async {
+                let (role, states, name) = tokio::join!(
+                    get_role_name(&conn, &bus, path.as_str()),
+                    get_state(&conn, &bus, path.as_str()),
+                    get_name(&conn, &bus, path.as_str()),
+                );
+                role.map(|r| Depth1Candidate {
+                    role: r,
+                    name,
+                    states,
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            (slot, probed)
+        });
+    }
+
+    let mut probed: Vec<Option<Depth1Candidate>> = (0..children.len()).map(|_| None).collect();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((slot, item)) = joined {
+            probed[slot] = item;
+        }
+    }
+
+    // Only apply multi-window filtering if every probe succeeded cleanly; otherwise keep all
+    // non-failed children so we never drop the real window on a transient timeout.
+    if probed.iter().any(Option::is_none) {
+        return children;
+    }
+    let candidates: Vec<Depth1Candidate> = probed.into_iter().flatten().collect();
+    let keep = select_depth1_windows(&candidates, win, lenient_showing);
+    children
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(child, k)| k.then_some(child))
+        .collect()
+}
+
+/// Fetch and normalize `org.a11y.atspi.Cache.GetItems()` from `/org/a11y/atspi/cache`.
+async fn fetch_app_cache(
+    conn: &zbus::Connection,
+    app_bus: &Arc<str>,
+) -> Option<HashMap<NodeKey, CachedItem>> {
+    let reply = conn
+        .call_method(
+            Some(app_bus.as_ref()),
+            "/org/a11y/atspi/cache",
+            Some("org.a11y.atspi.Cache"),
+            "GetItems",
+            &(),
+        )
+        .await
+        .ok()?;
+    let body = reply.body();
+    if let Ok(items) = body.deserialize::<Vec<RawCacheItemChildren>>() {
+        return Some(build_cache_from_children_items(items, app_bus));
+    }
+    if let Ok(items) = body.deserialize::<Vec<RawCacheItemIndexed>>() {
+        return Some(build_cache_from_indexed_items(items, app_bus));
+    }
+    None
+}
+
+fn build_cache_from_children_items(
+    items: Vec<RawCacheItemChildren>,
+    app_bus: &Arc<str>,
+) -> HashMap<NodeKey, CachedItem> {
+    let mut pool: HashMap<String, Arc<str>> = HashMap::new();
+    let mut map = HashMap::with_capacity(items.len());
+    for (obj, _app, _parent, raw_children, interfaces, name, role, description, states) in items {
+        let bus = intern_bus(&obj.0, app_bus, &mut pool);
+        let children = raw_children
+            .into_iter()
+            .filter(|(_, p)| p.as_str() != ATSPI_NULL_PATH)
+            .map(|(cbus, cpath)| (intern_bus(&cbus, app_bus, &mut pool), cpath))
+            .collect();
+        let key = (Arc::clone(&bus), obj.1.clone());
+        map.insert(
+            key,
+            CachedItem {
+                bus,
+                path: obj.1,
+                children,
+                interfaces,
+                name,
+                role,
+                description,
+                states,
+                declared_child_count: None,
+            },
+        );
+    }
+    map
+}
+
+/// One cached item's claim to be child `index` of a parent (indexed cache layout).
+struct ParentLink {
+    index: i32,
+    order: usize,
+    key: NodeKey,
+    child_count: usize,
+    named: bool,
+}
+
+/// GTK4 list views leave recycled (unbound) row widgets in the registry cache: they still name
+/// the list as parent, carry index 0, no name and no children, so the cache lists far more
+/// children than the parent's live `child_count` (nautilus: 53 vs 19). When a parent holds more
+/// links than it declares, keep only one link per in-range index, preferring the bound item
+/// (most children, then named). Parents that declare no children are left untouched.
+fn drop_stale_links(links: Vec<ParentLink>, declared: usize) -> Vec<ParentLink> {
+    if links.len() <= declared {
+        return links;
+    }
+    let mut best: BTreeMap<i32, ParentLink> = BTreeMap::new();
+    for link in links {
+        if link.index < 0 || link.index as usize >= declared {
+            continue;
+        }
+        let better = best
+            .get(&link.index)
+            .is_none_or(|cur| (link.child_count, link.named) > (cur.child_count, cur.named));
+        if better {
+            best.insert(link.index, link);
+        }
+    }
+    best.into_values().collect()
+}
+
+fn build_cache_from_indexed_items(
+    items: Vec<RawCacheItemIndexed>,
+    app_bus: &Arc<str>,
+) -> HashMap<NodeKey, CachedItem> {
+    let mut pool: HashMap<String, Arc<str>> = HashMap::new();
+    let mut map = HashMap::with_capacity(items.len());
+    let mut parent_links: HashMap<NodeKey, Vec<ParentLink>> = HashMap::new();
+
+    for (
+        order,
+        (
+            obj,
+            _app,
+            parent,
+            index_in_parent,
+            child_count,
+            interfaces,
+            name,
+            role,
+            description,
+            states,
+        ),
+    ) in items.into_iter().enumerate()
+    {
+        let bus = intern_bus(&obj.0, app_bus, &mut pool);
+        let key = (Arc::clone(&bus), obj.1.clone());
+
+        if parent.1.as_str() != ATSPI_NULL_PATH {
+            let pbus = intern_bus(&parent.0, app_bus, &mut pool);
+            let pkey = (pbus, parent.1);
+            if pkey != key {
+                parent_links.entry(pkey).or_default().push(ParentLink {
+                    index: index_in_parent,
+                    order,
+                    key: key.clone(),
+                    child_count: child_count.max(0) as usize,
+                    named: !name.is_empty(),
+                });
+            }
+        }
+
+        map.insert(
+            key,
+            CachedItem {
+                bus,
+                path: obj.1,
+                children: Vec::new(),
+                interfaces,
+                name,
+                role,
+                description,
+                states,
+                declared_child_count: Some(child_count.max(0) as usize),
+            },
+        );
+    }
+
+    for (pkey, mut links) in parent_links {
+        if let Some(parent_item) = map.get_mut(&pkey) {
+            if let Some(declared) = parent_item.declared_child_count.filter(|d| *d > 0) {
+                links = drop_stale_links(links, declared);
+            }
+            links.sort_by_key(|l| (l.index, l.order));
+            parent_item.children = links.into_iter().map(|l| l.key).collect();
+        }
+    }
+
+    map
+}
+
+/// Walk the in-RAM `Cache.GetItems()` tree in deterministic BFS order, pruning defunct,
+/// invisible, and inactive-window subtrees before issuing any per-node D-Bus calls.
+///
+/// Returns `None` if the cache is empty/incomplete or a surviving node references an uncached
+/// subtree (so the caller falls back seamlessly to live BFS).
+fn cache_walk_candidates(
+    cache: &HashMap<NodeKey, CachedItem>,
+    app_node: &NodeRef,
+    window: Option<&WindowInfo>,
+    max_depth: usize,
+) -> Option<(Vec<CacheCandidate>, Vec<String>, usize)> {
+    if cache.len() <= 1 {
+        return None;
+    }
+    let root_key = (Arc::clone(&app_node.bus_name), app_node.path.clone());
+    let root_item = cache.get(&root_key)?;
+    if root_item.children.is_empty() && root_item.declared_child_count.is_some_and(|c| c > 0) {
+        return None;
+    }
+
+    struct WalkEntry {
+        key: NodeKey,
+        depth: usize,
+        parent_cand: Option<usize>,
+        modal: Option<usize>,
+        in_document: bool,
+        clip_cand: Option<usize>,
+    }
+
+    let mut queue: VecDeque<WalkEntry> = VecDeque::new();
+    let mut visited: HashSet<NodeKey> = HashSet::with_capacity(cache.len().min(MAX_NODES_VISITED));
+    visited.insert(root_key.clone());
+    queue.push_back(WalkEntry {
+        key: root_key,
+        depth: 0,
+        parent_cand: None,
+        modal: None,
+        in_document: false,
+        clip_cand: None,
+    });
+
+    let mut candidates: Vec<CacheCandidate> = Vec::new();
+    let mut modals: Vec<String> = Vec::new();
+    let mut visited_nodes = 0usize;
+    let lenient_showing = app_node.lenient_showing;
+
+    while let Some(entry) = queue.pop_front() {
+        if visited_nodes >= MAX_NODES_VISITED {
+            break;
+        }
+        visited_nodes += 1;
+
+        let item = cache.get(&entry.key)?;
+        let mut role = role_name_from_id(item.role);
+        if role == "text" && has_state(&item.states, STATE_EDITABLE) {
+            role = Cow::Borrowed("entry");
+        }
+        if has_state(&item.states, STATE_DEFUNCT) {
+            continue;
+        }
+        if should_prune(&role, &item.states, entry.depth, lenient_showing) {
+            continue;
+        }
+
+        // If a surviving node reports more children than are present in the cache, fall back to
+        // live BFS so lazy/cross-process subtrees (e.g. Firefox web documents) are never missed.
+        if entry.depth < max_depth
+            && item
+                .declared_child_count
+                .is_some_and(|declared| declared > item.children.len())
+        {
+            return None;
+        }
+
+        let my_modal = if opens_modal_scope(&role, &item.states, entry.in_document, lenient_showing)
+        {
+            modals.push(truncate_clean(&item.name, MAX_NAME_CHARS));
+            Some(modals.len() - 1)
+        } else {
+            entry.modal
+        };
+
+        let mut child_parent_cand = entry.parent_cand;
+        let mut child_clip_cand = entry.clip_cand;
+        if wants_clip(&role, entry.in_document, lenient_showing)
+            && has_interface(&item.interfaces, "Component")
+        {
+            child_clip_cand = Some(candidates.len());
+            candidates.push(CacheCandidate {
+                bus: Arc::clone(&item.bus),
+                path: item.path.clone(),
+                role: role.clone(),
+                name: String::new(),
+                states: item.states.clone(),
+                depth: entry.depth,
+                parent_cand: entry.parent_cand,
+                modal: my_modal,
+                needs_text_name: false,
+                fetch_value: ValueFetchKind::None,
+                lenient_showing,
+                clip_cand: entry.clip_cand,
+                clip_only: true,
+            });
+        }
+        if is_potentially_actionable_role(&role) && has_interface(&item.interfaces, "Component") {
+            let name = if item.name.trim().is_empty()
+                && uses_description_fallback(&role)
+                && !item.description.trim().is_empty()
+            {
+                item.description.clone()
+            } else {
+                item.name.clone()
+            };
+            let needs_text_name = name.trim().is_empty()
+                && reads_text_as_name(&role)
+                && has_interface(&item.interfaces, "Text");
+            let fetch_value = value_fetch_kind(&role, &item.interfaces);
+
+            child_parent_cand = Some(candidates.len());
+            candidates.push(CacheCandidate {
+                bus: Arc::clone(&item.bus),
+                path: item.path.clone(),
+                role: role.clone(),
+                name,
+                states: item.states.clone(),
+                depth: entry.depth,
+                parent_cand: entry.parent_cand,
+                modal: my_modal,
+                needs_text_name,
+                fetch_value,
+                lenient_showing,
+                clip_cand: entry.clip_cand,
+                clip_only: false,
+            });
+        }
+
+        if entry.depth >= max_depth || item.children.is_empty() {
+            continue;
+        }
+
+        let child_in_document = entry.in_document || is_document_role(&role);
+        if entry.depth == 0
+            && role == "application"
+            && item.children.len() > 1
+            && let Some(win) = window
+        {
+            let mut d1_candidates = Vec::with_capacity(item.children.len());
+            for child_key in &item.children {
+                let child_item = cache.get(child_key)?;
+                d1_candidates.push(Depth1Candidate {
+                    role: role_name_from_id(child_item.role),
+                    name: child_item.name.clone(),
+                    states: child_item.states.clone(),
+                });
+            }
+            let keep = select_depth1_windows(&d1_candidates, win, lenient_showing);
+            for (child_key, kept) in item.children.iter().zip(keep) {
+                if kept && visited.insert(child_key.clone()) {
+                    queue.push_back(WalkEntry {
+                        key: child_key.clone(),
+                        depth: 1,
+                        parent_cand: child_parent_cand,
+                        modal: my_modal,
+                        in_document: child_in_document,
+                        clip_cand: child_clip_cand,
+                    });
+                }
+            }
+        } else {
+            for child_key in &item.children {
+                if visited.insert(child_key.clone()) {
+                    queue.push_back(WalkEntry {
+                        key: child_key.clone(),
+                        depth: entry.depth + 1,
+                        parent_cand: child_parent_cand,
+                        modal: my_modal,
+                        in_document: child_in_document,
+                        clip_cand: child_clip_cand,
+                    });
+                }
+            }
+        }
+    }
+
+    Some((candidates, modals, visited_nodes))
+}
+
+/// True if `interfaces` is empty (cache omitted interface list) or contains `org.a11y.atspi.<suffix>`.
+fn has_interface(interfaces: &[String], short_name: &str) -> bool {
+    if interfaces.is_empty() {
+        return true;
+    }
+    interfaces.iter().any(|iface| {
+        iface == short_name || iface.strip_prefix("org.a11y.atspi.") == Some(short_name)
+    })
+}
+
+fn value_fetch_kind(role: &str, interfaces: &[String]) -> ValueFetchKind {
+    match role {
+        "entry" | "combo box" | "autocomplete" if has_interface(interfaces, "Text") => {
+            ValueFetchKind::TextPrefix
+        }
+        "slider" | "progress bar" | "level bar" if has_interface(interfaces, "Value") => {
+            ValueFetchKind::SliderReadout
+        }
+        "spin button" if has_interface(interfaces, "Value") => ValueFetchKind::SpinNumber,
+        _ => ValueFetchKind::None,
+    }
+}
+
+async fn fetch_cache_candidate_dynamic(
+    conn: zbus::Connection,
+    task: CacheFetchTask,
+) -> CacheDynamicData {
+    let bus_str = task.bus.as_ref();
+    let path_str = task.path.as_str();
+    let (extents, text_name, value) = tokio::join!(
+        get_extents(&conn, bus_str, path_str, task.coord_type),
+        async {
+            if task.needs_text_name {
+                get_text_all(&conn, bus_str, path_str, task.lenient_showing).await
+            } else {
+                None
+            }
+        },
+        async {
+            match task.fetch_value {
+                ValueFetchKind::None => None,
+                ValueFetchKind::TextPrefix => get_text_prefix(
+                    &conn,
+                    bus_str,
+                    path_str,
+                    (MAX_VALUE_CHARS + 1) as i32,
+                    task.lenient_showing,
+                )
+                .await
+                .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
+                .filter(|t| !t.is_empty()),
+                ValueFetchKind::SliderReadout => get_slider_readout(&conn, bus_str, path_str).await,
+                ValueFetchKind::SpinNumber => {
+                    get_value(&conn, bus_str, path_str).await.map(format_number)
+                }
+            }
+        }
+    );
+    CacheDynamicData {
+        extents,
+        text_name,
+        value,
+    }
+}
+
+fn resolve_parent_el(
+    candidates: &[CacheCandidate],
+    cand_to_el: &[Option<usize>],
+    mut parent_cand: Option<usize>,
+) -> Option<usize> {
+    let mut hops = 0;
+    while let Some(cidx) = parent_cand {
+        if let Some(el_idx) = cand_to_el[cidx] {
+            return Some(el_idx);
+        }
+        hops += 1;
+        if hops > candidates.len() {
+            break;
+        }
+        parent_cand = candidates[cidx].parent_cand;
+    }
+    None
+}
+
+/// True if an ancestor within [`element_map::NAME_DERIVE_HOPS`] is an unnamed container whose name
+/// will be derived from this child during [`element_map::finalize`].
+fn has_unnamed_deriving_ancestor(elements: &[UiElement], mut parent_el: Option<usize>) -> bool {
+    let mut hops = 0;
+    while let Some(idx) = parent_el {
+        if hops >= element_map::NAME_DERIVE_HOPS {
+            break;
+        }
+        let Some(el) = elements.get(idx) else {
+            break;
+        };
+        if el.name.is_empty() && element_map::takes_derived_name(&el.role) {
+            return true;
+        }
+        parent_el = el.parent;
+        hops += 1;
+    }
+    false
+}
+
+/// Static text and table cells are capped at 75% of `max_elements` so they don't crowd out
+/// controls, EXCEPT named children of unnamed `takes_derived_name` parents so `finalize()`
+/// doesn't lose table row / list item names.
+fn effective_element_cap(
+    role: &str,
+    name: &str,
+    elements: &[UiElement],
+    parent_el: Option<usize>,
+    max_elements: usize,
+) -> usize {
+    let names_unnamed_ancestor = (element_map::is_text_role(role) || role == "table cell")
+        && !name.trim().is_empty()
+        && has_unnamed_deriving_ancestor(elements, parent_el);
+    if element_map::is_soft_role(role) && !names_unnamed_ancestor {
+        max_elements * 3 / 4
+    } else {
+        max_elements
+    }
+}
+
+fn is_enabled_state(role: &str, states: &[u32]) -> bool {
+    element_map::is_text_role(role)
+        || states.is_empty()
+        || has_state(states, STATE_ENABLED)
+        || has_state(states, STATE_SENSITIVE)
+}
+
+fn is_checked_state(role: &str, states: &[u32]) -> bool {
+    has_state(states, STATE_CHECKED)
+        || (role == "toggle button" && has_state(states, STATE_PRESSED))
+        || (matches!(
+            role,
+            "page tab" | "list item" | "tree item" | "table row" | "table cell"
+        ) && has_state(states, STATE_SELECTED))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ui_element(
+    el_idx: usize,
+    bus: &Arc<str>,
+    path: &str,
+    role: &str,
+    name: &str,
+    states: &[u32],
+    rect: Rect,
+    depth: usize,
+    value: Option<String>,
+    parent: Option<usize>,
+    modal: Option<usize>,
+) -> UiElement {
+    UiElement {
+        id: format!("e{}", el_idx + 1),
+        bus: bus.as_ref().to_string(),
+        path: path.to_string(),
+        role: role.to_string(),
+        name: truncate_clean(name, MAX_NAME_CHARS),
+        rect,
+        depth,
+        focused: has_state(states, STATE_FOCUSED),
+        enabled: is_enabled_state(role, states),
+        checked: is_checked_state(role, states),
+        expanded: if has_state(states, STATE_EXPANDED) {
+            Some(true)
+        } else if has_state(states, STATE_COLLAPSED) {
+            Some(false)
+        } else {
+            None
+        },
+        value,
+        parent,
+        modal,
     }
 }
 
@@ -489,14 +1696,14 @@ async fn fetch_node_data(
     want_children: bool,
     has_window_rect: bool,
 ) -> Option<NodeData> {
-    let bus = node.bus_name.as_str();
+    let bus = node.bus_name.as_ref();
     let path = node.path.as_str();
 
     let (role, states) = tokio::join!(get_role_name(&conn, bus, path), get_state(&conn, bus, path));
     let mut role = role?;
     // GTK4 exposes editable text views as an unnamed `text`; treat them as inputs.
     if role == "text" && has_state(&states, STATE_EDITABLE) {
-        role = "entry".to_string();
+        role = Cow::Borrowed("entry");
     }
 
     if has_state(&states, STATE_DEFUNCT) {
@@ -509,6 +1716,7 @@ async fn fetch_node_data(
 
     let maybe_actionable = is_potentially_actionable_role(&role);
     let coord_type: u32 = if has_window_rect { 1 } else { 0 }; // 1 = WINDOW, 0 = SCREEN
+    let lenient_showing = node.lenient_showing;
 
     let wants_name = maybe_actionable || is_modal_role(&role);
     let (name, children, extents, value) = tokio::join!(
@@ -517,10 +1725,17 @@ async fn fetch_node_data(
                 return String::new();
             }
             let name = get_name(&conn, bus, path).await;
-            // Firefox `<pre>`/paragraphs and some labels carry their text only in the Text
-            // interface: one extra call, only for these roles and only when the name is empty.
-            if name.trim().is_empty() && reads_text_as_name(&role) {
-                return get_text_all(&conn, bus, path).await.unwrap_or_default();
+            if name.trim().is_empty() {
+                // Firefox `<pre>`/paragraphs and some labels carry their text only in the Text
+                // interface; icon-only interactive controls often carry their label in Description.
+                if reads_text_as_name(&role) {
+                    return get_text_all(&conn, bus, path, lenient_showing)
+                        .await
+                        .unwrap_or_default();
+                }
+                if uses_description_fallback(&role) {
+                    return get_description(&conn, bus, path).await;
+                }
             }
             name
         },
@@ -532,22 +1747,28 @@ async fn fetch_node_data(
             }
         },
         async {
-            if maybe_actionable {
+            if maybe_actionable || wants_clip(&role, node.in_document, lenient_showing) {
                 get_extents(&conn, bus, path, coord_type).await
             } else {
                 None
             }
         },
         async {
-            match role.as_str() {
+            match role.as_ref() {
                 // Firefox's URL bar is a `combo box` with a Text interface; GTK combos have none.
-                "entry" | "combo box" => {
-                    get_text_prefix(&conn, bus, path, (MAX_VALUE_CHARS + 1) as i32)
-                        .await
-                        .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
-                        .filter(|t| !t.is_empty())
+                "entry" | "combo box" | "autocomplete" => get_text_prefix(
+                    &conn,
+                    bus,
+                    path,
+                    (MAX_VALUE_CHARS + 1) as i32,
+                    lenient_showing,
+                )
+                .await
+                .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
+                .filter(|t| !t.is_empty()),
+                "slider" | "progress bar" | "level bar" => {
+                    get_slider_readout(&conn, bus, path).await
                 }
-                "slider" => get_slider_readout(&conn, bus, path).await,
                 "spin button" => get_value(&conn, bus, path).await.map(format_number),
                 _ => None,
             }
@@ -579,11 +1800,7 @@ async fn get_bus_pid(conn: &zbus::Connection, bus_name: &str) -> Option<u32> {
     reply.body().deserialize().ok()
 }
 
-async fn get_children(
-    conn: &zbus::Connection,
-    bus_name: &str,
-    path: &str,
-) -> Result<Vec<(String, OwnedObjectPath)>> {
+async fn get_children(conn: &zbus::Connection, bus_name: &str, path: &str) -> Result<Vec<ObjRef>> {
     let reply = conn
         .call_method(
             Some(bus_name),
@@ -593,14 +1810,18 @@ async fn get_children(
             &(),
         )
         .await?;
-    let children: Vec<(String, OwnedObjectPath)> = reply.body().deserialize()?;
+    let children: Vec<ObjRef> = reply.body().deserialize()?;
     Ok(children)
 }
 
 /// Fetch the role via the numeric `GetRole` (AtspiRole enum) and map it to a canonical
 /// libatspi-style name. Toolkits disagree on `GetRoleName` strings (GTK4 says `tab` and
 /// `text box` where GTK3 says `page tab` and `text`), so the numeric ID is authoritative.
-async fn get_role_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
+async fn get_role_name(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    path: &str,
+) -> Option<Cow<'static, str>> {
     let reply = conn
         .call_method(
             Some(bus_name),
@@ -616,37 +1837,45 @@ async fn get_role_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> O
 }
 
 /// Map `AtspiRole` numeric IDs (atspi-constants.h) to the names used throughout this crate.
-fn role_name_from_id(id: u32) -> String {
+fn role_name_from_id(id: u32) -> Cow<'static, str> {
     let name = match id {
         2 => "alert",
         7 => "check box",
         8 => "check menu item",
+        10 => "column header",
         11 => "combo box",
         16 => "dialog",
         19 => "file chooser",
         23 => "frame",
         28 => "internal frame",
         29 => "label",
+        31 => "list",
         32 => "list item",
         33 => "menu",
         35 => "menu item",
         37 => "page tab",
         40 => "password text",
+        42 => "progress bar",
         43 => "push button",
         44 => "radio button",
         45 => "radio menu item",
+        47 => "row header",
+        49 => "scroll pane",
         51 => "slider",
         52 => "spin button",
-        61 => "text",
         55 => "table",
         56 => "table cell",
         57 => "table column header",
         58 => "table row header",
+        61 => "text",
         62 => "toggle button",
+        65 => "tree",
         66 => "tree table",
+        68 => "viewport",
         69 => "window",
         73 => "paragraph",
         75 => "application",
+        76 => "autocomplete",
         78 => "embedded component",
         79 => "entry",
         81 => "caption",
@@ -656,12 +1885,18 @@ fn role_name_from_id(id: u32) -> String {
         88 => "link",
         90 => "table row",
         91 => "tree item",
+        92 => "document spreadsheet",
+        93 => "document presentation",
+        94 => "document text",
         95 => "document web",
+        96 => "document email",
+        103 => "level bar",
         116 => "static",
+        129 => "push button menu",
         130 => "switch",
-        other => return format!("role#{other}"),
+        other => return Cow::Owned(format!("role#{other}")),
     };
-    name.to_string()
+    Cow::Borrowed(name)
 }
 
 async fn get_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> String {
@@ -681,6 +1916,53 @@ async fn get_name(conn: &zbus::Connection, bus_name: &str, path: &str) -> String
         return String::new();
     };
     String::try_from(val).unwrap_or_default()
+}
+
+async fn get_name_timeout(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    path: &str,
+    timeout: Duration,
+) -> String {
+    tokio::time::timeout(timeout, get_name(conn, bus_name, path))
+        .await
+        .unwrap_or_default()
+}
+
+async fn get_description(conn: &zbus::Connection, bus_name: &str, path: &str) -> String {
+    let Ok(reply) = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.a11y.atspi.Accessible", "Description"),
+        )
+        .await
+    else {
+        return String::new();
+    };
+    let Ok(val) = reply.body().deserialize::<OwnedValue>() else {
+        return String::new();
+    };
+    String::try_from(val).unwrap_or_default()
+}
+
+/// `Accessible.Parent` as `(bus, path)`; `None` for roots or on error.
+async fn get_parent(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<ObjRef> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.a11y.atspi.Accessible", "Parent"),
+        )
+        .await
+        .ok()?;
+    let val = reply.body().deserialize::<OwnedValue>().ok()?;
+    let parent = ObjRef::try_from(val).ok()?;
+    (parent.1.as_str() != ATSPI_NULL_PATH && !parent.0.is_empty()).then_some(parent)
 }
 
 async fn get_state(conn: &zbus::Connection, bus_name: &str, path: &str) -> Vec<u32> {
@@ -744,29 +2026,48 @@ fn clamp_text_end(count: i32, limit: i32) -> i32 {
     limit.clamp(0, count.max(0))
 }
 
-/// First `limit` characters of the `Text` interface (`None` if the interface is missing).
+/// First `limit` characters of the `Text` interface (`None` if the interface is missing), cleaned
+/// of U+FFFC placeholders. When `clamp_to_count` is `false` (non-Gecko toolkits), skips the
+/// `CharacterCount` pre-flight RTT and calls `GetText(0, limit)` directly.
 async fn get_text_prefix(
     conn: &zbus::Connection,
     bus_name: &str,
     path: &str,
     limit: i32,
+    clamp_to_count: bool,
 ) -> Option<String> {
-    let count = get_char_count(conn, bus_name, path).await?;
-    let end = clamp_text_end(count, limit);
+    if limit <= 0 {
+        return Some(String::new());
+    }
+    let end = if clamp_to_count {
+        let count = get_char_count(conn, bus_name, path).await?;
+        clamp_text_end(count, limit)
+    } else {
+        limit
+    };
     if end == 0 {
         return Some(String::new());
     }
-    call_get_text(conn, bus_name, path, end).await
+    let text = call_get_text(conn, bus_name, path, end).await?;
+    Some(strip_object_chars(&text))
 }
 
-/// Whole `Text` content in one call (`end = -1`), cleaned of object-replacement characters.
-async fn get_text_all(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
-    let t = call_get_text(conn, bus_name, path, -1).await?;
-    Some(strip_object_chars(&t))
+/// Bounded `Text` readout (capped at [`MAX_TEXT_NAME_CHARS`] characters, clamped via
+/// `CharacterCount` on Gecko) cleaned of object-replacement characters.
+async fn get_text_all(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    path: &str,
+    lenient_showing: bool,
+) -> Option<String> {
+    get_text_prefix(conn, bus_name, path, MAX_TEXT_NAME_CHARS, lenient_showing).await
 }
 
 /// Drop U+FFFC (embedded-object placeholders that Gecko leaves in container text).
 fn strip_object_chars(s: &str) -> String {
+    if !s.contains('\u{fffc}') {
+        return s.to_string();
+    }
     s.chars().filter(|&c| c != '\u{fffc}').collect()
 }
 
@@ -794,23 +2095,52 @@ async fn get_value(conn: &zbus::Connection, bus_name: &str, path: &str) -> Optio
     get_value_prop(conn, bus_name, path, "CurrentValue").await
 }
 
-/// Slider readout as a percentage of its range (`75%`), falling back to the raw value
-/// when the range is unknown or degenerate (raw values like `49151` mean nothing to a model).
+/// Slider/progress readout as a percentage of its range (`75%`), fetched in a single
+/// `org.freedesktop.DBus.Properties.GetAll("org.a11y.atspi.Value")` RTT. Falls back to the raw
+/// value when the range is unknown or degenerate.
 async fn get_slider_readout(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
-    let (cur, min, max) = tokio::join!(
-        get_value_prop(conn, bus_name, path, "CurrentValue"),
-        get_value_prop(conn, bus_name, path, "MinimumValue"),
-        get_value_prop(conn, bus_name, path, "MaximumValue"),
-    );
-    let cur = cur?;
-    Some(match (min, max) {
-        (Some(lo), Some(hi)) if hi > lo => format_percent(cur, lo, hi),
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.a11y.atspi.Value",),
+        )
+        .await
+        .ok()?;
+    let mut props: HashMap<String, OwnedValue> = reply.body().deserialize().ok()?;
+    let cur = props
+        .remove("CurrentValue")
+        .and_then(|v| f64::try_from(v).ok())?;
+    let min = props
+        .remove("MinimumValue")
+        .and_then(|v| f64::try_from(v).ok());
+    let max = props
+        .remove("MaximumValue")
+        .and_then(|v| f64::try_from(v).ok());
+    Some(format_slider_value(cur, min, max))
+}
+
+fn format_slider_value(cur: f64, min: Option<f64>, max: Option<f64>) -> String {
+    match (min, max) {
+        (Some(lo), Some(hi)) if cur.is_finite() && lo.is_finite() && hi.is_finite() && hi > lo => {
+            format_percent(cur, lo, hi)
+        }
         _ => format_number(cur),
-    })
+    }
 }
 
 fn format_percent(cur: f64, lo: f64, hi: f64) -> String {
-    format!("{}%", (((cur - lo) / (hi - lo)) * 100.0).round() as i64)
+    let span = hi - lo;
+    if !cur.is_finite() || !lo.is_finite() || !hi.is_finite() || !span.is_finite() || span <= 0.0 {
+        return format_number(cur);
+    }
+    let pct = ((cur - lo) / span) * 100.0;
+    if !pct.is_finite() {
+        return format_number(cur);
+    }
+    format!("{}%", pct.round() as i64)
 }
 
 async fn get_value_prop(
@@ -834,7 +2164,7 @@ async fn get_value_prop(
 }
 
 fn format_number(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         format!("{v:.2}")
@@ -854,6 +2184,7 @@ fn is_potentially_actionable_role(role: &str) -> bool {
         role,
         "push button"
             | "button"
+            | "push button menu"
             | "toggle button"
             | "check box"
             | "radio button"
@@ -865,12 +2196,17 @@ fn is_potentially_actionable_role(role: &str) -> bool {
             | "entry"
             | "password text"
             | "combo box"
+            | "autocomplete"
             | "page tab"
             | "list item"
             | "tree item"
             | "spin button"
             | "slider"
+            | "progress bar"
+            | "level bar"
             | "switch"
+            | "column header"
+            | "row header"
             | "text"
             | "heading"
             | "table row"
@@ -880,6 +2216,23 @@ fn is_potentially_actionable_role(role: &str) -> bool {
             | "paragraph"
             | "section"
             | "caption"
+    )
+}
+
+/// Interactive controls whose `Accessible.Description` is used as a fallback label when their
+/// accessible `Name` is empty (e.g. icon-only toolbar buttons).
+fn uses_description_fallback(role: &str) -> bool {
+    matches!(
+        role,
+        "push button"
+            | "button"
+            | "push button menu"
+            | "toggle button"
+            | "link"
+            | "menu item"
+            | "check menu item"
+            | "radio menu item"
+            | "menu"
     )
 }
 
@@ -917,7 +2270,14 @@ fn should_prune(role: &str, states: &[u32], depth: usize, lenient_showing: bool)
     }
     let is_content_container = matches!(
         role,
-        "document web" | "document frame" | "internal frame" | "embedded component"
+        "document web"
+            | "document frame"
+            | "document spreadsheet"
+            | "document presentation"
+            | "document text"
+            | "document email"
+            | "internal frame"
+            | "embedded component"
     );
     let lenient = if lenient_showing {
         !is_content_container
@@ -938,7 +2298,8 @@ async fn futures_toolkits(conn: &zbus::Connection, nodes: &[NodeRef]) -> Vec<Str
     let mut set = JoinSet::new();
     for (slot, node) in nodes.iter().enumerate() {
         let conn = conn.clone();
-        let (bus, path) = (node.bus_name.clone(), node.path.clone());
+        let bus = Arc::clone(&node.bus_name);
+        let path = node.path.clone();
         set.spawn(async move { (slot, get_toolkit_name(&conn, &bus, path.as_str()).await) });
     }
     let mut out = vec![String::new(); nodes.len()];
@@ -979,18 +2340,66 @@ fn normalize_rect(raw: Rect, window_rect: Option<Rect>) -> Rect {
     )
 }
 
+/// Scrollable containers whose rect bounds what the user can actually see of their children.
+/// GTK4 keeps recycled/off-screen rows in the tree with extents above the viewport (under the
+/// header bar), so those rows must be dropped rather than reported at a clickable-looking spot.
+fn is_clip_role(role: &str) -> bool {
+    matches!(
+        role,
+        "scroll pane" | "viewport" | "list" | "tree table" | "table" | "tree"
+    )
+}
+
+/// Clip containers apply to native toolkits only: not inside web documents and not for Gecko,
+/// where content may legitimately overflow its container's rect.
+fn wants_clip(role: &str, in_document: bool, lenient_showing: bool) -> bool {
+    is_clip_role(role) && !in_document && !lenient_showing
+}
+
+/// Narrow `parent` by a scroll container's own rect. A container without a usable rect keeps the
+/// parent clip; one entirely outside it clips everything below it (zero-sized region).
+fn narrow_clip(parent: Option<Rect>, own: Rect) -> Rect {
+    if !own.is_non_empty() {
+        return parent.unwrap_or(Rect::new(
+            i32::MIN / 2,
+            i32::MIN / 2,
+            u32::MAX / 2,
+            u32::MAX / 2,
+        ));
+    }
+    match parent {
+        None => own,
+        Some(p) => own.intersect(p).unwrap_or(Rect::new(own.x, own.y, 0, 0)),
+    }
+}
+
+/// True when enough of `rect` lies inside `clip` to be a sensible click target: at least 30% of
+/// its area and 4 px of height. `None` means unclipped. The element keeps its real rect.
+fn mostly_visible(rect: Rect, clip: Option<Rect>) -> bool {
+    let Some(clip) = clip else {
+        return true;
+    };
+    let Some(vis) = rect.intersect(clip) else {
+        return false;
+    };
+    let area = u64::from(rect.width) * u64::from(rect.height);
+    let vis_area = u64::from(vis.width) * u64::from(vis.height);
+    vis.height >= 4.min(rect.height) && vis_area * 100 >= area * 30
+}
+
 fn is_on_screen(rect: Rect, window_rect: Option<Rect>) -> bool {
     if rect.width == 0 || rect.height == 0 {
         return false;
     }
+    let Some(win) = window_rect else {
+        // Multi-monitor layouts can place outputs at negative coordinates; accept plausible
+        // screen-space rects while rejecting i32::MIN/MAX toolkit off-screen sentinels.
+        return rect.x > -32_768 && rect.y > -32_768 && rect.x < 32_768 && rect.y < 32_768;
+    };
     let rx1 = rect.x as i64;
     let ry1 = rect.y as i64;
     let rx2 = rx1 + rect.width as i64;
     let ry2 = ry1 + rect.height as i64;
-
-    let Some(win) = window_rect else {
-        return rx2 > 0 && ry2 > 0;
-    };
     let wx1 = win.x as i64;
     let wy1 = win.y as i64;
     let wx2 = wx1 + win.width as i64;
@@ -998,22 +2407,75 @@ fn is_on_screen(rect: Rect, window_rect: Option<Rect>) -> bool {
     rx2 > wx1 && rx1 < wx2 && ry2 > wy1 && ry1 < wy2
 }
 
+/// Collapse runs of whitespace to single ASCII spaces and truncate to at most `max_chars`
+/// characters (ending in `…` if truncated) in a single pass without intermediate allocations.
 fn truncate_clean(s: &str, max_chars: usize) -> String {
-    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars {
-        return collapsed;
+    if max_chars == 0 {
+        return String::new();
     }
-    let mut out: String = collapsed
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect();
-    out.push('…');
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    if truncated {
+        out.pop();
+        out.push('…');
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state_bits(bits: &[usize]) -> Vec<u32> {
+        let mut words = vec![0u32; 2];
+        for &b in bits {
+            words[b / 32] |= 1u32 << (b % 32);
+        }
+        words
+    }
+
+    fn test_window(title: &str, focused: bool) -> WindowInfo {
+        WindowInfo {
+            id: "0x1".into(),
+            class: "firefox".into(),
+            title: title.into(),
+            workspace: "1".into(),
+            rect: Rect::new(0, 0, 1920, 1080),
+            focused,
+            pid: Some(1234),
+        }
+    }
+
+    fn obj_path(s: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(s).unwrap()
+    }
 
     #[test]
     fn shifts_window_relative_coords_accurately() {
@@ -1035,9 +2497,102 @@ mod tests {
     }
 
     #[test]
-    fn formats_slider_range_as_percent() {
+    fn mostly_visible_clips_rows_above_the_viewport() {
+        let viewport = Some(Rect::new(278, 98, 1596, 960));
+        // Fully above the list viewport (hidden under the header bar): dropped.
+        assert!(!mostly_visible(Rect::new(302, 38, 1548, 44), viewport));
+        // Only 6 px of a 44 px row peeks in: dropped (under 4 px rule passes, 30% rule fails).
+        assert!(!mostly_visible(Rect::new(302, 60, 1548, 44), viewport));
+        // Half visible: kept, and the caller keeps the real rect.
+        assert!(mostly_visible(Rect::new(302, 76, 1548, 44), viewport));
+        // Fully inside, and partially below the bottom edge.
+        assert!(mostly_visible(Rect::new(302, 500, 1548, 44), viewport));
+        assert!(!mostly_visible(Rect::new(302, 1050, 1548, 44), viewport));
+        // Thin sliver (< 4 px visible) is dropped even for a tiny-area-ratio-safe element.
+        assert!(!mostly_visible(
+            Rect::new(302, 95, 1548, 6),
+            Some(Rect::new(278, 98, 1596, 3))
+        ));
+        // No clip: always visible.
+        assert!(mostly_visible(Rect::new(0, -500, 10, 10), None));
+    }
+
+    #[test]
+    fn narrow_clip_intersects_and_ignores_empty_containers() {
+        let win_rect = Rect::new(22, 22, 1876, 1036);
+        let win = Some(win_rect);
+        let list = Rect::new(278, 98, 1596, 960);
+        assert_eq!(narrow_clip(win, list), list.intersect(win_rect).unwrap());
+        // Zero-height container (GTK4 placeholder panel) keeps the parent clip.
+        assert_eq!(narrow_clip(win, Rect::new(280, 46, 1596, 0)), win_rect);
+        // Container fully outside its parent clips everything below it.
+        let outside = narrow_clip(win, Rect::new(5000, 5000, 10, 10));
+        assert!(!mostly_visible(
+            Rect::new(5000, 5000, 10, 10),
+            Some(outside)
+        ));
+        assert!(
+            is_clip_role("list") && is_clip_role("scroll pane") && !is_clip_role("push button")
+        );
+        assert!(!wants_clip("list", true, false) && !wants_clip("list", false, true));
+    }
+
+    #[test]
+    fn drop_stale_links_keeps_bound_row_per_index() {
+        let key = |n: &str| -> NodeKey { (Arc::from(":1.1"), obj_path(n)) };
+        let link =
+            |index: i32, order: usize, n: &str, child_count: usize, named: bool| ParentLink {
+                index,
+                order,
+                key: key(n),
+                child_count,
+                named,
+            };
+        // 2 declared children; two ghost rows (index 0, unnamed, no children) alongside real ones.
+        let links = vec![
+            link(0, 0, "/ghost1", 0, false),
+            link(1, 1, "/real1", 4, true),
+            link(0, 2, "/real0", 4, true),
+            link(0, 3, "/ghost2", 0, false),
+            link(7, 4, "/out_of_range", 4, true),
+        ];
+        let kept = drop_stale_links(links, 2);
+        let paths: Vec<_> = kept.iter().map(|l| l.key.1.as_str().to_string()).collect();
+        assert_eq!(paths, vec!["/real0", "/real1"]);
+        // Fewer or equal links than declared: untouched.
+        assert_eq!(
+            drop_stale_links(vec![link(0, 0, "/a", 0, false)], 3).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn is_on_screen_accepts_negative_origin_multimonitor_without_window_rect() {
+        assert!(is_on_screen(Rect::new(-1920, 100, 120, 32), None));
+        assert!(is_on_screen(Rect::new(-800, -400, 50, 20), None));
+        assert!(!is_on_screen(Rect::new(i32::MIN, 0, 100, 20), None));
+        assert!(!is_on_screen(Rect::new(10, 10, 0, 20), None));
+        // With a negative-origin window rect, intersection still works accurately.
+        let left_monitor_win = Rect::new(-1920, 0, 1920, 1080);
+        assert!(is_on_screen(
+            Rect::new(-1800, 100, 80, 30),
+            Some(left_monitor_win)
+        ));
+        assert!(!is_on_screen(
+            Rect::new(100, 100, 80, 30),
+            Some(left_monitor_win)
+        ));
+    }
+
+    #[test]
+    fn formats_slider_range_as_percent_and_guards_non_finite() {
         assert_eq!(format_percent(49151.0, 0.0, 65536.0), "75%");
         assert_eq!(format_percent(5.0, 0.0, 10.0), "50%");
+        assert_eq!(format_percent(f64::NAN, 0.0, 10.0), "NaN");
+        assert_eq!(format_percent(5.0, 0.0, f64::INFINITY), "5");
+        assert_eq!(format_percent(f64::INFINITY, 0.0, 10.0), "inf");
+        assert_eq!(format_percent(0.0, f64::MIN, f64::MAX), "0");
+        assert_eq!(format_slider_value(5.0, Some(f64::NAN), Some(10.0)), "5");
     }
 
     #[test]
@@ -1045,7 +2600,25 @@ mod tests {
         assert_eq!(role_name_from_id(37), "page tab"); // GTK4 GetRoleName says "tab"
         assert_eq!(role_name_from_id(61), "text"); // GTK4 GetRoleName says "text box"
         assert_eq!(role_name_from_id(43), "push button");
+        assert_eq!(role_name_from_id(129), "push button menu");
+        assert_eq!(role_name_from_id(76), "autocomplete");
+        assert_eq!(role_name_from_id(10), "column header");
+        assert_eq!(role_name_from_id(47), "row header");
+        assert_eq!(role_name_from_id(42), "progress bar");
+        assert_eq!(role_name_from_id(103), "level bar");
+        assert_eq!(role_name_from_id(92), "document spreadsheet");
+        assert_eq!(role_name_from_id(93), "document presentation");
+        assert_eq!(role_name_from_id(94), "document text");
+        assert_eq!(role_name_from_id(96), "document email");
+        assert_eq!(role_name_from_id(31), "list"); // scroll/clip containers (B7)
+        assert_eq!(role_name_from_id(49), "scroll pane");
+        assert_eq!(role_name_from_id(65), "tree");
+        assert_eq!(role_name_from_id(68), "viewport");
         assert_eq!(role_name_from_id(9999), "role#9999");
+
+        // Known roles return Cow::Borrowed without allocation.
+        assert!(matches!(role_name_from_id(129), Cow::Borrowed(_)));
+        assert!(matches!(role_name_from_id(9999), Cow::Owned(_)));
     }
 
     #[test]
@@ -1066,6 +2639,12 @@ mod tests {
         ] {
             assert_eq!(role_name_from_id(id), name);
         }
+        assert!(is_actionable_role("push button menu", ""));
+        assert!(is_actionable_role("autocomplete", ""));
+        assert!(is_actionable_role("progress bar", ""));
+        assert!(is_actionable_role("level bar", ""));
+        assert!(is_actionable_role("column header", "Name"));
+        assert!(is_actionable_role("row header", "Row 1"));
         assert!(is_actionable_role("table row", ""));
         assert!(is_actionable_role("table cell", ""));
         assert!(is_actionable_role("label", "Hi"));
@@ -1073,23 +2652,37 @@ mod tests {
         assert!(!is_actionable_role("paragraph", ""));
         assert!(!is_actionable_role("section", ""));
         assert!(reads_text_as_name("paragraph") && !reads_text_as_name("section"));
+        assert!(uses_description_fallback("push button"));
+        assert!(uses_description_fallback("push button menu"));
+        assert!(uses_description_fallback("link"));
+        assert!(uses_description_fallback("menu item"));
+        assert!(!uses_description_fallback("label"));
     }
 
     #[test]
     fn prune_is_lenient_for_gecko_and_documents() {
-        let vis = vec![1u32 << STATE_VISIBLE, 0];
-        let both = vec![(1u32 << STATE_VISIBLE) | (1u32 << STATE_SHOWING), 0];
-        let none = vec![0u32, 0];
+        let vis = state_bits(&[STATE_VISIBLE]);
+        let both = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
+        let none = state_bits(&[]);
         // GTK-style: VISIBLE without SHOWING is hidden (inactive notebook page).
         assert!(should_prune("push button", &vis, 5, false));
         assert!(!should_prune("push button", &both, 5, false));
         // Gecko: VISIBLE alone is enough, but invisible is still pruned.
         assert!(!should_prune("push button", &vis, 5, true));
         assert!(should_prune("push button", &none, 5, true));
-        // Document containers are never dropped for lacking SHOWING.
-        assert!(!should_prune("document web", &vis, 5, false));
+        // Document containers are never dropped for lacking SHOWING on non-Gecko.
+        for doc in [
+            "document web",
+            "document frame",
+            "document spreadsheet",
+            "document presentation",
+            "document text",
+            "document email",
+        ] {
+            assert!(!should_prune(doc, &vis, 5, false), "{doc}");
+            assert!(should_prune(doc, &vis, 5, true), "{doc}");
+        }
         // Gecko: background tabs are VISIBLE but not SHOWING; the active tab is both.
-        assert!(should_prune("document web", &vis, 5, true));
         assert!(should_prune("internal frame", &vis, 4, true));
         assert!(!should_prune("internal frame", &both, 4, true));
         // Shallow/container roots and failed state reads are never pruned.
@@ -1100,6 +2693,327 @@ mod tests {
     }
 
     #[test]
+    fn opens_modal_scope_handles_aria_alert_and_gecko_modals() {
+        let showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
+        let modal_showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING, STATE_MODAL]);
+        let modal_vis_only = state_bits(&[STATE_VISIBLE, STATE_MODAL]);
+        let vis_only = state_bits(&[STATE_VISIBLE]);
+
+        // libadwaita AdwAlertDialog outside document: alert without STATE_MODAL opens modal scope.
+        assert!(opens_modal_scope("alert", &showing, false, false));
+        // ARIA role="alert" inside a document is NOT modal unless STATE_MODAL is set.
+        assert!(!opens_modal_scope("alert", &showing, true, false));
+        assert!(opens_modal_scope("alert", &modal_showing, true, false));
+        // Gecko modal dialog with only STATE_VISIBLE (no STATE_SHOWING) still opens modal scope.
+        assert!(opens_modal_scope("dialog", &modal_vis_only, false, true));
+        assert!(opens_modal_scope("dialog", &modal_vis_only, true, true));
+        // Non-Gecko modal without STATE_SHOWING is hidden.
+        assert!(!opens_modal_scope("dialog", &modal_vis_only, false, false));
+        // Gecko non-modal alert without STATE_SHOWING is NOT modal.
+        assert!(!opens_modal_scope("alert", &vis_only, false, true));
+    }
+
+    #[test]
+    fn select_depth1_windows_filters_multiwindow_and_preserves_dialogs() {
+        let showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
+        let active_showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING, STATE_ACTIVE]);
+        let iconified = state_bits(&[STATE_VISIBLE, STATE_ICONIFIED]);
+        let hidden = state_bits(&[STATE_VISIBLE]);
+
+        let candidates = vec![
+            Depth1Candidate {
+                role: Cow::Borrowed("frame"),
+                name: "Window B — Mozilla Firefox".into(),
+                states: showing.clone(),
+            },
+            Depth1Candidate {
+                role: Cow::Borrowed("frame"),
+                name: "Window A — Mozilla Firefox".into(),
+                states: active_showing.clone(),
+            },
+            Depth1Candidate {
+                role: Cow::Borrowed("frame"),
+                name: "Minimized".into(),
+                states: iconified,
+            },
+            Depth1Candidate {
+                role: Cow::Borrowed("dialog"),
+                name: "Save File".into(),
+                states: showing.clone(),
+            },
+            Depth1Candidate {
+                role: Cow::Borrowed("dialog"),
+                name: "Hidden Dialog".into(),
+                states: hidden,
+            },
+        ];
+
+        // Focused Window A: picks active frame 1 + showing dialog 3, drops Window B, minimized, hidden dialog.
+        let win_a = test_window("Window A — Mozilla Firefox", true);
+        assert_eq!(
+            select_depth1_windows(&candidates, &win_a, false),
+            vec![false, true, false, true, false]
+        );
+
+        // Unfocused target Window B: ignores STATE_ACTIVE on A, matches title B + preserves showing dialog.
+        let win_b = test_window("Window B — Mozilla Firefox", false);
+        assert_eq!(
+            select_depth1_windows(&candidates, &win_b, false),
+            vec![true, false, false, true, false]
+        );
+    }
+
+    #[test]
+    fn matches_app_name_requires_min_length_three() {
+        assert!(matches_app_name("firefox", "firefox", "Home"));
+        assert!(matches_app_name("nautilus", "org.gnome.Nautilus", "Files"));
+        assert!(matches_app_name(
+            "Code",
+            "code-oss",
+            "main.rs - Visual Studio Code"
+        ));
+        // Short app names (< 3 chars) must never falsely match via substring.
+        assert!(!matches_app_name("go", "google-chrome", "Google"));
+        assert!(!matches_app_name("a", "nautilus", "a page"));
+        assert!(!matches_app_name("", "firefox", "Firefox"));
+        // Short class (< 3 chars) must not falsely match longer app names.
+        assert!(!matches_app_name("firefox", "x", ""));
+    }
+
+    #[test]
+    fn toggle_pressed_table_selected_and_static_text_enabled() {
+        let pressed = state_bits(&[STATE_PRESSED]);
+        let selected = state_bits(&[STATE_SELECTED]);
+        let visible_only = state_bits(&[STATE_VISIBLE]);
+
+        assert!(is_checked_state("toggle button", &pressed));
+        assert!(!is_checked_state("push button", &pressed));
+        assert!(is_checked_state("table row", &selected));
+        assert!(is_checked_state("table cell", &selected));
+
+        // Static text roles are always enabled even without ENABLED/SENSITIVE bits.
+        assert!(is_enabled_state("paragraph", &visible_only));
+        assert!(is_enabled_state("heading", &visible_only));
+        assert!(is_enabled_state("label", &visible_only));
+        assert!(!is_enabled_state("push button", &visible_only));
+    }
+
+    #[test]
+    fn unnamed_deriving_parent_bypasses_soft_role_cap() {
+        let mut els = Vec::new();
+        for i in 0..80 {
+            els.push(UiElement {
+                id: format!("e{}", i + 1),
+                role: "table row".into(),
+                name: if i == 79 {
+                    String::new() // unnamed row past the 75% mark (75 of 100)
+                } else {
+                    format!("row-{i}")
+                },
+                ..Default::default()
+            });
+        }
+        // Unrelated label at len=80 is capped at 75.
+        assert_eq!(
+            effective_element_cap("label", "unrelated", &els, None, 100),
+            75
+        );
+        // Label under unnamed row 79 bypasses the 75% soft cap so finalize() can derive its name.
+        assert_eq!(
+            effective_element_cap("label", "report.pdf", &els, Some(79), 100),
+            100
+        );
+        // Label under already-named row 0 stays capped at 75.
+        assert_eq!(
+            effective_element_cap("label", "extra", &els, Some(0), 100),
+            75
+        );
+    }
+
+    #[test]
+    fn cache_walk_prunes_cycles_inactive_windows_and_uses_description_and_interfaces() {
+        let bus: Arc<str> = Arc::from(":1.42");
+        let root_path = obj_path("/org/a11y/atspi/accessible/root");
+        let frame_a = obj_path("/win/a");
+        let frame_b = obj_path("/win/b");
+        let btn_icon = obj_path("/win/a/icon_btn");
+        let slider = obj_path("/win/a/slider");
+        let hidden_btn = obj_path("/win/b/hidden_btn");
+
+        let showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING, STATE_ENABLED]);
+        let active = state_bits(&[STATE_VISIBLE, STATE_SHOWING, STATE_ACTIVE]);
+
+        // Build via indexed cache format (also tests cycle resistance + index ordering).
+        let items: Vec<RawCacheItemIndexed> = vec![
+            (
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), root_path.clone()),
+                ("".into(), obj_path(ATSPI_NULL_PATH)),
+                0,
+                2,
+                vec!["org.a11y.atspi.Accessible".into()],
+                "DemoApp".into(),
+                75, // application
+                String::new(),
+                vec![],
+            ),
+            (
+                (bus.to_string(), frame_b.clone()),
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), root_path.clone()),
+                0,
+                1,
+                vec!["org.a11y.atspi.Accessible".into()],
+                "Other Window".into(),
+                23, // frame
+                String::new(),
+                showing.clone(),
+            ),
+            (
+                (bus.to_string(), frame_a.clone()),
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), root_path.clone()),
+                1,
+                2,
+                vec!["org.a11y.atspi.Accessible".into()],
+                "Target Window".into(),
+                23, // frame
+                String::new(),
+                active,
+            ),
+            (
+                (bus.to_string(), hidden_btn),
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), frame_b),
+                0,
+                0,
+                vec!["org.a11y.atspi.Component".into()],
+                "Leaked Button".into(),
+                43, // push button
+                String::new(),
+                showing.clone(),
+            ),
+            (
+                (bus.to_string(), slider),
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), frame_a.clone()),
+                1,
+                0,
+                vec![
+                    "org.a11y.atspi.Component".into(),
+                    "org.a11y.atspi.Value".into(),
+                ],
+                "Volume".into(),
+                51, // slider
+                String::new(),
+                showing.clone(),
+            ),
+            (
+                (bus.to_string(), btn_icon),
+                (bus.to_string(), root_path.clone()),
+                (bus.to_string(), frame_a),
+                0, // index 0 -> ordered before slider (index 1)
+                0,
+                vec!["org.a11y.atspi.Component".into()],
+                String::new(), // empty name -> falls back to Description
+                129,           // push button menu
+                "Main Menu".into(),
+                showing,
+            ),
+        ];
+
+        let cache = build_cache_from_indexed_items(items, &bus);
+        let app_node = NodeRef {
+            bus_name: Arc::clone(&bus),
+            path: root_path,
+            depth: 0,
+            parent_el: None,
+            modal: None,
+            lenient_showing: false,
+            in_document: false,
+            clip: None,
+        };
+        let win = test_window("Target Window", true);
+        let (cands, modals, visited) =
+            cache_walk_candidates(&cache, &app_node, Some(&win), DEFAULT_MAX_DEPTH)
+                .expect("complete cache walk");
+
+        assert!(modals.is_empty());
+        assert_eq!(visited, 4); // root + frame_a + btn_icon + slider (frame_b pruned!)
+        assert_eq!(cands.len(), 2);
+        // Sorted by index_in_parent: icon button (0) then slider (1).
+        assert_eq!(cands[0].role, "push button menu");
+        assert_eq!(cands[0].name, "Main Menu");
+        assert_eq!(cands[0].fetch_value, ValueFetchKind::None);
+        assert_eq!(cands[1].role, "slider");
+        assert_eq!(cands[1].name, "Volume");
+        assert_eq!(cands[1].fetch_value, ValueFetchKind::SliderReadout);
+    }
+
+    #[test]
+    fn cache_walk_guards_against_cycles() {
+        let bus: Arc<str> = Arc::from(":1.99");
+        let root = obj_path("/root");
+        let frame = obj_path("/frame");
+        let btn = obj_path("/btn");
+        let showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
+
+        // Cycle: btn lists frame as its child!
+        let items: Vec<RawCacheItemChildren> = vec![
+            (
+                (bus.to_string(), root.clone()),
+                (bus.to_string(), root.clone()),
+                ("".into(), obj_path(ATSPI_NULL_PATH)),
+                vec![(bus.to_string(), frame.clone())],
+                vec![],
+                "App".into(),
+                75,
+                String::new(),
+                vec![],
+            ),
+            (
+                (bus.to_string(), frame.clone()),
+                (bus.to_string(), root.clone()),
+                (bus.to_string(), root.clone()),
+                vec![(bus.to_string(), btn.clone())],
+                vec![],
+                "Win".into(),
+                23,
+                String::new(),
+                showing.clone(),
+            ),
+            (
+                (bus.to_string(), btn),
+                (bus.to_string(), root.clone()),
+                (bus.to_string(), frame.clone()),
+                vec![(bus.to_string(), frame)], // back-edge cycle!
+                vec!["org.a11y.atspi.Component".into()],
+                "OK".into(),
+                43,
+                String::new(),
+                showing,
+            ),
+        ];
+
+        let cache = build_cache_from_children_items(items, &bus);
+        let app_node = NodeRef {
+            bus_name: Arc::clone(&bus),
+            path: root,
+            depth: 0,
+            parent_el: None,
+            modal: None,
+            lenient_showing: false,
+            in_document: false,
+            clip: None,
+        };
+        let (cands, _, visited) = cache_walk_candidates(&cache, &app_node, None, DEFAULT_MAX_DEPTH)
+            .expect("cycle must terminate cleanly");
+        assert_eq!(visited, 3);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].name, "OK");
+    }
+
+    #[test]
     fn clamps_text_ranges_to_character_count() {
         assert_eq!(clamp_text_end(5, 41), 5); // short value: never ask past the end
         assert_eq!(clamp_text_end(100, 41), 41);
@@ -1107,24 +3021,37 @@ mod tests {
         assert_eq!(clamp_text_end(0, 41), 0);
         assert_eq!(clamp_text_end(-3, 41), 0);
         assert_eq!(strip_object_chars("a\u{fffc} b\u{fffc}"), "a b");
+        assert_eq!(strip_object_chars("plain"), "plain");
     }
 
     #[test]
-    fn checks_state_bits_and_truncation() {
-        let states = vec![(1u32 << STATE_VISIBLE) | (1u32 << STATE_SHOWING), 0];
+    fn checks_state_bits_and_single_pass_truncation() {
+        let states = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
         assert!(has_state(&states, STATE_VISIBLE));
         assert!(has_state(&states, STATE_SHOWING));
         assert!(!has_state(&states, STATE_DEFUNCT));
 
         assert_eq!(truncate_clean("  Hello   world  ", 20), "Hello world");
         assert_eq!(truncate_clean("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate_clean("abcde", 5), "abcde");
+        assert_eq!(truncate_clean("abcde   ", 5), "abcde");
+        assert_eq!(truncate_clean("abcd ef", 5), "abcd…");
+        assert_eq!(truncate_clean("abc def", 5), "abc …");
+        assert_eq!(truncate_clean("   ", 5), "");
+        assert_eq!(truncate_clean("abc", 1), "…");
+        assert_eq!(truncate_clean("abc", 0), "");
+        assert_eq!(truncate_clean("éééééé", 3), "éé…");
     }
 
     #[test]
     fn state_bits_match_atspi_header() {
+        assert_eq!(STATE_ACTIVE, 1);
         assert_eq!(STATE_DEFUNCT, 6);
         assert_eq!(STATE_ENABLED, 8);
         assert_eq!(STATE_FOCUSED, 12);
+        assert_eq!(STATE_ICONIFIED, 15);
+        assert_eq!(STATE_PRESSED, 20);
+        assert_eq!(STATE_SELECTED, 23);
         assert_eq!(STATE_SENSITIVE, 24);
         assert_eq!(STATE_SHOWING, 25);
         assert_eq!(STATE_VISIBLE, 30);

@@ -8,7 +8,7 @@ use std::fmt;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use image::RgbaImage;
+use image::RgbImage;
 
 use crate::types::{Rect, WindowInfo};
 
@@ -22,7 +22,18 @@ pub trait CompositorBackend: Send + Sync {
     fn name(&self) -> &'static str;
     async fn list_windows(&self) -> Result<Vec<WindowInfo>>;
     async fn focus_window(&self, window_id: &str) -> Result<()>;
-    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbaImage>;
+    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage>;
+    /// Capture the screen with an optional downscale hint (`0.05 < scale < 0.999`).
+    /// Backends that support native compositor-side scaling (e.g. `grim -s`) override this
+    /// to avoid transferring and decoding full-resolution frames.
+    async fn capture_screen_scaled(
+        &self,
+        region: Option<Rect>,
+        scale_hint: Option<f64>,
+    ) -> Result<RgbImage> {
+        let _ = scale_hint;
+        self.capture_screen(region).await
+    }
     /// Bounding rectangle of the active virtual desktop across all enabled monitors.
     /// Preserves `(x, y)` origin so multi-monitor layouts with negative coordinates
     /// map accurately to `/dev/uinput` `ABS_X`/`ABS_Y`.
@@ -59,35 +70,61 @@ impl fmt::Display for CompositorKind {
     }
 }
 
-/// Detect the active desktop compositor from standard session environment variables.
-pub fn detect_compositor() -> CompositorKind {
-    let xdg_desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+fn non_empty_env(key: &str) -> bool {
+    env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+
+fn detect_compositor_from(
+    xdg_desktop: &str,
+    has_hyprland_sig: bool,
+    has_swaysock: bool,
+    has_wayland: bool,
+    has_display: bool,
+) -> CompositorKind {
     let xdg_lower = xdg_desktop.to_ascii_lowercase();
 
-    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() || xdg_lower.contains("hyprland") {
+    if has_hyprland_sig || (has_wayland && xdg_lower.contains("hyprland")) {
         return CompositorKind::Hyprland;
     }
-    if env::var_os("SWAYSOCK").is_some() || xdg_lower.contains("sway") {
+    if has_swaysock || (has_wayland && xdg_lower.contains("sway")) {
         return CompositorKind::Sway;
     }
-    if xdg_lower.contains("gnome") {
-        return CompositorKind::Gnome;
-    }
-    if xdg_lower.contains("kde") || xdg_lower.contains("plasma") {
-        return CompositorKind::Kde;
-    }
-    if env::var_os("WAYLAND_DISPLAY").is_some() {
+    if has_wayland {
+        if xdg_lower.contains("gnome") {
+            return CompositorKind::Gnome;
+        }
+        if xdg_lower.contains("kde") || xdg_lower.contains("plasma") {
+            return CompositorKind::Kde;
+        }
         let label = if xdg_desktop.is_empty() {
             "generic".to_string()
         } else {
-            xdg_desktop
+            xdg_desktop.to_string()
         };
         return CompositorKind::WaylandOther(label);
     }
-    if env::var_os("DISPLAY").is_some() {
+    if has_display {
         return CompositorKind::X11;
     }
+    if xdg_lower.contains("hyprland") {
+        return CompositorKind::Hyprland;
+    }
+    if xdg_lower.contains("sway") {
+        return CompositorKind::Sway;
+    }
     CompositorKind::Unknown
+}
+
+/// Detect the active desktop compositor from standard session environment variables.
+pub fn detect_compositor() -> CompositorKind {
+    let xdg_desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    detect_compositor_from(
+        &xdg_desktop,
+        non_empty_env("HYPRLAND_INSTANCE_SIGNATURE"),
+        non_empty_env("SWAYSOCK"),
+        non_empty_env("WAYLAND_DISPLAY"),
+        non_empty_env("DISPLAY"),
+    )
 }
 
 /// Instantiate the appropriate compositor backend for the current session.
@@ -102,5 +139,60 @@ pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
             "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, GNOME/KDE portal, X11). \
              See CONTRIBUTING.md to add an adapter in ~60 lines."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_gnome_and_kde_on_x11_and_xvfb_as_x11() {
+        // GNOME X11 / Xvfb: XDG_CURRENT_DESKTOP=GNOME, WAYLAND_DISPLAY unset/empty, DISPLAY set
+        assert_eq!(
+            detect_compositor_from("ubuntu:GNOME", false, false, false, true),
+            CompositorKind::X11
+        );
+        assert_eq!(
+            detect_compositor_from("KDE", false, false, false, true),
+            CompositorKind::X11
+        );
+        // GNOME / KDE Wayland: WAYLAND_DISPLAY set (even when DISPLAY is also set for XWayland)
+        assert_eq!(
+            detect_compositor_from("ubuntu:GNOME", false, false, true, true),
+            CompositorKind::Gnome
+        );
+        assert_eq!(
+            detect_compositor_from("KDE", false, false, true, true),
+            CompositorKind::Kde
+        );
+    }
+
+    #[test]
+    fn detects_hyprland_sway_wayland_other_and_unknown() {
+        assert_eq!(
+            detect_compositor_from("", true, false, true, false),
+            CompositorKind::Hyprland
+        );
+        assert_eq!(
+            detect_compositor_from("Hyprland", false, false, true, false),
+            CompositorKind::Hyprland
+        );
+        assert_eq!(
+            detect_compositor_from("", false, true, true, false),
+            CompositorKind::Sway
+        );
+        assert_eq!(
+            detect_compositor_from("niri", false, false, true, false),
+            CompositorKind::WaylandOther("niri".to_string())
+        );
+        assert_eq!(
+            detect_compositor_from("", false, false, true, false),
+            CompositorKind::WaylandOther("generic".to_string())
+        );
+        assert_eq!(
+            detect_compositor_from("", false, false, false, false),
+            CompositorKind::Unknown
+        );
     }
 }

@@ -1,12 +1,21 @@
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbImage};
 use tokio::process::Command;
 
 use crate::backends::CompositorBackend;
+use crate::backends::hyprland::decode_ppm_p6_to_rgb;
 use crate::types::{Rect, WindowInfo};
 
-/// X11 / Headless Xvfb backend using `wmctrl`, `xdotool`, and `scrot` (or `import`).
+const X11_TIMEOUT: Duration = Duration::from_secs(5);
+static SCROT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// X11 / Headless Xvfb backend using `wmctrl`, `xdotool`, and `import` (or `scrot`).
 #[derive(Debug, Default, Clone)]
 pub struct X11Backend;
 
@@ -16,12 +25,91 @@ impl X11Backend {
     }
 }
 
+struct PrivateTempFile {
+    path: PathBuf,
+}
+
+impl PrivateTempFile {
+    fn new() -> Result<Self> {
+        let uid = std::fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .unwrap_or(u32::MAX);
+        let base = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            Some(dir) => PathBuf::from(dir).join("linux-desktop-mcp"),
+            None => std::env::temp_dir().join(format!("linux-desktop-mcp-{uid}")),
+        };
+        if !base.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&base)
+                .with_context(|| format!("Failed to create private temp dir {}", base.display()))?;
+        }
+        let meta = std::fs::symlink_metadata(&base)
+            .with_context(|| format!("Failed to stat temp dir {}", base.display()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            bail!("Refusing to use non-directory temp path {}", base.display());
+        }
+        if uid != u32::MAX && meta.uid() != uid {
+            bail!(
+                "Refusing to use temp directory {} owned by uid {}",
+                base.display(),
+                meta.uid()
+            );
+        }
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+
+        let seq = SCROT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!("x11-{}-{seq}.png", std::process::id()));
+        Ok(Self { path })
+    }
+}
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn validate_x11_window_id(window_id: &str) -> Result<&str> {
+    let trimmed = window_id.trim();
+    if trimmed.is_empty() {
+        bail!("window_id must not be empty");
+    }
+    let valid = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        trimmed.len() <= 20 && trimmed.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !valid {
+        bail!("Invalid X11 window_id `{trimmed}` (expected hex 0x... or decimal window ID)");
+    }
+    Ok(trimmed)
+}
+
+fn clamp_x11_region(r: Rect) -> Result<(u32, u32, u32, u32)> {
+    if !r.is_non_empty() {
+        bail!("Capture region must have non-zero width and height");
+    }
+    let x0 = i64::from(r.x.max(0));
+    let y0 = i64::from(r.y.max(0));
+    let x1 = i64::from(r.x) + i64::from(r.width);
+    let y1 = i64::from(r.y) + i64::from(r.height);
+    if x1 <= x0 || y1 <= y0 {
+        bail!("Capture region lies completely outside non-negative X11 screen coordinates");
+    }
+    Ok((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
 fn parse_wmctrl_lines(output: &str, active_id: Option<&str>) -> Vec<WindowInfo> {
     let mut windows = Vec::new();
     for line in output.lines() {
-        // `wmctrl -lGpx`: <win_id> <ws> <pid> <x> <y> <w> <h> <wm_class> <host> <title...>
+        // `wmctrl -lGpx`: <win_id> <ws> <pid> <x> <y> <w> <h> <wm_class> <host> [title...]
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 10 {
+        if parts.len() < 9 {
             continue;
         }
         let id = parts[0].to_string();
@@ -60,6 +148,14 @@ fn parse_wmctrl_lines(output: &str, active_id: Option<&str>) -> Vec<WindowInfo> 
     windows
 }
 
+async fn run_cmd_with_timeout(cmd: &mut Command, label: &str) -> Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(X11_TIMEOUT, cmd.output())
+        .await
+        .with_context(|| format!("Timed out executing `{label}`"))?
+        .with_context(|| format!("Failed to execute `{label}`"))
+}
+
 #[async_trait]
 impl CompositorBackend for X11Backend {
     fn name(&self) -> &'static str {
@@ -67,9 +163,14 @@ impl CompositorBackend for X11Backend {
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        let mut wmctrl_cmd = Command::new("wmctrl");
+        wmctrl_cmd.args(["-lGpx"]);
+        let mut xdotool_cmd = Command::new("xdotool");
+        xdotool_cmd.args(["getactivewindow"]);
+
         let (wmctrl_res, active_res) = tokio::join!(
-            Command::new("wmctrl").args(["-lGpx"]).output(),
-            Command::new("xdotool").args(["getactivewindow"]).output(),
+            run_cmd_with_timeout(&mut wmctrl_cmd, "wmctrl -lGpx"),
+            run_cmd_with_timeout(&mut xdotool_cmd, "xdotool getactivewindow"),
         );
 
         let wmctrl = wmctrl_res.context("Failed to execute `wmctrl -lGpx` (install `wmctrl`)")?;
@@ -91,13 +192,10 @@ impl CompositorBackend for X11Backend {
     }
 
     async fn focus_window(&self, window_id: &str) -> Result<()> {
-        let trimmed = window_id.trim();
-        if trimmed.is_empty() {
-            bail!("window_id must not be empty");
-        }
-        let output = Command::new("xdotool")
-            .args(["windowactivate", "--sync", trimmed])
-            .output()
+        let trimmed = validate_x11_window_id(window_id)?;
+        let mut cmd = Command::new("xdotool");
+        cmd.args(["windowactivate", "--sync", "--", trimmed]);
+        let output = run_cmd_with_timeout(&mut cmd, "xdotool windowactivate")
             .await
             .context("Failed to execute `xdotool windowactivate` (install `xdotool`)")?;
         if !output.status.success() {
@@ -107,55 +205,59 @@ impl CompositorBackend for X11Backend {
         Ok(())
     }
 
-    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbaImage> {
-        // Use ImageMagick `import` writing PNG to stdout (zero temp files) with `scrot` fallback.
+    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage> {
+        let clamped = region.map(clamp_x11_region).transpose()?;
+
+        // Prefer ImageMagick `import` writing uncompressed PPM to stdout (zero temp files,
+        // zero zlib encode/decode overhead), falling back to `scrot` in a private 0700 dir.
         let mut import_cmd = Command::new("import");
         import_cmd.args(["-window", "root"]);
-        if let Some(r) = region {
-            import_cmd.args([
-                "-crop",
-                &format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y),
-            ]);
+        if let Some((x, y, w, h)) = clamped {
+            import_cmd.args(["-crop", &format!("{w}x{h}+{x}+{y}")]);
         }
-        import_cmd.arg("png:-");
+        import_cmd.arg("ppm:-");
 
-        if let Ok(output) = import_cmd.output().await
+        if let Ok(output) = run_cmd_with_timeout(&mut import_cmd, "import").await
             && output.status.success()
         {
-            let img = image::load_from_memory_with_format(&output.stdout, ImageFormat::Png)
-                .context("Failed to decode PNG from `import`")?;
-            return Ok(img.to_rgba8());
+            let stdout = output.stdout;
+            return tokio::task::spawn_blocking(move || decode_ppm_p6_to_rgb(stdout))
+                .await
+                .context("PPM decode task panicked")?;
         }
 
-        let tmp = std::env::temp_dir().join(format!("ldm-x11-{}.png", std::process::id()));
+        let tmp = PrivateTempFile::new()?;
         let mut scrot = Command::new("scrot");
         scrot.arg("-o");
-        if let Some(r) = region {
-            scrot.args(["-a", &format!("{},{},{},{}", r.x, r.y, r.width, r.height)]);
+        if let Some((x, y, w, h)) = clamped {
+            scrot.args(["-a", &format!("{x},{y},{w},{h}")]);
         }
-        scrot.arg(&tmp);
+        scrot.arg(&tmp.path);
 
-        let out = scrot
-            .output()
+        let out = run_cmd_with_timeout(&mut scrot, "scrot")
             .await
             .context("Failed to execute `scrot` or `import` for X11 screenshot")?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             bail!("`scrot` failed: {}", stderr.trim());
         }
-        let bytes = std::fs::read(&tmp).context("Failed reading temporary scrot PNG")?;
-        let _ = std::fs::remove_file(&tmp);
-        let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-            .context("Failed decoding PNG from `scrot`")?;
-        Ok(img.to_rgba8())
+
+        let bytes = std::fs::read(&tmp.path).context("Failed reading temporary scrot PNG")?;
+        drop(tmp);
+
+        tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                .context("Failed decoding PNG from `scrot`")?;
+            Ok(img.to_rgb8())
+        })
+        .await
+        .context("scrot PNG decode task panicked")?
     }
 
     async fn desktop_bounds(&self) -> Result<Rect> {
-        let output = Command::new("xdotool")
-            .arg("getdisplaygeometry")
-            .output()
-            .await
-            .context("Failed to execute `xdotool getdisplaygeometry`")?;
+        let mut cmd = Command::new("xdotool");
+        cmd.arg("getdisplaygeometry");
+        let output = run_cmd_with_timeout(&mut cmd, "xdotool getdisplaygeometry").await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!("`xdotool getdisplaygeometry` failed: {}", stderr.trim());
@@ -181,15 +283,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_wmctrl_output() {
-        let sample =
-            "0x01e00003  0 1234   10   20   1280 720  firefox.Firefox arch My Title Here\n";
+    fn parses_wmctrl_output_including_untitled_windows() {
+        let sample = "\
+0x01e00003  0 1234   10   20   1280 720  firefox.Firefox arch My Title Here\n\
+0x02000007  1 5678    0    0    640 480  xterm.XTerm arch\n";
         let wins = parse_wmctrl_lines(sample, Some("0x1e00003"));
-        assert_eq!(wins.len(), 1);
+        assert_eq!(wins.len(), 2);
         assert_eq!(wins[0].id, "0x01e00003");
         assert_eq!(wins[0].class, "firefox.Firefox");
         assert_eq!(wins[0].title, "My Title Here");
         assert_eq!(wins[0].rect, Rect::new(10, 20, 1280, 720));
         assert!(wins[0].focused);
+
+        assert_eq!(wins[1].id, "0x02000007");
+        assert_eq!(wins[1].class, "xterm.XTerm");
+        assert_eq!(wins[1].title, "");
+        assert!(!wins[1].focused);
+    }
+
+    #[test]
+    fn validates_x11_window_ids_strictly() {
+        assert_eq!(validate_x11_window_id("0x01e00003").unwrap(), "0x01e00003");
+        assert_eq!(validate_x11_window_id("123456").unwrap(), "123456");
+        assert!(validate_x11_window_id("").is_err());
+        assert!(validate_x11_window_id("--help").is_err());
+        assert!(validate_x11_window_id("0x123; exec").is_err());
+        assert!(validate_x11_window_id("0x").is_err());
+    }
+
+    #[test]
+    fn clamps_negative_x11_regions() {
+        assert_eq!(
+            clamp_x11_region(Rect::new(-10, -20, 100, 80)).unwrap(),
+            (0, 0, 90, 60)
+        );
+        assert!(clamp_x11_region(Rect::new(0, 0, 0, 10)).is_err());
+        assert!(clamp_x11_region(Rect::new(-100, 0, 50, 50)).is_err());
+    }
+
+    #[test]
+    fn private_temp_file_cleans_up_on_drop() {
+        let tmp = PrivateTempFile::new().unwrap();
+        let path = tmp.path.clone();
+        std::fs::write(&path, b"test").unwrap();
+        assert!(path.exists());
+        drop(tmp);
+        assert!(!path.exists());
     }
 }

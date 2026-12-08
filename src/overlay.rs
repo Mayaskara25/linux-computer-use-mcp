@@ -1,17 +1,21 @@
 //! Screen-border overlay (`linux-desktop-mcp overlay`).
 //!
-//! Draws a click-through frame on every output via wlr-layer-shell while an agent is observing
-//! (blue), controlling (orange) or while the panic stop is engaged (red). Falls back to
-//! `notify-send` notifications where layer-shell is unavailable (GNOME, X11).
+//! Draws a click-through border on every output via 4 separate thin edge `wlr-layer-shell`
+//! surfaces (`Top`, `Bottom`, `Left`, `Right`) with a simultaneous 4-side emerge/retract
+//! animation while an agent is observing (blue), controlling (orange), or while the panic
+//! stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
+//! unavailable (GNOME, X11).
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rustix::event::{PollFd, PollFlags};
-use rustix::fs::{FlockOperation, flock};
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::{FlockOperation, flock, inotify};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -25,17 +29,51 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Proxy as _, QueueHandle};
 
 use crate::activity::{self, Aggregate, State};
 
+/// Environment variable that disables auto-starting the border overlay when set to `"1"`.
+pub const NO_OVERLAY_ENV: &str = "LINUX_DESKTOP_MCP_NO_OVERLAY";
+
 /// Frame thickness in logical pixels.
-const BORDER_PX: u32 = 5;
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const BORDER_PX: u32 = 6;
+/// Duration of the simultaneous 4-side emerge animation (`Idle -> Active`).
+const EMERGE_DURATION: Duration = Duration::from_millis(110);
+/// Duration of the simultaneous 4-side retract animation (`Active -> Idle`).
+const RETRACT_DURATION: Duration = Duration::from_millis(100);
+/// Frame pacing interval used *only* while an emerge/retract animation is active.
+const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Coarse heartbeat while steady/idle with `inotify` active (for dead-PID pruning & auto-exit).
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Polling interval used only if `inotify` fails to initialize.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the overlay prunes dead/corrupt state files.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+/// Debounce window before emitting an "Agent released the screen" fallback notification.
+const NOTIFY_IDLE_DEBOUNCE: Duration = Duration::from_secs(10);
 /// Exit after this long without any live server state file.
 const NO_SERVER_EXIT: Duration = Duration::from_secs(60);
 
-/// Opaque RGB colour for the aggregate state (`None` = draw nothing).
+/// Returns `true` if `LINUX_DESKTOP_MCP_NO_OVERLAY=1` is set.
+pub fn is_disabled() -> bool {
+    std::env::var(NO_OVERLAY_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Which of the 4 screen-edge `LayerSurface` strips a surface represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub const ALL: [Edge; 4] = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right];
+}
+
+/// Opaque RGB colour for the aggregate state (`None` = idle / hide border).
 pub fn color_for(agg: &Aggregate) -> Option<[u8; 3]> {
     if agg.stopped {
         return Some([0xEF, 0x44, 0x44]);
@@ -47,8 +85,117 @@ pub fn color_for(agg: &Aggregate) -> Option<[u8; 3]> {
     }
 }
 
-/// Fill an ARGB8888 (little-endian: B, G, R, A) buffer with a `thickness`-pixel frame and a fully
-/// transparent interior.
+/// Cubic ease-out curve `1 - (1 - t)^3` on `t in [0, 1]`.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    let inv = 1.0 - clamped;
+    1.0 - inv * inv * inv
+}
+
+/// Convert normalized animation progress (`0.0..=1.0`) to visible strip thickness in pixels.
+/// While emerging, clamps to at least `1` pixel so frame 0 is immediately visible.
+pub fn visible_pixels(progress: f32, max_px: u32, emerging: bool) -> u32 {
+    if max_px == 0 {
+        return 0;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    if emerging {
+        ((p * max_px as f32).round() as u32).clamp(1, max_px)
+    } else if p <= 0.0 {
+        0
+    } else {
+        ((p * max_px as f32).round() as u32).min(max_px)
+    }
+}
+
+/// Fill an ARGB8888 (little-endian: B, G, R, A) thin edge buffer with `visible` pixels
+/// emerging inward from the screen edge.
+///
+/// `Top` and `Bottom` span the full screen width and also paint their `visible`-pixel left/right
+/// corner columns so all 4 edges meet seamlessly with zero corner gaps at every animation frame.
+pub fn paint_edge(buf: &mut [u8], edge: Edge, width: u32, height: u32, visible: u32, rgb: [u8; 3]) {
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = w.saturating_mul(h).saturating_mul(4);
+    if total_bytes == 0 || buf.len() < total_bytes {
+        return;
+    }
+    let slice = &mut buf[..total_bytes];
+    if visible == 0 {
+        slice.fill(0);
+        return;
+    }
+
+    let px = [rgb[2], rgb[1], rgb[0], 0xFF];
+    let stride = w * 4;
+    let fill_solid = |dst: &mut [u8]| {
+        for chunk in dst.as_chunks_mut::<4>().0 {
+            *chunk = px;
+        }
+    };
+
+    match edge {
+        Edge::Top => {
+            let vis_y = (visible as usize).min(h);
+            let vis_x = (visible as usize).min(w);
+            if vis_y == h {
+                fill_solid(slice);
+                return;
+            }
+            fill_solid(&mut slice[..vis_y * stride]);
+            for y in vis_y..h {
+                let row = &mut slice[y * stride..(y + 1) * stride];
+                row.fill(0);
+                fill_solid(&mut row[..vis_x * 4]);
+                fill_solid(&mut row[(w - vis_x) * 4..]);
+            }
+        }
+        Edge::Bottom => {
+            let vis_y = (visible as usize).min(h);
+            let vis_x = (visible as usize).min(w);
+            if vis_y == h {
+                fill_solid(slice);
+                return;
+            }
+            let solid_start = h - vis_y;
+            for y in 0..solid_start {
+                let row = &mut slice[y * stride..(y + 1) * stride];
+                row.fill(0);
+                fill_solid(&mut row[..vis_x * 4]);
+                fill_solid(&mut row[(w - vis_x) * 4..]);
+            }
+            fill_solid(&mut slice[solid_start * stride..]);
+        }
+        Edge::Left => {
+            let vis_x = (visible as usize).min(w);
+            if vis_x == w {
+                fill_solid(slice);
+                return;
+            }
+            for y in 0..h {
+                let row = &mut slice[y * stride..(y + 1) * stride];
+                fill_solid(&mut row[..vis_x * 4]);
+                row[vis_x * 4..].fill(0);
+            }
+        }
+        Edge::Right => {
+            let vis_x = (visible as usize).min(w);
+            if vis_x == w {
+                fill_solid(slice);
+                return;
+            }
+            let split = (w - vis_x) * 4;
+            for y in 0..h {
+                let row = &mut slice[y * stride..(y + 1) * stride];
+                row[..split].fill(0);
+                fill_solid(&mut row[split..]);
+            }
+        }
+    }
+}
+
+/// Fill an ARGB8888 (little-endian: B, G, R, A) full-rectangle buffer with a `thickness`-pixel
+/// frame and a fully transparent interior.
 pub fn paint_frame(buf: &mut [u8], width: u32, height: u32, thickness: u32, rgb: [u8; 3]) {
     let px = [rgb[2], rgb[1], rgb[0], 0xFF];
     for y in 0..height {
@@ -62,6 +209,8 @@ pub fn paint_frame(buf: &mut [u8], width: u32, height: u32, thickness: u32, rgb:
 }
 
 /// Try to become the single overlay instance. `Ok(None)` means another instance holds the lock.
+/// Retries 3 times with 5 ms backoff so a concurrent `overlay_running()` probe cannot cause a
+/// freshly spawned overlay to exit prematurely.
 pub fn acquire_lock(dir: &Path) -> Result<Option<File>> {
     activity::ensure_dir(dir)?;
     let file = OpenOptions::new()
@@ -70,14 +219,21 @@ pub fn acquire_lock(dir: &Path) -> Result<Option<File>> {
         .write(true)
         .open(dir.join("overlay.lock"))
         .context("Failed to open overlay.lock")?;
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-        Err(e) => Err(e).context("flock overlay.lock"),
+    for attempt in 0..3 {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Some(file)),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Err(e) => return Err(e).context("flock overlay.lock"),
+        }
     }
+    Ok(None)
 }
 
-/// Whether an overlay process currently holds the lock (used by `doctor`).
+/// Whether an overlay process currently holds the lock (used by `doctor` and `ActivityTracker`).
 pub fn overlay_running(dir: &Path) -> bool {
     let path = dir.join("overlay.lock");
     let Ok(file) = OpenOptions::new().read(true).open(&path) else {
@@ -88,7 +244,8 @@ pub fn overlay_running(dir: &Path) -> bool {
             let _ = flock(&file, FlockOperation::Unlock);
             false
         }
-        Err(_) => true,
+        Err(rustix::io::Errno::WOULDBLOCK) => true,
+        Err(_) => false,
     }
 }
 
@@ -116,6 +273,59 @@ impl
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+/// Event-driven `inotify` watcher for the activity state directory.
+struct DirWatcher {
+    fd: Option<OwnedFd>,
+}
+
+impl DirWatcher {
+    fn new(dir: &Path) -> Self {
+        let flags = inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC;
+        let watch_flags = inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::DELETE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::CLOSE_WRITE;
+        let fd = inotify::init(flags)
+            .and_then(|fd| {
+                inotify::add_watch(&fd, dir, watch_flags)?;
+                Ok(fd)
+            })
+            .map_err(|err| {
+                eprintln!(
+                    "linux-desktop-mcp overlay: inotify unavailable ({err}); falling back to polling"
+                );
+            })
+            .ok();
+        Self { fd }
+    }
+
+    fn is_active(&self) -> bool {
+        self.fd.is_some()
+    }
+
+    fn drain(&self) {
+        let Some(fd) = &self.fd else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            match rustix::io::read(fd, &mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn duration_to_timespec(d: Duration) -> Timespec {
+    Timespec {
+        tv_sec: d.as_secs() as _,
+        tv_nsec: d.subsec_nanos() as _,
     }
 }
 
@@ -151,7 +361,8 @@ pub fn run() -> Result<()> {
     let Some(_lock) = acquire_lock(&dir)? else {
         return Ok(());
     };
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_wayland {
         eprintln!("linux-desktop-mcp overlay: no WAYLAND_DISPLAY; using notifications only");
         return notify_loop(dir);
     }
@@ -178,48 +389,335 @@ impl<E: Into<anyhow::Error>> From<E> for Fallback {
     }
 }
 
-fn notify(msg: &str) {
-    match Command::new("notify-send")
-        .args(["-a", "linux-desktop-mcp", msg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+/// Pure notification state machine with 10 s idle-release debounce.
+#[derive(Debug, Clone)]
+struct NotifyTracker {
+    last_notified: (bool, State),
+    idle_since: Option<Instant>,
+}
+
+impl NotifyTracker {
+    fn new() -> Self {
+        Self {
+            last_notified: (false, State::Idle),
+            idle_since: None,
         }
-        Err(err) => eprintln!("linux-desktop-mcp overlay: notify-send failed: {err}"),
+    }
+
+    fn message_for(stopped: bool, state: State) -> &'static str {
+        if stopped {
+            return "Agent input STOPPED (run `linux-desktop-mcp resume`)";
+        }
+        match state {
+            State::Idle => "Agent released the screen",
+            State::Observing => "Agent is observing the screen",
+            State::Controlling => "Agent is controlling the screen",
+        }
+    }
+
+    /// Evaluate the current aggregate state at `now` and return a notification message if one
+    /// should be emitted now.
+    fn update(&mut self, agg: &Aggregate, now: Instant) -> Option<&'static str> {
+        let current = (agg.stopped, agg.state);
+        if current == (false, State::Idle) {
+            if self.last_notified == (false, State::Idle) {
+                self.idle_since = None;
+                return None;
+            }
+            let since = *self.idle_since.get_or_insert(now);
+            if now.duration_since(since) >= NOTIFY_IDLE_DEBOUNCE {
+                self.last_notified = (false, State::Idle);
+                self.idle_since = None;
+                return Some(Self::message_for(false, State::Idle));
+            }
+            return None;
+        }
+
+        self.idle_since = None;
+        if current != self.last_notified {
+            self.last_notified = current;
+            return Some(Self::message_for(current.0, current.1));
+        }
+        None
+    }
+
+    fn pending_debounce_remaining(&self, now: Instant) -> Option<Duration> {
+        let since = self.idle_since?;
+        Some(NOTIFY_IDLE_DEBOUNCE.saturating_sub(now.duration_since(since)))
     }
 }
 
-/// Notification-only mode: one notification per idle<->controlling transition.
-fn notify_loop(dir: PathBuf) -> Result<()> {
-    let mut watch = Watch::new(dir);
-    let mut controlling = false;
-    while let Some(agg) = watch.poll() {
-        let now = agg.state == State::Controlling;
-        if now != controlling {
-            notify(if now {
-                "Agent is controlling the screen"
-            } else {
-                "Agent released the screen"
-            });
-            controlling = now;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    Ok(())
+/// Non-blocking `notify-send` launcher: replaces prior notifications in place, stops retrying
+/// after `ENOENT`, and reaps child processes via `try_wait()` without spawning any OS threads.
+struct Notifier {
+    missing: bool,
+    children: Vec<Child>,
 }
+
+impl Notifier {
+    fn new() -> Self {
+        Self {
+            missing: false,
+            children: Vec::new(),
+        }
+    }
+
+    fn reap(&mut self) {
+        self.children
+            .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_)) | Err(_)));
+    }
+
+    fn send(&mut self, msg: &str) {
+        self.reap();
+        if self.missing {
+            return;
+        }
+        if self.children.len() >= 4 {
+            // Avoid unbounded child accumulation if the notification daemon is wedged.
+            return;
+        }
+        match Command::new("notify-send")
+            .args([
+                "-a",
+                "linux-desktop-mcp",
+                "-h",
+                "string:x-canonical-private-synchronous:linux-desktop-mcp",
+                msg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => self.children.push(child),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.missing = true;
+                eprintln!(
+                    "linux-desktop-mcp overlay: notify-send not found; disabling fallback notifications"
+                );
+            }
+            Err(err) => eprintln!("linux-desktop-mcp overlay: notify-send failed: {err}"),
+        }
+    }
+}
+
+impl Drop for Notifier {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+/// Notification-only mode (GNOME, X11): tracks `(stopped, state)` transitions with 10 s idle
+/// release debounce, periodic dead-PID pruning, and `inotify` event-driven sleeping.
+fn notify_loop(dir: PathBuf) -> Result<()> {
+    let watcher = DirWatcher::new(&dir);
+    let mut watch = Watch::new(dir.clone());
+    let mut tracker = NotifyTracker::new();
+    let mut notifier = Notifier::new();
+    let mut last_prune = Instant::now();
+
+    loop {
+        notifier.reap();
+        let Some(agg) = watch.poll() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if last_prune.elapsed() >= PRUNE_INTERVAL {
+            activity::prune_dead(&dir);
+            last_prune = now;
+        }
+        if let Some(msg) = tracker.update(&agg, now) {
+            notifier.send(msg);
+        }
+
+        let wait = if watcher.is_active() {
+            match tracker.pending_debounce_remaining(now) {
+                Some(rem) => rem.min(IDLE_POLL_INTERVAL).max(Duration::from_millis(50)),
+                None => IDLE_POLL_INTERVAL,
+            }
+        } else {
+            FALLBACK_POLL_INTERVAL
+        };
+
+        if let Some(inot_fd) = watcher.fd.as_ref() {
+            let ts = duration_to_timespec(wait);
+            let mut fds = [PollFd::new(inot_fd, PollFlags::IN)];
+            if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
+                watcher.drain();
+            }
+        } else {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+/// Animation state machine for the simultaneous 4-side border emerge/retract.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BorderAnim {
+    Idle,
+    Emerging {
+        color: [u8; 3],
+        started: Instant,
+        from: f32,
+        awaiting_configure: bool,
+    },
+    Steady {
+        color: [u8; 3],
+    },
+    Retracting {
+        color: [u8; 3],
+        started: Instant,
+        from: f32,
+    },
+}
+
+impl BorderAnim {
+    fn is_active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn is_animating(&self) -> bool {
+        matches!(self, Self::Emerging { .. } | Self::Retracting { .. })
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        match *self {
+            Self::Idle => 0.0,
+            Self::Steady { .. } => 1.0,
+            Self::Emerging {
+                started,
+                from,
+                awaiting_configure,
+                ..
+            } => {
+                if awaiting_configure {
+                    from
+                } else {
+                    let t =
+                        now.duration_since(started).as_secs_f32() / EMERGE_DURATION.as_secs_f32();
+                    from + (1.0 - from) * ease_out_cubic(t)
+                }
+            }
+            Self::Retracting { started, from, .. } => {
+                let t = now.duration_since(started).as_secs_f32() / RETRACT_DURATION.as_secs_f32();
+                from * (1.0 - ease_out_cubic(t))
+            }
+        }
+    }
+
+    fn render_params(&self, now: Instant) -> Option<([u8; 3], f32, bool)> {
+        match *self {
+            Self::Idle => None,
+            Self::Steady { color } => Some((color, 1.0, false)),
+            Self::Emerging { color, .. } => Some((color, self.progress(now), true)),
+            Self::Retracting { color, .. } => Some((color, self.progress(now), false)),
+        }
+    }
+
+    fn set_target(&mut self, color: Option<[u8; 3]>, now: Instant, has_configured_surface: bool) {
+        match color {
+            Some(rgb) => match *self {
+                Self::Idle => {
+                    *self = Self::Emerging {
+                        color: rgb,
+                        started: now,
+                        from: 0.0,
+                        awaiting_configure: !has_configured_surface,
+                    };
+                }
+                Self::Emerging {
+                    started,
+                    from,
+                    awaiting_configure,
+                    ..
+                } => {
+                    *self = Self::Emerging {
+                        color: rgb,
+                        started,
+                        from,
+                        awaiting_configure,
+                    };
+                }
+                Self::Steady { .. } => {
+                    *self = Self::Steady { color: rgb };
+                }
+                Self::Retracting { .. } => {
+                    let cur = self.progress(now);
+                    *self = Self::Emerging {
+                        color: rgb,
+                        started: now,
+                        from: cur,
+                        awaiting_configure: !has_configured_surface,
+                    };
+                }
+            },
+            None => match *self {
+                Self::Idle | Self::Retracting { .. } => {}
+                Self::Steady { color } | Self::Emerging { color, .. } => {
+                    let cur = self.progress(now);
+                    if cur <= 0.0 || !has_configured_surface {
+                        *self = Self::Idle;
+                    } else {
+                        *self = Self::Retracting {
+                            color,
+                            started: now,
+                            from: cur,
+                        };
+                    }
+                }
+            },
+        }
+    }
+
+    fn on_first_configure(&mut self, now: Instant) {
+        if let Self::Emerging {
+            started,
+            awaiting_configure,
+            ..
+        } = self
+            && *awaiting_configure
+        {
+            *started = now;
+            *awaiting_configure = false;
+        }
+    }
+
+    /// Advance animation clocks; returns `true` when a retract completes and surfaces should be
+    /// detached/cleared.
+    fn advance(&mut self, now: Instant) -> bool {
+        match *self {
+            Self::Emerging {
+                color,
+                started,
+                awaiting_configure,
+                ..
+            } => {
+                if !awaiting_configure && now.duration_since(started) >= EMERGE_DURATION {
+                    *self = Self::Steady { color };
+                }
+                false
+            }
+            Self::Retracting { started, .. } => {
+                if now.duration_since(started) >= RETRACT_DURATION {
+                    *self = Self::Idle;
+                    return true;
+                }
+                false
+            }
+            Self::Idle | Self::Steady { .. } => false,
+        }
+    }
+}
+
+type DrawnKey = ([u8; 3], u32, (u32, u32), u32);
 
 struct Surf {
     output: wl_output::WlOutput,
+    edge: Edge,
     layer: LayerSurface,
     size: Option<(u32, u32)>,
     scale: i32,
-    drawn: Option<([u8; 3], (u32, u32), i32)>,
+    drawn: Option<DrawnKey>,
 }
 
 struct Overlay {
@@ -230,7 +728,8 @@ struct Overlay {
     shm: Shm,
     pool: SlotPool,
     surfaces: Vec<Surf>,
-    color: Option<[u8; 3]>,
+    closed_outputs: HashSet<wl_output::WlOutput>,
+    anim: BorderAnim,
 }
 
 fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
@@ -254,25 +753,86 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         shm,
         pool,
         surfaces: Vec::new(),
-        color: None,
+        closed_outputs: HashSet::new(),
+        anim: BorderAnim::Idle,
     };
+
+    let watcher = DirWatcher::new(dir);
     let mut watch = Watch::new(dir.to_path_buf());
     let mut last_prune = Instant::now();
+    let mut last_state_check = Instant::now();
+
+    // Prime initial output list & immediately evaluate state so startup animation begins on frame 0.
+    queue.dispatch_pending(&mut state).context("dispatch")?;
+    if let Some(agg) = watch.poll() {
+        state.update_target(color_for(&agg), Instant::now(), &qh);
+    } else {
+        return Ok(());
+    }
 
     loop {
         queue.dispatch_pending(&mut state).context("dispatch")?;
-        queue.flush().context("flush")?;
+        state.tick(Instant::now(), &qh);
+
+        let need_flush = match queue.flush() {
+            Ok(()) => false,
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                true
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context("flush").into()),
+        };
+
+        let timeout = if state.anim.is_animating() {
+            ANIM_FRAME_INTERVAL
+        } else if watcher.is_active() {
+            IDLE_POLL_INTERVAL
+        } else {
+            FALLBACK_POLL_INTERVAL
+        };
+
+        let mut inot_fired = false;
         if let Some(guard) = queue.prepare_read() {
-            let ts = rustix::event::Timespec {
-                tv_sec: 0,
-                tv_nsec: POLL_INTERVAL.as_nanos() as _,
+            let ts = duration_to_timespec(timeout);
+            let wl_flags = if need_flush {
+                PollFlags::IN | PollFlags::OUT
+            } else {
+                PollFlags::IN
             };
-            let readable = {
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+            let (wl_readable, inot_readable) = {
+                let wl_fd = guard.connection_fd();
+                if let Some(inot_fd) = watcher.fd.as_ref() {
+                    let mut fds = [
+                        PollFd::new(&wl_fd, wl_flags),
+                        PollFd::new(inot_fd, PollFlags::IN),
+                    ];
+                    if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
+                        (
+                            fds[0]
+                                .revents()
+                                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                            fds[1].revents().contains(PollFlags::IN),
+                        )
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    let mut fds = [PollFd::new(&wl_fd, wl_flags)];
+                    if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
+                        (
+                            fds[0]
+                                .revents()
+                                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                            false,
+                        )
+                    } else {
+                        (false, false)
+                    }
+                }
             };
-            if readable {
+
+            if wl_readable {
                 match guard.read() {
                     Ok(_) => {}
                     Err(wayland_client::backend::WaylandError::Io(e))
@@ -284,88 +844,247 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
             } else {
                 drop(guard);
             }
+
+            if inot_readable {
+                watcher.drain();
+                inot_fired = true;
+            }
         }
+
         queue.dispatch_pending(&mut state).context("dispatch")?;
 
-        let Some(agg) = watch.poll() else {
-            return Ok(());
-        };
-        if last_prune.elapsed() > Duration::from_secs(30) {
-            activity::prune_dead(dir);
-            last_prune = Instant::now();
+        let now = Instant::now();
+        let poll_due = inot_fired
+            || !watcher.is_active()
+            || now.duration_since(last_state_check) >= IDLE_POLL_INTERVAL;
+        if poll_due {
+            last_state_check = now;
+            let Some(agg) = watch.poll() else {
+                state.clear_surfaces();
+                let _ = queue.flush();
+                return Ok(());
+            };
+            if last_prune.elapsed() >= PRUNE_INTERVAL {
+                activity::prune_dead(dir);
+                last_prune = now;
+            }
+            state.update_target(color_for(&agg), now, &qh);
         }
-        state.set_color(color_for(&agg), &qh);
+
+        state.tick(Instant::now(), &qh);
     }
 }
 
 impl Overlay {
-    fn set_color(&mut self, color: Option<[u8; 3]>, qh: &QueueHandle<Self>) {
-        self.color = color;
-        match color {
-            None => self.surfaces.clear(),
-            Some(_) => {
-                let outputs: Vec<_> = self.output_state.outputs().collect();
-                for out in outputs {
-                    self.ensure_surface(&out, qh);
-                }
-                for i in 0..self.surfaces.len() {
-                    self.draw(i);
-                }
-            }
-        }
+    fn has_configured_surface(&self) -> bool {
+        self.surfaces.iter().any(|s| s.size.is_some())
     }
 
-    fn ensure_surface(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
-        if self.surfaces.iter().any(|s| &s.output == output) {
+    fn update_target(&mut self, color: Option<[u8; 3]>, now: Instant, qh: &QueueHandle<Self>) {
+        let had_configured = self.has_configured_surface();
+        self.anim.set_target(color, now, had_configured);
+
+        if !self.anim.is_active() {
+            self.clear_surfaces();
+            return;
+        }
+
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        for out in outputs {
+            self.ensure_output_surfaces(&out, qh);
+        }
+        self.redraw_all(now);
+    }
+
+    fn tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        if self.anim.advance(now) {
+            self.clear_surfaces();
+            return;
+        }
+        if !self.anim.is_active() {
+            return;
+        }
+        // Ensure any newly arrived outputs also have all 4 edge surfaces.
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        for out in outputs {
+            self.ensure_output_surfaces(&out, qh);
+        }
+        self.redraw_all(now);
+    }
+
+    fn clear_surfaces(&mut self) {
+        for s in &self.surfaces {
+            let wl = s.layer.wl_surface();
+            wl.attach(None, 0, 0);
+            wl.commit();
+        }
+        self.surfaces.clear();
+    }
+
+    fn ensure_output_surfaces(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
+        if self.closed_outputs.contains(output) {
             return;
         }
         let scale = self
             .output_state
             .info(output)
             .map_or(1, |i| i.scale_factor.max(1));
-        let surface = self.compositor.create_surface(qh);
-        let layer = self.layer_shell.create_layer_surface(
-            qh,
-            surface,
-            Layer::Overlay,
-            Some("linux-desktop-mcp-overlay"),
-            Some(output),
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_size(0, 0);
-        // Empty input region: the overlay never receives (or blocks) pointer/touch input.
-        match Region::new(&self.compositor) {
-            Ok(region) => layer.set_input_region(Some(region.wl_region())),
-            Err(err) => eprintln!("linux-desktop-mcp overlay: input region failed: {err}"),
+
+        for edge in Edge::ALL {
+            if self
+                .surfaces
+                .iter()
+                .any(|s| &s.output == output && s.edge == edge)
+            {
+                continue;
+            }
+            // Empty input region MUST succeed before creating/committing Layer::Overlay;
+            // otherwise we would block all pointer/touch input across the screen edge.
+            let region = match Region::new(&self.compositor) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!(
+                        "linux-desktop-mcp overlay: input region failed ({err}); aborting surface creation"
+                    );
+                    return;
+                }
+            };
+
+            let surface = self.compositor.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                surface,
+                Layer::Overlay,
+                Some("linux-desktop-mcp-overlay"),
+                Some(output),
+            );
+            match edge {
+                Edge::Top => {
+                    layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+                    layer.set_size(0, BORDER_PX);
+                    layer.set_margin(0, 0, 0, 0);
+                }
+                Edge::Bottom => {
+                    layer.set_anchor(Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+                    layer.set_size(0, BORDER_PX);
+                    layer.set_margin(0, 0, 0, 0);
+                }
+                Edge::Left => {
+                    layer.set_anchor(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM);
+                    layer.set_size(BORDER_PX, 0);
+                    layer.set_margin(BORDER_PX as i32, 0, BORDER_PX as i32, 0);
+                }
+                Edge::Right => {
+                    layer.set_anchor(Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM);
+                    layer.set_size(BORDER_PX, 0);
+                    layer.set_margin(BORDER_PX as i32, 0, BORDER_PX as i32, 0);
+                }
+            }
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_input_region(Some(region.wl_region()));
+            layer.commit();
+
+            self.surfaces.push(Surf {
+                output: output.clone(),
+                edge,
+                layer,
+                size: None,
+                scale,
+                drawn: None,
+            });
         }
-        layer.commit();
-        self.surfaces.push(Surf {
-            output: output.clone(),
-            layer,
-            size: None,
-            scale,
-            drawn: None,
-        });
     }
 
-    fn draw(&mut self, idx: usize) {
-        let Some(rgb) = self.color else { return };
-        let (w, h, scale) = {
+    fn redraw_all(&mut self, now: Instant) {
+        for i in 0..self.surfaces.len() {
+            self.draw(i, now);
+        }
+    }
+
+    fn draw(&mut self, idx: usize, now: Instant) {
+        let Some((rgb, progress, emerging)) = self.anim.render_params(now) else {
+            return;
+        };
+        let (edge, w, h, requested_scale, can_scale, prev_drawn) = {
             let s = &self.surfaces[idx];
             let Some((w, h)) = s.size else { return };
-            if s.drawn == Some((rgb, (w, h), s.scale)) {
-                return;
-            }
-            (w, h, s.scale)
+            (
+                s.edge,
+                w,
+                h,
+                s.scale.max(1) as u32,
+                s.layer.wl_surface().version() >= 3,
+                s.drawn,
+            )
         };
-        let (bw, bh) = (w * scale as u32, h * scale as u32);
-        let stride = bw as i32 * 4;
+
+        let predicted_scale = if requested_scale > 1 && can_scale {
+            requested_scale
+        } else {
+            1
+        };
+        let Some(pred_bw) = w.checked_mul(predicted_scale) else {
+            return;
+        };
+        let Some(pred_bh) = h.checked_mul(predicted_scale) else {
+            return;
+        };
+        let max_pred_px = match edge {
+            Edge::Top | Edge::Bottom => pred_bh,
+            Edge::Left | Edge::Right => pred_bw,
+        };
+        let pred_vis = visible_pixels(progress, max_pred_px, emerging);
+        if prev_drawn == Some((rgb, pred_vis, (w, h), predicted_scale)) {
+            return;
+        }
+
+        // Only scale the SHM buffer when `set_buffer_scale` actually succeeded on this surface.
+        let effective_scale = if requested_scale > 1 {
+            if self.surfaces[idx]
+                .layer
+                .set_buffer_scale(requested_scale)
+                .is_ok()
+            {
+                requested_scale
+            } else {
+                1
+            }
+        } else {
+            let _ = self.surfaces[idx].layer.set_buffer_scale(1);
+            1
+        };
+
+        let Some(bw) = w.checked_mul(effective_scale) else {
+            return;
+        };
+        let Some(bh) = h.checked_mul(effective_scale) else {
+            return;
+        };
+        let (Ok(bw_i32), Ok(bh_i32)) = (i32::try_from(bw), i32::try_from(bh)) else {
+            return;
+        };
+        let Some(stride) = bw_i32.checked_mul(4) else {
+            return;
+        };
+        if bw_i32 == 0 || bh_i32 == 0 {
+            return;
+        }
+
+        let max_edge_px = match edge {
+            Edge::Top | Edge::Bottom => bh,
+            Edge::Left | Edge::Right => bw,
+        };
+        let vis_px = visible_pixels(progress, max_edge_px, emerging);
+        let draw_key = (rgb, vis_px, (w, h), effective_scale);
+        if prev_drawn == Some(draw_key) {
+            return;
+        }
+
         let (buffer, canvas) =
             match self
                 .pool
-                .create_buffer(bw as i32, bh as i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(bw_i32, bh_i32, stride, wl_shm::Format::Argb8888)
             {
                 Ok(b) => b,
                 Err(err) => {
@@ -373,14 +1092,13 @@ impl Overlay {
                     return;
                 }
             };
-        paint_frame(canvas, bw, bh, BORDER_PX * scale as u32, rgb);
+        paint_edge(canvas, edge, bw, bh, vis_px, rgb);
         let s = &mut self.surfaces[idx];
         let wl = s.layer.wl_surface();
-        let _ = s.layer.set_buffer_scale(scale as u32);
-        wl.damage_buffer(0, 0, bw as i32, bh as i32);
+        wl.damage_buffer(0, 0, bw_i32, bh_i32);
         if buffer.attach_to(wl).is_ok() {
             s.layer.commit();
-            s.drawn = Some((rgb, (w, h), s.scale));
+            s.drawn = Some(draw_key);
         }
     }
 }
@@ -390,9 +1108,21 @@ impl CompositorHandler for Overlay {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        let scale = new_factor.max(1);
+        let now = Instant::now();
+        if let Some(idx) = self
+            .surfaces
+            .iter()
+            .position(|s| s.layer.wl_surface() == surface)
+            && self.surfaces[idx].scale != scale
+        {
+            self.surfaces[idx].scale = scale;
+            self.surfaces[idx].drawn = None;
+            self.draw(idx, now);
+        }
     }
     fn transform_changed(
         &mut self,
@@ -427,8 +1157,9 @@ impl OutputHandler for Overlay {
     }
 
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        if self.color.is_some() {
-            self.ensure_surface(&output, qh);
+        self.closed_outputs.remove(&output);
+        if self.anim.is_active() {
+            self.ensure_output_surfaces(&output, qh);
         }
     }
 
@@ -442,10 +1173,12 @@ impl OutputHandler for Overlay {
             .output_state
             .info(&output)
             .map_or(1, |i| i.scale_factor.max(1));
+        let now = Instant::now();
         for i in 0..self.surfaces.len() {
             if self.surfaces[i].output == output && self.surfaces[i].scale != scale {
                 self.surfaces[i].scale = scale;
-                self.draw(i);
+                self.surfaces[i].drawn = None;
+                self.draw(i, now);
             }
         }
     }
@@ -457,13 +1190,21 @@ impl OutputHandler for Overlay {
         output: wl_output::WlOutput,
     ) {
         self.surfaces.retain(|s| s.output != output);
+        self.closed_outputs.remove(&output);
     }
 }
 
 impl LayerShellHandler for Overlay {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        self.surfaces
-            .retain(|s| s.layer.wl_surface() != layer.wl_surface());
+        if let Some(pos) = self
+            .surfaces
+            .iter()
+            .position(|s| s.layer.wl_surface() == layer.wl_surface())
+        {
+            let output = self.surfaces[pos].output.clone();
+            self.closed_outputs.insert(output.clone());
+            self.surfaces.retain(|s| s.output != output);
+        }
     }
 
     fn configure(
@@ -485,9 +1226,11 @@ impl LayerShellHandler for Overlay {
         if w == 0 || h == 0 {
             return;
         }
+        let now = Instant::now();
         self.surfaces[idx].size = Some((w, h));
         self.surfaces[idx].drawn = None;
-        self.draw(idx);
+        self.anim.on_first_configure(now);
+        self.draw(idx, now);
     }
 }
 
@@ -520,6 +1263,11 @@ mod tests {
         }
     }
 
+    fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
     #[test]
     fn colors_follow_state_with_stop_priority() {
         assert_eq!(color_for(&agg(State::Idle, false)), None);
@@ -543,11 +1291,6 @@ mod tests {
         let (w, h) = (20u32, 12u32);
         let mut buf = vec![0xAA; (w * h * 4) as usize];
         paint_frame(&mut buf, w, h, 2, [0x10, 0x20, 0x30]);
-        let at = |x: u32, y: u32| {
-            let i = ((y * w + x) * 4) as usize;
-            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
-        };
-        // BGRA byte order, opaque on all four corners and edges.
         for (x, y) in [
             (0, 0),
             (w - 1, 0),
@@ -556,10 +1299,189 @@ mod tests {
             (10, 1),
             (1, 6),
         ] {
-            assert_eq!(at(x, y), [0x30, 0x20, 0x10, 0xFF], "({x},{y})");
+            assert_eq!(px_at(&buf, w, x, y), [0x30, 0x20, 0x10, 0xFF], "({x},{y})");
         }
-        assert_eq!(at(2, 2), [0, 0, 0, 0]);
-        assert_eq!(at(10, 6), [0, 0, 0, 0]);
+        assert_eq!(px_at(&buf, w, 2, 2), [0, 0, 0, 0]);
+        assert_eq!(px_at(&buf, w, 10, 6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn paint_edge_emerges_inward_from_all_four_edges_without_corner_gaps() {
+        let rgb = [0x10, 0x20, 0x30];
+        let bgra = [0x30, 0x20, 0x10, 0xFF];
+        let clear = [0, 0, 0, 0];
+
+        // Top edge (20x6) at visible = 2: rows 0..2 full width + left/right 2px corner columns on rows 2..6.
+        let mut top = vec![0xAA; (20 * 6 * 4) as usize];
+        paint_edge(&mut top, Edge::Top, 20, 6, 2, rgb);
+        assert_eq!(px_at(&top, 20, 10, 0), bgra);
+        assert_eq!(px_at(&top, 20, 10, 1), bgra);
+        assert_eq!(px_at(&top, 20, 10, 2), clear);
+        assert_eq!(px_at(&top, 20, 10, 5), clear);
+        // Seamless corner columns connect down to Left/Right edge strips.
+        assert_eq!(px_at(&top, 20, 0, 5), bgra);
+        assert_eq!(px_at(&top, 20, 1, 5), bgra);
+        assert_eq!(px_at(&top, 20, 2, 5), clear);
+        assert_eq!(px_at(&top, 20, 18, 5), bgra);
+        assert_eq!(px_at(&top, 20, 19, 5), bgra);
+        assert_eq!(px_at(&top, 20, 17, 5), clear);
+
+        // Bottom edge (20x6) at visible = 2: rows 4..6 full width + left/right 2px corner columns on rows 0..4.
+        let mut bottom = vec![0xAA; (20 * 6 * 4) as usize];
+        paint_edge(&mut bottom, Edge::Bottom, 20, 6, 2, rgb);
+        assert_eq!(px_at(&bottom, 20, 10, 5), bgra);
+        assert_eq!(px_at(&bottom, 20, 10, 4), bgra);
+        assert_eq!(px_at(&bottom, 20, 10, 3), clear);
+        assert_eq!(px_at(&bottom, 20, 10, 0), clear);
+        assert_eq!(px_at(&bottom, 20, 0, 0), bgra);
+        assert_eq!(px_at(&bottom, 20, 1, 0), bgra);
+        assert_eq!(px_at(&bottom, 20, 2, 0), clear);
+        assert_eq!(px_at(&bottom, 20, 19, 0), bgra);
+
+        // Left edge (6x10) at visible = 2: columns 0..2 solid, 2..6 transparent.
+        let mut left = vec![0xAA; (6 * 10 * 4) as usize];
+        paint_edge(&mut left, Edge::Left, 6, 10, 2, rgb);
+        assert_eq!(px_at(&left, 6, 0, 5), bgra);
+        assert_eq!(px_at(&left, 6, 1, 5), bgra);
+        assert_eq!(px_at(&left, 6, 2, 5), clear);
+        assert_eq!(px_at(&left, 6, 5, 5), clear);
+
+        // Right edge (6x10) at visible = 2: columns 4..6 solid, 0..4 transparent.
+        let mut right = vec![0xAA; (6 * 10 * 4) as usize];
+        paint_edge(&mut right, Edge::Right, 6, 10, 2, rgb);
+        assert_eq!(px_at(&right, 6, 5, 5), bgra);
+        assert_eq!(px_at(&right, 6, 4, 5), bgra);
+        assert_eq!(px_at(&right, 6, 3, 5), clear);
+        assert_eq!(px_at(&right, 6, 0, 5), clear);
+
+        // visible = 0 clears completely.
+        paint_edge(&mut left, Edge::Left, 6, 10, 0, rgb);
+        assert!(left.iter().all(|&b| b == 0));
+
+        // visible = full fills completely.
+        paint_edge(&mut right, Edge::Right, 6, 10, 6, rgb);
+        for y in 0..10 {
+            for x in 0..6 {
+                assert_eq!(px_at(&right, 6, x, y), bgra);
+            }
+        }
+    }
+
+    #[test]
+    fn border_animation_emerge_steady_color_swap_and_retract() {
+        let blue = [0x3B, 0x82, 0xF6];
+        let orange = [0xF9, 0x73, 0x16];
+        let t0 = Instant::now();
+
+        let mut anim = BorderAnim::Idle;
+        assert!(!anim.is_active());
+        assert!(!anim.is_animating());
+
+        // Idle -> Emerging (awaiting initial configure)
+        anim.set_target(Some(blue), t0, false);
+        assert!(anim.is_active());
+        assert!(anim.is_animating());
+        let (c, p, emerging) = anim.render_params(t0).unwrap();
+        assert_eq!(c, blue);
+        assert_eq!(visible_pixels(p, BORDER_PX, emerging), 1);
+
+        // First configure starts the emerge clock cleanly.
+        let t_cfg = t0 + Duration::from_millis(5);
+        anim.on_first_configure(t_cfg);
+
+        // Mid-emerge grows monotonically from 1 -> BORDER_PX.
+        let mut prev_vis = 0;
+        for ms in [0, 16, 32, 48, 64, 80, 96, 110] {
+            let t = t_cfg + Duration::from_millis(ms);
+            let (_, p, em) = anim.render_params(t).unwrap();
+            let vis = visible_pixels(p, BORDER_PX, em);
+            assert!(vis >= prev_vis && vis <= BORDER_PX, "ms={ms} vis={vis}");
+            prev_vis = vis;
+        }
+        assert_eq!(prev_vis, BORDER_PX);
+
+        // Reaches Steady at EMERGE_DURATION.
+        assert!(!anim.advance(t_cfg + EMERGE_DURATION));
+        assert!(!anim.is_animating());
+        assert!(anim.is_active());
+
+        // Color transition while steady switches immediately without restarting emerge.
+        let t_swap = t_cfg + Duration::from_millis(200);
+        anim.set_target(Some(orange), t_swap, true);
+        assert!(!anim.is_animating());
+        assert_eq!(anim.render_params(t_swap), Some((orange, 1.0, false)));
+
+        // Active -> Idle starts smooth Retracting from 1.0 -> 0.0.
+        let t_ret = t_swap + Duration::from_millis(50);
+        anim.set_target(None, t_ret, true);
+        assert!(anim.is_animating());
+        let mut prev_vis = BORDER_PX;
+        for ms in [0, 20, 40, 60, 80, 100] {
+            let t = t_ret + Duration::from_millis(ms);
+            let (_, p, em) = anim.render_params(t).unwrap();
+            let vis = visible_pixels(p, BORDER_PX, em);
+            assert!(vis <= prev_vis, "ms={ms} vis={vis} prev={prev_vis}");
+            prev_vis = vis;
+        }
+        assert_eq!(prev_vis, 0);
+
+        // Mid-retract reactivation reverses smoothly into Emerging instead of jumping to 0.
+        let mut rev = BorderAnim::Idle;
+        rev.set_target(Some(blue), t0, true);
+        rev.advance(t0 + EMERGE_DURATION);
+        rev.set_target(None, t0 + Duration::from_millis(200), true);
+        let t_mid = t0 + Duration::from_millis(230);
+        let mid_p = rev.progress(t_mid);
+        assert!(mid_p > 0.0 && mid_p < 1.0);
+        rev.set_target(Some(orange), t_mid, true);
+        assert!((rev.progress(t_mid) - mid_p).abs() < 1e-4);
+
+        // Retract completes -> Idle and signals surface detach/clear.
+        assert!(anim.advance(t_ret + RETRACT_DURATION));
+        assert!(!anim.is_active());
+        assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn notify_tracker_tracks_all_states_and_debounces_idle() {
+        let mut tr = NotifyTracker::new();
+        let t0 = Instant::now();
+
+        assert_eq!(tr.update(&agg(State::Idle, false), t0), None);
+        assert_eq!(
+            tr.update(&agg(State::Observing, false), t0),
+            Some("Agent is observing the screen")
+        );
+        // Same state does not repeat.
+        assert_eq!(tr.update(&agg(State::Observing, false), t0), None);
+        assert_eq!(
+            tr.update(&agg(State::Controlling, false), t0),
+            Some("Agent is controlling the screen")
+        );
+        // Brief idle (< 10 s) does not emit release notification.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(tr.update(&agg(State::Idle, false), t1), None);
+        assert_eq!(
+            tr.update(&agg(State::Idle, false), t1 + Duration::from_secs(5)),
+            None
+        );
+        // Returning to Controlling cancels idle debounce and avoids duplicate Controlling notice.
+        assert_eq!(
+            tr.update(&agg(State::Controlling, false), t1 + Duration::from_secs(6)),
+            None
+        );
+        // Full 10 s idle emits release notification.
+        let t2 = t1 + Duration::from_secs(7);
+        assert_eq!(tr.update(&agg(State::Idle, false), t2), None);
+        assert_eq!(
+            tr.update(&agg(State::Idle, false), t2 + NOTIFY_IDLE_DEBOUNCE),
+            Some("Agent released the screen")
+        );
+        // Panic stop notifies immediately.
+        assert_eq!(
+            tr.update(&agg(State::Idle, true), t2 + Duration::from_secs(11)),
+            Some("Agent input STOPPED (run `linux-desktop-mcp resume`)")
+        );
     }
 
     #[test]

@@ -5,20 +5,25 @@
 //! border overlay, `status`, `doctor`) aggregate all live files. A `STOP` file in the same
 //! directory blocks every mutating tool in every process.
 
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Notify;
 
 /// How long the state stays elevated after the last activity before dropping to idle.
 pub const LINGER: Duration = Duration::from_secs(2);
-const TICK: Duration = Duration::from_millis(200);
 const MIN_OVERLAY_RESPAWN: Duration = Duration::from_secs(10);
+const PERSIST_REFRESH: Duration = Duration::from_millis(500);
+const STALE_TMP_AGE: Duration = Duration::from_secs(30);
 
 pub const STOP_MESSAGE: &str =
     "Input blocked: panic stop is active (run `linux-desktop-mcp resume`)";
@@ -52,6 +57,10 @@ pub struct StateFile {
     pub target: String,
     #[serde(default)]
     pub read_only: bool,
+    /// Process start time in clock ticks since boot (`/proc/<pid>/stat` field 22),
+    /// used to defeat PID reuse when checking liveness. `0` means unspecified (legacy files).
+    #[serde(default)]
+    pub start_time_ticks: u64,
 }
 
 /// Combined view over all live server processes.
@@ -75,19 +84,17 @@ impl Aggregate {
     }
 }
 
-/// Pure aggregation: controlling beats observing beats idle; among processes in the winning
-/// state the most recently active one supplies the target. Dead processes are ignored.
-pub fn aggregate_files(
+fn aggregate_files_by(
     files: &[StateFile],
     stopped: bool,
-    alive: impl Fn(u32) -> bool,
+    alive: impl Fn(&StateFile) -> bool,
 ) -> Aggregate {
     let mut agg = Aggregate {
         stopped,
         ..Aggregate::idle()
     };
     let mut best: Option<&StateFile> = None;
-    for f in files.iter().filter(|f| alive(f.pid)) {
+    for f in files.iter().filter(|f| alive(f)) {
         agg.live += 1;
         let better = match best {
             None => true,
@@ -106,14 +113,61 @@ pub fn aggregate_files(
     agg
 }
 
-pub fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+/// Pure aggregation: controlling beats observing beats idle; among processes in the winning
+/// state the most recently active one supplies the target. Dead processes are ignored.
+pub fn aggregate_files(
+    files: &[StateFile],
+    stopped: bool,
+    alive: impl Fn(u32) -> bool,
+) -> Aggregate {
+    aggregate_files_by(files, stopped, |f| alive(f.pid))
 }
 
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
+/// Parse `/proc/<pid>/stat` into `(state_char, start_time_ticks)` (fields 3 and 22).
+/// Splits after the LAST `')'` so process names containing spaces or parentheses parse safely.
+fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 was consumed above; fields 4..=21 are 18 tokens, so nth(18) is field 22 (starttime).
+    let start_ticks = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, start_ticks))
+}
+
+fn read_proc_stat(pid: u32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&stat)
+}
+
+/// Read `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since boot).
+pub fn process_start_time_ticks(pid: u32) -> Option<u64> {
+    read_proc_stat(pid).map(|(_, ticks)| ticks)
+}
+
+/// Check whether `pid` is alive (excluding zombies `'Z'` and dead `'X'` processes).
+pub fn pid_alive(pid: u32) -> bool {
+    pid_alive_with_start(pid, 0)
+}
+
+/// Check whether `pid` is alive (not zombie `'Z'` or dead `'X'`) and, when `expected_start > 0`,
+/// still has the same `/proc/<pid>/stat` field 22 start time (defeating PID reuse).
+pub fn pid_alive_with_start(pid: u32, expected_start: u64) -> bool {
+    let Some((state, start_ticks)) = read_proc_stat(pid) else {
+        return false;
+    };
+    if state == 'Z' || state == 'X' {
+        return false;
+    }
+    expected_start == 0 || start_ticks == expected_start
+}
+
+/// Real UID of the current process via `getuid(2)`.
+pub fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+fn fallback_tmp_dir() -> PathBuf {
+    PathBuf::from(format!("/tmp/linux-desktop-mcp-{}", current_uid()))
 }
 
 /// State directory: `$LINUX_DESKTOP_MCP_STATE_DIR` (override), else
@@ -124,19 +178,60 @@ pub fn state_dir() -> PathBuf {
     }
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("linux-desktop-mcp"),
-        None => PathBuf::from(format!("/tmp/linux-desktop-mcp-{}", current_uid())),
+        None => fallback_tmp_dir(),
+    }
+}
+
+/// Create `dir` with mode `0700` if missing, unconditionally refusing symlinks and non-directories.
+/// When `strict_tmp` is true (used for the `/tmp` fallback), also enforces `uid == current_uid()`
+/// and `mode & 0o777 == 0o700` to guard against `/tmp` squatting.
+pub fn ensure_private_dir(dir: &Path, strict_tmp: bool) -> Result<()> {
+    let verify = |meta: std::fs::Metadata| -> Result<()> {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            bail!(
+                "Refusing to use directory {}: path must be a real directory (not a symlink or file)",
+                dir.display()
+            );
+        }
+        if strict_tmp {
+            let uid = current_uid();
+            let mode = meta.permissions().mode() & 0o777;
+            if meta.uid() != uid || mode != 0o700 {
+                bail!(
+                    "Refusing to use directory {}: must be owned by uid {uid} with mode 0700 (found uid {} mode {:04o})",
+                    dir.display(),
+                    meta.uid(),
+                    mode
+                );
+            }
+        }
+        Ok(())
+    };
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => verify(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(err) = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(err)
+                    .with_context(|| format!("Failed to create directory {}", dir.display()));
+            }
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("Failed to stat directory {}", dir.display()))?;
+            verify(meta)
+        }
+        Err(e) => Err(e).with_context(|| format!("Failed to stat directory {}", dir.display())),
     }
 }
 
 pub fn ensure_dir(dir: &Path) -> Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("Failed to create state directory {}", dir.display()))
+    let fallback = fallback_tmp_dir();
+    let strict_tmp = dir == fallback || dir.starts_with(&fallback);
+    ensure_private_dir(dir, strict_tmp)
 }
 
 pub fn stop_path(dir: &Path) -> PathBuf {
@@ -159,14 +254,19 @@ pub fn check_stop(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Create the STOP file. Returns `false` if it already existed.
+/// Atomically create the STOP file (`O_CREAT | O_EXCL`). Returns `false` if it already existed.
 pub fn engage_stop(dir: &Path) -> Result<bool> {
     ensure_dir(dir)?;
     let path = stop_path(dir);
-    let existed = path.exists();
-    std::fs::write(&path, format!("{}\n", now_ms()))
-        .with_context(|| format!("Failed to write {}", path.display()))?;
-    Ok(!existed)
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            writeln!(f, "{}", now_ms())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("Failed to create {}", path.display())),
+    }
 }
 
 /// Remove the STOP file. Returns `false` if it did not exist.
@@ -185,43 +285,98 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Atomically (temp file + rename) write `file` as `state-<pid>.json`.
-pub fn write_state_file(dir: &Path, file: &StateFile) -> Result<()> {
-    ensure_dir(dir)?;
+fn write_state_file_direct(dir: &Path, file: &StateFile) -> Result<()> {
     let final_path = state_file_path(dir, file.pid);
     let tmp = dir.join(format!(".state-{}.tmp", file.pid));
-    std::fs::write(&tmp, serde_json::to_vec(file)?)
-        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    let payload = serde_json::to_vec(file)?;
+    match std::fs::write(&tmp, &payload) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_dir(dir)?;
+            std::fs::write(&tmp, &payload)
+                .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("Failed to write {}", tmp.display())),
+    }
     std::fs::rename(&tmp, &final_path)
         .with_context(|| format!("Failed to rename to {}", final_path.display()))
 }
 
-/// Parse every `state-*.json` in `dir` (unparseable files are skipped).
+/// Atomically (temp file + rename) write `file` as `state-<pid>.json`.
+pub fn write_state_file(dir: &Path, file: &StateFile) -> Result<()> {
+    ensure_dir(dir)?;
+    write_state_file_direct(dir, file)
+}
+
+fn parse_state_filename_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("state-")?
+        .strip_suffix(".json")?
+        .parse::<u32>()
+        .ok()
+}
+
+/// Parse every valid `state-<pid>.json` in `dir` whose filename PID matches its JSON PID.
 pub fn read_state_files(dir: &Path) -> Vec<StateFile> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     rd.flatten()
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            n.starts_with("state-") && n.ends_with(".json")
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let file_pid = parse_state_filename_pid(&name)?;
+            let bytes = std::fs::read(e.path()).ok()?;
+            let sf = serde_json::from_slice::<StateFile>(&bytes).ok()?;
+            (sf.pid == file_pid).then_some(sf)
         })
-        .filter_map(|e| std::fs::read(e.path()).ok())
-        .filter_map(|b| serde_json::from_slice::<StateFile>(&b).ok())
         .collect()
 }
 
-/// Aggregate everything in `dir` using real `/proc` liveness.
+/// Aggregate everything in `dir` using real `/proc` liveness (including zombie and PID-reuse checks).
 pub fn aggregate(dir: &Path) -> Aggregate {
-    aggregate_files(&read_state_files(dir), stop_active(dir), pid_alive)
+    aggregate_files_by(&read_state_files(dir), stop_active(dir), |f| {
+        pid_alive_with_start(f.pid, f.start_time_ticks)
+    })
 }
 
-/// Delete state files whose process is gone.
+/// Delete dead, zombie, PID-reused, mismatched-PID, or corrupt `state-*.json` files,
+/// as well as stale `.state-*.tmp` files older than 30 seconds.
 pub fn prune_dead(dir: &Path) {
-    for f in read_state_files(dir) {
-        if !pid_alive(f.pid) {
-            let _ = std::fs::remove_file(state_file_path(dir, f.pid));
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+
+        if name.starts_with("state-") && name.ends_with(".json") {
+            let Some(file_pid) = parse_state_filename_pid(&name) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+            let Ok(sf) = serde_json::from_slice::<StateFile>(&bytes) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if sf.pid != file_pid || !pid_alive_with_start(sf.pid, sf.start_time_ticks) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.starts_with(".state-") && name.ends_with(".tmp") {
+            let is_stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_TMP_AGE);
+            if is_stale {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -281,17 +436,21 @@ struct Data {
     since_ms: u64,
     last_activity_ms: u64,
     last_activity: tokio::time::Instant,
+    last_written: tokio::time::Instant,
     target: String,
     busy: u32,
     last_overlay_spawn: Option<tokio::time::Instant>,
+    linger_task_started: bool,
 }
 
 struct Inner {
     dir: PathBuf,
     pid: u32,
+    start_time_ticks: u64,
     read_only: bool,
-    publish: bool,
-    spawn_overlay: bool,
+    publish: AtomicBool,
+    spawn_overlay: AtomicBool,
+    notify: Arc<Notify>,
     data: Mutex<Data>,
 }
 
@@ -301,7 +460,7 @@ impl Inner {
     }
 
     fn write(&self, d: &Data) {
-        if !self.publish {
+        if !self.publish.load(Ordering::Acquire) {
             return;
         }
         let file = StateFile {
@@ -311,22 +470,108 @@ impl Inner {
             last_activity_ms: d.last_activity_ms,
             target: d.target.clone(),
             read_only: self.read_only,
+            start_time_ticks: self.start_time_ticks,
         };
-        if let Err(err) = write_state_file(&self.dir, &file) {
+        if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
         }
     }
 
-    fn remove(&self) {
-        if self.publish {
+    fn remove_file_if_publishing(&self) {
+        if self.publish.swap(false, Ordering::AcqRel) {
             let _ = std::fs::remove_file(state_file_path(&self.dir, self.pid));
         }
+    }
+
+    fn end_activity(&self) {
+        let should_notify = {
+            let mut d = self.lock();
+            d.busy = d.busy.saturating_sub(1);
+            d.last_activity = tokio::time::Instant::now();
+            d.busy == 0 && d.state != State::Idle
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    fn ensure_linger_task(self: &Arc<Self>, d: &mut Data) {
+        if d.linger_task_started {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        d.linger_task_started = true;
+        let weak = Arc::downgrade(self);
+        let notify = Arc::clone(&self.notify);
+        handle.spawn(linger_loop(weak, notify));
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.remove();
+        self.remove_file_if_publishing();
+        self.notify.notify_waiters();
+    }
+}
+
+/// Event-driven linger loop: 0 Hz wakeups when idle or busy, exact `LINGER` deadline once idle.
+async fn linger_loop(weak: Weak<Inner>, notify: Arc<Notify>) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let Some(inner) = weak.upgrade() else {
+            break;
+        };
+
+        let deadline = {
+            let mut d = inner.lock();
+            if d.state != State::Idle && d.busy == 0 {
+                let target = d.last_activity + LINGER;
+                let now = tokio::time::Instant::now();
+                if now >= target {
+                    d.state = State::Idle;
+                    d.since_ms = now_ms();
+                    d.last_written = now;
+                    d.target.clear();
+                    inner.write(&d);
+                    None
+                } else {
+                    Some(target)
+                }
+            } else {
+                None
+            }
+        };
+
+        // Drop the strong reference before awaiting so `ActivityTracker` drop can free `Inner`.
+        drop(inner);
+
+        match deadline {
+            None => notified.await,
+            Some(target) => {
+                tokio::select! {
+                    () = tokio::time::sleep_until(target) => {}
+                    () = notified => {}
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard returned by [`ActivityTracker::begin`]. Dropping it decrements the busy counter,
+/// restarts the linger timer, and wakes the linger task — even on async cancellation or panic.
+#[must_use = "dropping ActivityGuard immediately ends the tracked activity"]
+pub struct ActivityGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.inner.end_activity();
     }
 }
 
@@ -339,43 +584,36 @@ impl ActivityTracker {
     /// `publish = false` only evaluates the STOP file (used by tests and embedded servers).
     pub fn new(dir: PathBuf, read_only: bool, publish: bool, spawn_overlay: bool) -> Self {
         let now = tokio::time::Instant::now();
+        let wall_now = now_ms();
+        let pid = std::process::id();
+        let start_time_ticks = process_start_time_ticks(pid).unwrap_or(0);
+        if publish && let Err(err) = ensure_dir(&dir) {
+            eprintln!("linux-desktop-mcp: activity state dir init failed: {err:#}");
+        }
         let inner = Arc::new(Inner {
             dir,
-            pid: std::process::id(),
+            pid,
+            start_time_ticks,
             read_only,
-            publish,
-            spawn_overlay,
+            publish: AtomicBool::new(publish),
+            spawn_overlay: AtomicBool::new(spawn_overlay),
+            notify: Arc::new(Notify::new()),
             data: Mutex::new(Data {
                 state: State::Idle,
-                since_ms: now_ms(),
-                last_activity_ms: now_ms(),
+                since_ms: wall_now,
+                last_activity_ms: wall_now,
                 last_activity: now,
+                last_written: now,
                 target: String::new(),
                 busy: 0,
                 last_overlay_spawn: None,
+                linger_task_started: false,
             }),
         });
         if publish {
-            inner.write(&inner.lock());
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let weak = Arc::downgrade(&inner);
-                handle.spawn(async move {
-                    loop {
-                        tokio::time::sleep(TICK).await;
-                        let Some(inner) = weak.upgrade() else { break };
-                        let mut d = inner.lock();
-                        if d.state != State::Idle
-                            && d.busy == 0
-                            && d.last_activity.elapsed() >= LINGER
-                        {
-                            d.state = State::Idle;
-                            d.since_ms = now_ms();
-                            d.target.clear();
-                            inner.write(&d);
-                        }
-                    }
-                });
-            }
+            let mut d = inner.lock();
+            inner.write(&d);
+            inner.ensure_linger_task(&mut d);
         }
         Self { inner }
     }
@@ -385,80 +623,129 @@ impl ActivityTracker {
     }
 
     pub fn publishing(&self) -> bool {
-        self.inner.publish
+        self.inner.publish.load(Ordering::Acquire)
+    }
+
+    /// Enable or disable state-file publishing in place (safe against Drop ordering races).
+    pub fn set_publish(&self, publish: bool) {
+        if publish {
+            if let Err(err) = ensure_dir(&self.inner.dir) {
+                eprintln!("linux-desktop-mcp: activity state dir init failed: {err:#}");
+            }
+            let mut d = self.inner.lock();
+            let was = self.inner.publish.swap(true, Ordering::AcqRel);
+            if !was {
+                d.last_written = tokio::time::Instant::now();
+                self.inner.write(&d);
+            }
+            self.inner.ensure_linger_task(&mut d);
+        } else {
+            self.inner.remove_file_if_publishing();
+        }
+    }
+
+    /// Toggle whether `begin()` auto-spawns the border overlay when transitioning from idle.
+    pub fn set_spawn_overlay(&self, spawn_overlay: bool) {
+        self.inner
+            .spawn_overlay
+            .store(spawn_overlay, Ordering::Relaxed);
     }
 
     pub fn check_stop(&self) -> Result<()> {
         check_stop(&self.inner.dir)
     }
 
-    /// A tool call starts. Raises the state (never lowers it) and marks the tracker busy.
-    pub fn begin(&self, activity: Activity, target: &str) {
+    /// A tool call starts. Raises the state (never lowers it), marks the tracker busy, and
+    /// returns an [`ActivityGuard`] that automatically ends the activity on drop.
+    pub fn begin(&self, activity: Activity, target: &str) -> ActivityGuard {
         let inner = &self.inner;
-        let mut d = inner.lock();
-        d.busy += 1;
-        let want = match activity {
-            Activity::Observing => State::Observing,
-            Activity::Controlling => State::Controlling,
-        };
-        let was_idle = d.state == State::Idle;
-        let new_state = d.state.max(want);
-        let changed = new_state != d.state || (!target.is_empty() && d.target != target);
-        let now = now_ms();
-        d.last_activity = tokio::time::Instant::now();
-        d.last_activity_ms = now;
-        if new_state != d.state {
-            d.state = new_state;
-            d.since_ms = now;
-        }
-        if !target.is_empty() {
-            d.target = target.to_string();
-        }
-        if changed {
-            inner.write(&d);
-        }
-        if was_idle && inner.publish && inner.spawn_overlay {
-            let due = d
-                .last_overlay_spawn
-                .is_none_or(|t| t.elapsed() >= MIN_OVERLAY_RESPAWN);
-            if due {
-                d.last_overlay_spawn = Some(tokio::time::Instant::now());
-                spawn_overlay_detached();
+        let (should_spawn_overlay, cancel_linger) = {
+            let mut d = inner.lock();
+            d.busy += 1;
+            let want = match activity {
+                Activity::Observing => State::Observing,
+                Activity::Controlling => State::Controlling,
+            };
+            let was_idle = d.state == State::Idle;
+            let new_state = d.state.max(want);
+            let state_changed = new_state != d.state;
+            // Never overwrite a Controlling target with a nested/lingering Observing target.
+            let target_changed = !target.is_empty() && want >= d.state && d.target != target;
+            let now_inst = tokio::time::Instant::now();
+            let now = now_ms();
+            let stale_write = d.last_written.elapsed() > PERSIST_REFRESH;
+            d.last_activity = now_inst;
+            d.last_activity_ms = now;
+            if state_changed {
+                d.state = new_state;
+                d.since_ms = now;
             }
-        }
-    }
+            if target_changed {
+                d.target = target.to_string();
+            }
+            if state_changed || target_changed || stale_write {
+                d.last_written = now_inst;
+                inner.write(&d);
+            }
+            let spawn = if was_idle
+                && inner.publish.load(Ordering::Acquire)
+                && inner.spawn_overlay.load(Ordering::Relaxed)
+            {
+                let due = d
+                    .last_overlay_spawn
+                    .is_none_or(|t| t.elapsed() >= MIN_OVERLAY_RESPAWN);
+                if due {
+                    d.last_overlay_spawn = Some(now_inst);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (spawn, d.busy == 1)
+        };
 
-    /// A tool call finished; the linger timer restarts now.
-    pub fn end(&self) {
-        let mut d = self.inner.lock();
-        d.busy = d.busy.saturating_sub(1);
-        d.last_activity = tokio::time::Instant::now();
+        if cancel_linger {
+            inner.notify.notify_one();
+        }
+        if should_spawn_overlay && !crate::overlay::overlay_running(&inner.dir) {
+            spawn_overlay_detached(&inner.dir);
+        }
+
+        ActivityGuard {
+            inner: Arc::clone(inner),
+        }
     }
 
     /// Remove this process's state file (clean shutdown).
     pub fn shutdown(&self) {
-        self.inner.remove();
+        self.inner.remove_file_if_publishing();
     }
 }
 
-/// Spawn `current_exe() overlay` detached (own process group, stdio null). Failures are logged
-/// to stderr only; the overlay's `flock` makes repeated spawns harmless.
-pub fn spawn_overlay_detached() {
-    use std::os::unix::process::CommandExt;
-    let result = std::env::current_exe().and_then(|exe| {
-        Command::new(exe)
-            .arg("overlay")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-    });
-    match result {
+/// Spawn `current_exe() overlay` detached (own process group, stdio null) using async
+/// `tokio::process::Command` and reap asynchronously without leaking OS threads.
+pub fn spawn_overlay_detached(dir: &Path) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("linux-desktop-mcp: could not determine current executable for overlay");
+        return;
+    };
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("overlay")
+        .env("LINUX_DESKTOP_MCP_STATE_DIR", dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .process_group(0);
+    match cmd.spawn() {
         Ok(mut child) => {
-            // Reap quickly-exiting children (lock already held) without blocking the server.
-            std::thread::spawn(move || {
-                let _ = child.wait();
+            handle.spawn(async move {
+                let _ = child.wait().await;
             });
         }
         Err(err) => eprintln!("linux-desktop-mcp: could not start overlay: {err}"),
@@ -515,6 +802,7 @@ mod tests {
             last_activity_ms: last,
             target: target.into(),
             read_only: false,
+            start_time_ticks: 0,
         }
     }
 
@@ -556,6 +844,104 @@ mod tests {
         assert_eq!(agg.target, "alive");
         assert_eq!(agg.live, 1);
         assert_eq!(aggregate_files(&files, false, |_| false).live, 0);
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_parens_and_spaces() {
+        // Fields: 1(pid) 2(comm) 3(state) 4..=21 (18 fields) 22(starttime)
+        let sample =
+            "4242 (my (weird) proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 99";
+        assert_eq!(parse_proc_stat(sample), Some(('S', 987654)));
+
+        let zombie = "4242 (zombie proc) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 555 0";
+        assert_eq!(parse_proc_stat(zombie), Some(('Z', 555)));
+    }
+
+    #[test]
+    fn pid_alive_checks_self_and_start_time_reuse() {
+        let me = std::process::id();
+        let my_start = process_start_time_ticks(me).expect("self start ticks");
+        assert!(my_start > 0);
+        assert!(pid_alive(me));
+        assert!(pid_alive_with_start(me, 0));
+        assert!(pid_alive_with_start(me, my_start));
+        // Wrong start time simulates PID reuse -> treated as dead.
+        assert!(!pid_alive_with_start(me, my_start.wrapping_add(1)));
+    }
+
+    #[test]
+    fn ensure_private_dir_refuses_symlinks_and_bad_mode() {
+        let base = tmp_dir("private-dir");
+        ensure_private_dir(&base, true).unwrap();
+
+        // Symlink must be refused even when strict_tmp is false.
+        let link = tmp_dir("private-dir-link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert!(ensure_private_dir(&link, false).is_err());
+        assert!(ensure_private_dir(&link, true).is_err());
+        std::fs::remove_file(&link).unwrap();
+
+        // Mode 0755 must be refused when strict_tmp is true, allowed when false.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private_dir(&base, true).is_err());
+        assert!(ensure_private_dir(&base, false).is_ok());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn prune_dead_removes_corrupt_mismatched_and_reused_files() {
+        let dir = tmp_dir("prune");
+        ensure_dir(&dir).unwrap();
+
+        // 1. Corrupt JSON file
+        let corrupt = dir.join("state-999999.json");
+        std::fs::write(&corrupt, b"{not valid json").unwrap();
+
+        // 2. Malformed filename
+        let bad_name = dir.join("state-notapid.json");
+        std::fs::write(&bad_name, b"{}").unwrap();
+
+        // 3. Filename PID mismatches JSON PID
+        let me = std::process::id();
+        let my_start = process_start_time_ticks(me).unwrap();
+        let mismatched_path = dir.join(format!("state-{}.json", me.saturating_add(1)));
+        let mismatched = StateFile {
+            pid: me,
+            state: State::Observing,
+            since_ms: 1,
+            last_activity_ms: 1,
+            target: "kitty".into(),
+            read_only: false,
+            start_time_ticks: my_start,
+        };
+        std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+
+        // 4. Valid current-process file should survive
+        let valid = StateFile {
+            pid: me,
+            state: State::Controlling,
+            since_ms: 1,
+            last_activity_ms: 10,
+            target: "kitty".into(),
+            read_only: false,
+            start_time_ticks: my_start,
+        };
+        write_state_file(&dir, &valid).unwrap();
+
+        // 5. Fresh temp file should survive
+        let fresh_tmp = dir.join(".state-12345.tmp");
+        std::fs::write(&fresh_tmp, b"partial").unwrap();
+
+        prune_dead(&dir);
+
+        assert!(!corrupt.exists());
+        assert!(!bad_name.exists());
+        assert!(!mismatched_path.exists());
+        assert!(state_file_path(&dir, me).exists());
+        assert!(fresh_tmp.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -667,19 +1053,54 @@ mod tests {
         let dir = tmp_dir("tracker");
         let t = ActivityTracker::new(dir.clone(), false, true, false);
         assert_eq!(aggregate(&dir).state, State::Idle);
-        t.begin(Activity::Controlling, "kitty");
-        assert_eq!(aggregate(&dir).state, State::Controlling);
-        assert_eq!(aggregate(&dir).target, "kitty");
-        t.end();
+        {
+            let _g = t.begin(Activity::Controlling, "kitty");
+            assert_eq!(aggregate(&dir).state, State::Controlling);
+            assert_eq!(aggregate(&dir).target, "kitty");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(aggregate(&dir).state, State::Controlling);
-        // Observing does not lower an elevated state.
-        t.begin(Activity::Observing, "");
-        t.end();
+        // Observing does not lower an elevated state OR overwrite the Controlling target.
+        {
+            let _g = t.begin(Activity::Observing, "firefox");
+            assert_eq!(aggregate(&dir).state, State::Controlling);
+            assert_eq!(aggregate(&dir).target, "kitty");
+        }
+        // Still lingering just before the exact 2.0 s deadline.
+        tokio::time::sleep(LINGER - Duration::from_millis(50)).await;
         assert_eq!(aggregate(&dir).state, State::Controlling);
-        tokio::time::sleep(LINGER + TICK * 3).await;
+        // Drops to Idle right at LINGER.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(aggregate(&dir).state, State::Idle);
         t.shutdown();
+        assert!(read_state_files(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracker_set_publish_in_place_and_refresh_persist() {
+        let dir = tmp_dir("tracker-publish");
+        let t = ActivityTracker::new(dir.clone(), false, false, false);
+        assert!(!t.publishing());
+        assert!(read_state_files(&dir).is_empty());
+
+        t.set_publish(true);
+        assert!(t.publishing());
+        assert_eq!(read_state_files(&dir).len(), 1);
+        assert!(read_state_files(&dir)[0].start_time_ticks > 0);
+
+        // Repeated calls while active persist last_activity_ms after > 500 ms.
+        let _g1 = t.begin(Activity::Controlling, "kitty");
+        tokio::time::advance(Duration::from_millis(600)).await;
+        {
+            let _g2 = t.begin(Activity::Controlling, "kitty");
+        }
+        drop(_g1);
+        tokio::time::sleep(LINGER + Duration::from_millis(50)).await;
+        assert_eq!(aggregate(&dir).state, State::Idle);
+
+        t.set_publish(false);
+        assert!(!t.publishing());
         assert!(read_state_files(&dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }

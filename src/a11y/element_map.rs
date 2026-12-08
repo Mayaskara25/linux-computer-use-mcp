@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::{Result, anyhow};
@@ -53,7 +53,7 @@ const EMPTY_NOTE: &str =
 /// Short role label used by the compact format (`push button` -> `btn`).
 pub fn role_abbrev(role: &str) -> &str {
     match role {
-        "push button" | "button" => "btn",
+        "push button" | "button" | "push button menu" => "btn",
         "toggle button" => "tgl",
         "check box" => "chk",
         "radio button" => "rad",
@@ -62,7 +62,7 @@ pub fn role_abbrev(role: &str) -> &str {
         "link" => "lnk",
         "entry" => "in",
         "password text" => "pwd",
-        "combo box" => "cmb",
+        "combo box" | "autocomplete" => "cmb",
         "page tab" => "tab",
         "list item" => "li",
         "tree item" => "ti",
@@ -79,7 +79,11 @@ pub fn role_abbrev(role: &str) -> &str {
 }
 
 fn quote_if_spaced(s: &str) -> String {
-    if s.chars().any(char::is_whitespace) {
+    let needs_quote = s
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+        || s.starts_with(['=', '*', '@', '!', '✓', '▾', '▸']);
+    if needs_quote {
         format!("{s:?}")
     } else {
         s.to_string()
@@ -173,14 +177,34 @@ fn format_line(id: &str, body: &str, verbose: bool) -> String {
     }
 }
 
+/// Exact UTF-8 byte length that [`format_lines`] would produce.
+fn formatted_lines_len(lines: &[Line], verbose: bool) -> usize {
+    if lines.is_empty() {
+        return EMPTY_NOTE.len();
+    }
+    let overhead = if verbose { 4 } else { 2 };
+    lines
+        .iter()
+        .map(|(id, body)| id.len() + body.len() + overhead)
+        .sum()
+}
+
 /// Render lines as the full element list (one per line, trailing newline).
 pub fn format_lines(lines: &[Line], verbose: bool) -> String {
     if lines.is_empty() {
         return EMPTY_NOTE.to_string();
     }
-    let mut out = String::with_capacity(lines.len() * 28);
+    let mut out = String::with_capacity(formatted_lines_len(lines, verbose));
     for (id, body) in lines {
-        out.push_str(&format_line(id, body, verbose));
+        if verbose {
+            out.push('[');
+            out.push_str(id);
+            out.push_str("] ");
+        } else {
+            out.push_str(id);
+            out.push(' ');
+        }
+        out.push_str(body);
         out.push('\n');
     }
     out
@@ -191,7 +215,7 @@ pub fn format_lines(lines: &[Line], verbose: bool) -> String {
 pub fn render_diff(prev: &[Line], cur: &[Line], verbose: bool) -> String {
     let prev_map: HashMap<&str, &str> =
         prev.iter().map(|(i, b)| (i.as_str(), b.as_str())).collect();
-    let cur_ids: std::collections::HashSet<&str> = cur.iter().map(|(i, _)| i.as_str()).collect();
+    let cur_ids: HashSet<&str> = cur.iter().map(|(i, _)| i.as_str()).collect();
     let mut body = String::new();
     let (mut added, mut changed, mut same) = (0usize, 0usize, 0usize);
     for (id, b) in cur {
@@ -228,22 +252,28 @@ pub fn render_snapshot(
     cur: &[Line],
     verbose: bool,
 ) -> String {
-    let full = format_lines(cur, verbose);
+    // On zero-AT-SPI2 windows (e.g. Swing canvases, games), both `prev` and `cur` are empty.
+    // Avoid printing a misleading `Δ since last: no changes (=0 unchanged)` when pixels may have changed.
+    if cur.is_empty() && prev.is_some_and(|p| p.is_empty()) {
+        return "(no AT-SPI2 elements — use include_screenshot=true for visual state)\n"
+            .to_string();
+    }
     match (mode, prev) {
-        (SnapMode::Full, _) | (_, None) => full,
-        (m, Some(prev)) => {
+        (SnapMode::Full, _) | (_, None) => format_lines(cur, verbose),
+        (SnapMode::Diff, Some(prev)) => render_diff(prev, cur, verbose),
+        (SnapMode::Auto, Some(prev)) => {
             let diff = render_diff(prev, cur, verbose);
-            if m == SnapMode::Diff || diff.len() < full.len() {
+            if diff.len() < formatted_lines_len(cur, verbose) {
                 diff
             } else {
-                full
+                format_lines(cur, verbose)
             }
         }
     }
 }
 
 /// What to print: scoping, filters and noise removal (all applied before diffing).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewOpts {
     pub verbose: bool,
     pub coords: bool,
@@ -287,11 +317,18 @@ pub struct View {
     pub omitted: usize,
 }
 
+impl View {
+    /// Element IDs included in this view, in document order.
+    pub fn element_ids(&self) -> Vec<&str> {
+        self.lines.iter().map(|(id, _)| id.as_str()).collect()
+    }
+}
+
 /// Default token budget for a snapshot's element list.
 pub const DEFAULT_MAX_TOKENS: usize = 1500;
 
-/// Budget priority tier (lower = kept first): focused > inputs > buttons/toggles > tabs/menus >
-/// links/list items > text.
+/// Budget priority tier (lower = kept first): focused > inputs > buttons/toggles >
+/// tabs/menus/headings > links/list items > text.
 fn priority(el: &UiElement) -> u8 {
     if el.focused {
         return 0;
@@ -299,7 +336,7 @@ fn priority(el: &UiElement) -> u8 {
     match role_abbrev(&el.role) {
         "in" | "pwd" | "cmb" => 1,
         "btn" | "tgl" | "chk" | "rad" | "sw" | "sld" | "spin" => 2,
-        "tab" | "mi" | "menu" => 3,
+        "tab" | "mi" | "menu" | "h" => 3,
         "lnk" | "li" | "ti" | "row" | "cell" => 4,
         _ => 5,
     }
@@ -327,37 +364,85 @@ pub fn is_soft_role(role: &str) -> bool {
 }
 
 /// Container-like roles that take their name from the first named descendant when unnamed.
-fn takes_derived_name(role: &str) -> bool {
+pub fn takes_derived_name(role: &str) -> bool {
     matches!(role, "table row" | "table cell" | "list item" | "tree item")
 }
 
 /// Maximum element-ancestor hops searched when deriving a container's name.
-const NAME_DERIVE_HOPS: usize = 3;
+pub const NAME_DERIVE_HOPS: usize = 3;
+
+/// True when `child_name` duplicates `parent_name` (exact match, or a boundary-aligned substring
+/// of at least 3 characters so distinct short labels like `"0"` or `"2"` aren't falsely dropped).
+fn is_redundant_text_name(parent_name: &str, child_name: &str) -> bool {
+    if child_name.is_empty() || parent_name.is_empty() {
+        return false;
+    }
+    if parent_name == child_name {
+        return true;
+    }
+    if child_name.chars().count() < 3 {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel_idx) = parent_name[start..].find(child_name) {
+        let idx = start + rel_idx;
+        let end = idx + child_name.len();
+        let before_ok = parent_name[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = parent_name[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = parent_name[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
+    }
+    false
+}
 
 /// Post-walk clean-up of the raw element list, then renumber `e1..eN`:
-/// 1. unnamed rows/cells/list items take the name of their first named text/cell descendant
-///    (at most [`NAME_DERIVE_HOPS`] element levels down);
+/// 1. unnamed rows/cells/list items take the name of their nearest named text/cell descendant
+///    (preferring leftmost `rect.x` among equal-hop descendants, at most [`NAME_DERIVE_HOPS`]
+///    element levels down);
 /// 2. text whose parent element's name already contains it is dropped (button + its label), as are
-///    the cells of a row that carries its own name (`file.txt. File` row vs its cells).
+///    the cells of a row that carries its own name (or the same derived name);
+/// 3. if a dropped redundant child held focus, `focused` is propagated to its nearest surviving
+///    ancestor.
 pub fn finalize(mut els: Vec<UiElement>) -> Vec<UiElement> {
     let n = els.len();
     let had_name: Vec<bool> = els.iter().map(|e| !e.name.is_empty()).collect();
+    let mut best: Vec<Option<(usize, i32, usize)>> = vec![None; n];
     for j in 0..n {
         if els[j].name.is_empty() || !(is_text_role(&els[j].role) || els[j].role == "table cell") {
             continue;
         }
-        let name = els[j].name.clone();
+        let x = els[j].rect.x;
         let mut cur = els[j].parent;
         let mut hops = 0;
         while let Some(a) = cur {
             if hops >= NAME_DERIVE_HOPS {
                 break;
             }
-            if els[a].name.is_empty() && takes_derived_name(&els[a].role) {
-                els[a].name = name.clone();
+            if !had_name[a] && takes_derived_name(&els[a].role) {
+                let replace = match best[a] {
+                    None => true,
+                    Some((best_hops, best_x, _)) => (hops, x) < (best_hops, best_x),
+                };
+                if replace {
+                    best[a] = Some((hops, x, j));
+                }
             }
             cur = els[a].parent;
             hops += 1;
+        }
+    }
+    for (a, candidate) in best.into_iter().enumerate() {
+        if let Some((_, _, src)) = candidate {
+            els[a].name = els[src].name.clone();
         }
     }
     // A text element wrapping a control with the same name (`<label>Name <input></label>`).
@@ -366,6 +451,7 @@ pub fn finalize(mut els: Vec<UiElement>) -> Vec<UiElement> {
         if let Some(p) = e.parent
             && !is_text_role(&e.role)
             && is_text_role(&els[p].role)
+            && !e.name.is_empty()
             && els[p].name == e.name
         {
             wraps_same_named_control[p] = true;
@@ -380,12 +466,30 @@ pub fn finalize(mut els: Vec<UiElement>) -> Vec<UiElement> {
             let Some(p) = e.parent else { return true };
             let parent = &els[p];
             let redundant_text =
-                is_text_role(&e.role) && !parent.name.is_empty() && parent.name.contains(&e.name);
-            let redundant_cell =
-                e.role == "table cell" && parent.role == "table row" && had_name[p];
+                is_text_role(&e.role) && is_redundant_text_name(&parent.name, &e.name);
+            let redundant_cell = e.role == "table cell"
+                && parent.role == "table row"
+                && (had_name[p] || (!e.name.is_empty() && parent.name == e.name));
             !(redundant_text || redundant_cell)
         })
         .collect();
+    for (i, &kept) in keep.iter().enumerate() {
+        if !kept && els[i].focused {
+            let mut cur = els[i].parent;
+            let mut hops = 0;
+            while let Some(pi) = cur {
+                if keep[pi] {
+                    els[pi].focused = true;
+                    break;
+                }
+                hops += 1;
+                if hops > n {
+                    break;
+                }
+                cur = els[pi].parent;
+            }
+        }
+    }
     renumber(els, &keep)
 }
 
@@ -419,9 +523,10 @@ fn renumber(els: Vec<UiElement>, keep: &[bool]) -> Vec<UiElement> {
 
 /// Assigns stable `e{n}` IDs keyed on `(bus, path)`: the same AT-SPI2 object keeps its ID across
 /// snapshots. Reset when the target window changes or when it grows past [`IdRegistry::CAP`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct IdRegistry {
-    ids: HashMap<(String, String), u32>,
+    ids: HashMap<String, HashMap<String, u32>>,
+    count: usize,
     next: u32,
 }
 
@@ -430,34 +535,56 @@ impl IdRegistry {
 
     pub fn reset(&mut self) {
         self.ids.clear();
+        self.count = 0;
         self.next = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.count == 0
+    }
+
+    fn contains(&self, bus: &str, path: &str) -> bool {
+        self.ids.get(bus).is_some_and(|m| m.contains_key(path))
     }
 
     /// ID for `(bus, path)`, allocating a new one on first sight.
     pub fn id_for(&mut self, bus: &str, path: &str) -> String {
-        if let Some(n) = self.ids.get(&(bus.to_string(), path.to_string())) {
+        if let Some(&n) = self.ids.get(bus).and_then(|m| m.get(path)) {
             return format!("e{n}");
         }
         self.next += 1;
-        self.ids
-            .insert((bus.to_string(), path.to_string()), self.next);
-        format!("e{}", self.next)
+        self.count += 1;
+        let id = self.next;
+        if let Some(paths) = self.ids.get_mut(bus) {
+            paths.insert(path.to_string(), id);
+        } else {
+            let mut paths = HashMap::new();
+            paths.insert(path.to_string(), id);
+            self.ids.insert(bus.to_string(), paths);
+        }
+        format!("e{id}")
     }
 
-    /// Re-ID every element of `map` (resetting first if the registry would exceed its cap).
-    pub fn assign(&mut self, map: &mut ElementMap) {
-        if self.ids.len() + map.len() > Self::CAP {
+    /// Re-ID every element of `map`, resetting first if inserting unseen keys would exceed
+    /// [`Self::CAP`]. Returns `true` iff the registry hit `CAP` and reset IDs.
+    pub fn assign(&mut self, map: &mut ElementMap) -> bool {
+        let mut unseen = 0usize;
+        let mut seen_new: HashSet<(&str, &str)> = HashSet::new();
+        for el in map.elements() {
+            if !self.contains(&el.bus, &el.path) && seen_new.insert((&el.bus, &el.path)) {
+                unseen += 1;
+            }
+        }
+        let did_reset = self.count + unseen > Self::CAP;
+        if did_reset {
             self.reset();
         }
         map.reassign_ids(|el| self.id_for(&el.bus, &el.path));
+        did_reset
     }
 }
 
@@ -564,7 +691,7 @@ impl ElementMap {
             let mut kept: Vec<usize> = Vec::with_capacity(idxs.len());
             for (pos, &i) in idxs.iter().enumerate() {
                 let e = &self.elements[i];
-                if is_text_role(&e.role) {
+                if !e.focused && is_text_role(&e.role) {
                     let dup_prev = kept
                         .last()
                         .is_some_and(|&p| self.elements[p].name == e.name);
@@ -597,13 +724,14 @@ impl ElementMap {
         let total = lines.len();
         if opts.max_tokens > 0 {
             let budget = opts.max_tokens * 4;
+            let overhead = if opts.verbose { 4 } else { 2 };
             let mut order: Vec<usize> = (0..lines.len()).collect();
             order.sort_by_key(|&p| (lines[p].0, p));
             let mut keep = vec![false; lines.len()];
             let mut used = 0usize;
             for p in order {
                 let (_, (id, body)) = &lines[p];
-                let cost = id.len() + body.len() + 3;
+                let cost = id.len() + body.len() + overhead;
                 if used + cost > budget && used > 0 {
                     break;
                 }
@@ -721,18 +849,22 @@ mod tests {
             .iter()
             .map(|e| (e.id.as_str(), e.name.as_str()))
             .collect();
-        assert_eq!(out.len(), 8);
+        assert_eq!(out.len(), 7);
         assert_eq!(out[0].name, "a.txt. File");
         assert!(
             !out.iter()
                 .any(|e| e.role == "table cell" && e.name == "a.txt")
         );
         assert!(names.contains(&("e2", "0 bytes")));
-        // Row 3 and cell 4 both took "b.txt"; the label under cell 4 is then redundant.
+        // Row 3 and cell 4 both took "b.txt"; cell 4 and the label under it are then redundant.
         let row = out
             .iter()
             .find(|e| e.role == "table row" && e.name == "b.txt");
         assert!(row.is_some());
+        assert!(
+            !out.iter()
+                .any(|e| e.role == "table cell" && e.name == "b.txt")
+        );
         assert!(!out.iter().any(|e| e.role == "label" && e.name == "b.txt"));
         assert!(!out.iter().any(|e| e.role == "label" && e.name == "Save"));
         assert_eq!(
@@ -885,8 +1017,16 @@ mod tests {
             reg.id_for("b", &format!("/{i}"));
         }
         assert_eq!(reg.len(), IdRegistry::CAP);
+        // Re-assigning already-known keys at CAP must NOT reset the registry.
+        let mut known = ElementMap::from_elements(vec![el("b", "/0"), el("b", "/1")]);
+        assert!(!reg.assign(&mut known));
+        assert_eq!(reg.len(), IdRegistry::CAP);
+        assert_eq!(known.elements()[0].id, "e1");
+        assert_eq!(known.elements()[1].id, "e2");
+
+        // One unseen key pushes past CAP -> resets and returns true.
         let mut m = ElementMap::from_elements(vec![el("b", "/new")]);
-        reg.assign(&mut m);
+        assert!(reg.assign(&mut m));
         assert_eq!(reg.len(), 1);
         assert_eq!(m.elements()[0].id, "e1");
     }
@@ -1323,5 +1463,126 @@ mod tests {
         assert!(tok(&budget_text) <= 500 + 2 && budget.omitted > 0);
         assert!(tok(&diff) * 10 < tok(&compact_text));
         assert!(diff.starts_with("Δ since last: +1 -1 ~1"), "{diff}");
+    }
+
+    #[test]
+    fn finalize_propagates_focus_leftmost_derivation_and_short_label_preservation() {
+        // Focused redundant cell propagates focus to surviving row; leftmost equal-hop child wins;
+        // short distinct labels ("0", "2") are not dropped by substring dedup against "file_2024".
+        let mut row = rel("table row", "", None);
+        row.rect = Rect::new(0, 10, 400, 24);
+        let mut right_cell = rel("table cell", "12 KB", Some(0));
+        right_cell.rect = Rect::new(300, 10, 80, 24);
+        let mut left_cell = rel("table cell", "file_2024.txt", Some(0));
+        left_cell.rect = Rect::new(20, 10, 180, 24);
+        left_cell.focused = true;
+        let mut short_zero = rel("label", "0", Some(0));
+        short_zero.rect = Rect::new(220, 10, 20, 24);
+        let mut short_two = rel("label", "2", Some(0));
+        short_two.rect = Rect::new(240, 10, 20, 24);
+        let mut empty_label = rel("label", "", Some(0));
+        empty_label.rect = Rect::new(260, 10, 20, 24);
+        let mut mid_word = rel("label", "202", Some(0)); // inside "2024" -> not on boundary
+        mid_word.rect = Rect::new(280, 10, 30, 24);
+
+        let out = finalize(vec![
+            row,
+            right_cell,
+            left_cell,
+            short_zero,
+            short_two,
+            empty_label,
+            mid_word,
+        ]);
+
+        // Row derives leftmost equal-hop child ("file_2024.txt") and inherits focus from dropped cell.
+        let surviving_row = out.iter().find(|e| e.role == "table row").unwrap();
+        assert_eq!(surviving_row.name, "file_2024.txt");
+        assert!(surviving_row.focused);
+        // Duplicate left cell ("file_2024.txt") dropped, distinct right cell ("12 KB") kept.
+        assert!(
+            !out.iter()
+                .any(|e| e.role == "table cell" && e.name == "file_2024.txt")
+        );
+        assert!(
+            out.iter()
+                .any(|e| e.role == "table cell" && e.name == "12 KB")
+        );
+        // Short distinct labels ("0", "2") and mid-word ("202") survive.
+        assert!(out.iter().any(|e| e.role == "label" && e.name == "0"));
+        assert!(out.iter().any(|e| e.role == "label" && e.name == "2"));
+        assert!(out.iter().any(|e| e.role == "label" && e.name == "202"));
+    }
+
+    #[test]
+    fn view_opts_eq_denoise_keeps_focused_heading_priority_and_element_ids() {
+        assert_eq!(ViewOpts::default(), ViewOpts::default());
+        assert_ne!(
+            ViewOpts::default(),
+            ViewOpts {
+                verbose: true,
+                ..Default::default()
+            }
+        );
+
+        // Focused text duplicating neighbor name must NOT be dropped by denoise.
+        let mut h = fx("e1", "heading", "Settings");
+        h.focused = true;
+        let btn = fx("e2", "push button", "Settings");
+        let map = ElementMap::from_elements(vec![h, btn]);
+        let v = map.view(&ViewOpts::default()).unwrap();
+        assert_eq!(v.element_ids(), ["e1", "e2"]);
+
+        // Headings sit at priority tier 3 (ahead of links/rows at tier 4 and text at tier 5).
+        let heading = fx("e1", "heading", "Section");
+        let link = fx("e2", "link", "Click");
+        let text = fx("e3", "text", "Body");
+        assert_eq!(priority(&heading), 3);
+        assert!(priority(&heading) < priority(&link));
+        assert!(priority(&link) < priority(&text));
+    }
+
+    #[test]
+    fn quote_if_spaced_handles_special_chars_and_sigils() {
+        assert_eq!(quote_if_spaced("Save"), "Save");
+        assert_eq!(quote_if_spaced("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote_if_spaced("C:\\path"), "\"C:\\\\path\"");
+        for sigil in ["=val", "*star", "@pos", "!dis", "✓ok", "▾open", "▸closed"] {
+            let quoted = quote_if_spaced(sigil);
+            assert!(
+                quoted.starts_with('"') && quoted.ends_with('"'),
+                "{sigil} -> {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatted_lines_len_matches_format_lines_exactly() {
+        let lines = vec![
+            ("e1".to_string(), "btn Save".to_string()),
+            ("e12".to_string(), "in \"Search box\" =hi *".to_string()),
+        ];
+        assert_eq!(
+            formatted_lines_len(&lines, false),
+            format_lines(&lines, false).len()
+        );
+        assert_eq!(
+            formatted_lines_len(&lines, true),
+            format_lines(&lines, true).len()
+        );
+        assert_eq!(
+            formatted_lines_len(&[], false),
+            format_lines(&[], false).len()
+        );
+    }
+
+    #[test]
+    fn empty_to_empty_diff_warns_instead_of_no_changes() {
+        let empty: Vec<Line> = Vec::new();
+        for mode in [SnapMode::Diff, SnapMode::Auto] {
+            let out = render_snapshot(mode, Some(&empty), &empty, false);
+            assert!(out.contains("no AT-SPI2 elements"), "{out}");
+            assert!(!out.contains("no changes"), "{out}");
+        }
     }
 }

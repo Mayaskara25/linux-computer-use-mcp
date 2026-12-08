@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -24,22 +24,149 @@ pub struct UinputDriver {
     pointer: VirtualDevice,
     keyboard: VirtualDevice,
     bounds: Rect,
-    /// When set, the panic-stop file in this directory aborts long-running input.
-    stop_dir: Option<PathBuf>,
-    /// Last logical position we moved the pointer to (`None` until the first move).
-    last_pos: Option<(i32, i32)>,
+    /// Precomputed panic-stop file path (`<dir>/STOP`) checked between multi-step inputs.
+    stop_file: Option<PathBuf>,
 }
 
-/// Intermediate motion steps when gliding to a click target, so toolkits see a real
-/// pointer-enter/motion sequence instead of a teleport (GTK4 hover-only buttons, Swing).
-const GLIDE_STEPS: u32 = 4;
-const GLIDE_STEP_MS: u64 = 4;
+/// Short local approach distance (pixels) before landing on a target so toolkits see a real
+/// pointer-enter/motion sequence without sweeping across unrelated windows (`follow_mouse`).
+const APPROACH_OFFSET_PX: i64 = 12;
+const APPROACH_STEP_MS: u64 = 4;
 /// Pause after arriving before pressing, so hover state (enter/prelight) is registered.
-const HOVER_SETTLE_MS: u64 = 30;
+const HOVER_SETTLE_MS: u64 = 18;
+/// Shorter hover settle before scrolling.
+const SCROLL_HOVER_SETTLE_MS: u64 = 6;
 /// Delay between individual scroll-wheel notches.
 const SCROLL_NOTCH_MS: u64 = 6;
 /// Upper bound on notches per scroll call (keeps one call from scrolling forever).
 const MAX_SCROLL_NOTCHES: i32 = 60;
+/// Polling chunk size for panic-stop checks during `long_press`.
+const LONG_PRESS_STOP_POLL_MS: u64 = 50;
+
+/// RAII guard that synchronously releases a held pointer button (`value = 0`) if dropped
+/// early (e.g. when an async future is cancelled mid-sleep or on error).
+struct PointerButtonGuard<'a> {
+    pointer: &'a mut VirtualDevice,
+    key: Key,
+    active: bool,
+}
+
+impl<'a> PointerButtonGuard<'a> {
+    fn press(pointer: &'a mut VirtualDevice, key: Key) -> Result<Self> {
+        pointer
+            .emit(&[InputEvent::new(EventType::KEY, key.code(), 1)])
+            .context("Failed to emit pointer button press")?;
+        Ok(Self {
+            pointer,
+            key,
+            active: true,
+        })
+    }
+
+    fn emit(&mut self, events: &[InputEvent]) -> Result<()> {
+        self.pointer
+            .emit(events)
+            .context("Failed to emit pointer events")
+    }
+
+    fn release(mut self) -> Result<()> {
+        self.active = false;
+        self.pointer
+            .emit(&[InputEvent::new(EventType::KEY, self.key.code(), 0)])
+            .context("Failed to emit pointer button release")
+    }
+}
+
+impl Drop for PointerButtonGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self
+                .pointer
+                .emit(&[InputEvent::new(EventType::KEY, self.key.code(), 0)]);
+        }
+    }
+}
+
+/// RAII guard that synchronously releases any pressed keyboard keys/modifiers in reverse
+/// order if dropped early (e.g. on async cancellation mid-sleep).
+struct KeyboardKeysGuard<'a> {
+    keyboard: &'a mut VirtualDevice,
+    pressed: Vec<Key>,
+}
+
+impl<'a> KeyboardKeysGuard<'a> {
+    fn new(keyboard: &'a mut VirtualDevice, capacity: usize) -> Self {
+        Self {
+            keyboard,
+            pressed: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn press(&mut self, key: Key) -> Result<()> {
+        self.keyboard
+            .emit(&[InputEvent::new(EventType::KEY, key.code(), 1)])
+            .context("Failed to emit keyboard key press")?;
+        self.pressed.push(key);
+        Ok(())
+    }
+
+    fn press_shifted(&mut self, key: Key) -> Result<()> {
+        self.keyboard
+            .emit(&[
+                InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1),
+                InputEvent::new(EventType::KEY, key.code(), 1),
+            ])
+            .context("Failed to emit shifted key press")?;
+        self.pressed.push(Key::KEY_LEFTSHIFT);
+        self.pressed.push(key);
+        Ok(())
+    }
+
+    fn release_one(&mut self, key: Key) -> Result<()> {
+        let res = self
+            .keyboard
+            .emit(&[InputEvent::new(EventType::KEY, key.code(), 0)])
+            .context("Failed to emit keyboard key release");
+        if let Some(pos) = self.pressed.iter().rposition(|&k| k == key) {
+            self.pressed.remove(pos);
+        }
+        res
+    }
+
+    fn release_shifted(&mut self, key: Key) -> Result<()> {
+        let res = self
+            .keyboard
+            .emit(&[
+                InputEvent::new(EventType::KEY, key.code(), 0),
+                InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0),
+            ])
+            .context("Failed to emit shifted key release");
+        self.pressed.clear();
+        res
+    }
+
+    fn pressed_rev(&self) -> Vec<Key> {
+        self.pressed.iter().rev().copied().collect()
+    }
+}
+
+impl Drop for KeyboardKeysGuard<'_> {
+    fn drop(&mut self) {
+        for &key in self.pressed.iter().rev() {
+            let _ = self
+                .keyboard
+                .emit(&[InputEvent::new(EventType::KEY, key.code(), 0)]);
+        }
+        self.pressed.clear();
+    }
+}
+
+fn check_stop_file(stop_file: Option<&Path>) -> Result<()> {
+    if stop_file.is_some_and(Path::exists) {
+        bail!("{}", crate::activity::STOP_MESSAGE);
+    }
+    Ok(())
+}
 
 impl UinputDriver {
     /// Create and register persistent virtual pointer and keyboard devices for `bounds`.
@@ -100,21 +227,17 @@ impl UinputDriver {
             pointer,
             keyboard,
             bounds,
-            stop_dir: None,
-            last_pos: None,
+            stop_file: None,
         })
     }
 
     /// Check the panic-stop file in `dir` between steps of multi-step input.
     pub fn set_stop_dir(&mut self, dir: PathBuf) {
-        self.stop_dir = Some(dir);
+        self.stop_file = Some(crate::activity::stop_path(&dir));
     }
 
     fn check_stop(&self) -> Result<()> {
-        match &self.stop_dir {
-            Some(dir) => crate::activity::check_stop(dir),
-            None => Ok(()),
-        }
+        check_stop_file(self.stop_file.as_deref())
     }
 
     pub fn bounds(&self) -> Rect {
@@ -127,56 +250,70 @@ impl UinputDriver {
         map_logical_to_abs(self.bounds, x, y)
     }
 
-    /// Move the virtual pointer directly to logical screen coordinates `(x, y)`.
-    pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
-        let (ax, ay) = self.map_coords(x, y);
+    fn emit_abs(&mut self, ax: i32, ay: i32) -> Result<()> {
         let events = [
             InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_X.0, ax),
             InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_Y.0, ay),
         ];
         self.pointer
             .emit(&events)
-            .context("Failed to emit pointer move events")?;
-        self.last_pos = Some((x, y));
+            .context("Failed to emit pointer move events")
+    }
+
+    /// Move the virtual pointer directly to logical screen coordinates `(x, y)`.
+    pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
+        let (ax, ay) = self.map_coords(x, y);
+        self.emit_abs(ax, ay)
+    }
+
+    async fn approach_with_settle(&mut self, x: i32, y: i32, settle_ms: u64) -> Result<()> {
+        self.check_stop()?;
+        let points = local_approach_abs(self.bounds, (x, y));
+        for (idx, &(ax, ay)) in points.iter().enumerate() {
+            self.emit_abs(ax, ay)?;
+            if idx + 1 < points.len() {
+                tokio::time::sleep(Duration::from_millis(APPROACH_STEP_MS)).await;
+            }
+        }
+        if settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+        }
         Ok(())
     }
 
-    /// Glide to `(x, y)` like a real mouse and let hover settle:
-    /// a few interpolated motion events from the last position (or a 1 px nudge when the
-    /// pointer is already there, because the kernel drops unchanged ABS values and the
-    /// app would see no motion at all), then a short pause before any button press.
+    /// Short local approach to `(x, y)` (starting 12 px away inside clamped bounds) so
+    /// toolkits receive real pointer-enter/motion events without sweeping across unrelated
+    /// windows, then pause briefly so hover state settles.
     pub async fn approach(&mut self, x: i32, y: i32) -> Result<()> {
-        for (px, py) in glide_path(self.last_pos, (x, y), GLIDE_STEPS) {
-            self.move_to(px, py)?;
-            tokio::time::sleep(Duration::from_millis(GLIDE_STEP_MS)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(HOVER_SETTLE_MS)).await;
-        Ok(())
+        self.approach_with_settle(x, y, HOVER_SETTLE_MS).await
     }
 
     async fn click_here(&mut self, button: MouseButton) -> Result<()> {
         let key = button_to_key(button);
-        self.emit_pointer_key(key, 1)?;
+        let guard = PointerButtonGuard::press(&mut self.pointer, key)?;
         tokio::time::sleep(Duration::from_millis(12)).await;
-        self.emit_pointer_key(key, 0)
+        guard.release()
     }
 
-    /// Glide to `(x, y)` and click the specified mouse button.
+    /// Glide locally to `(x, y)` and click the specified mouse button.
     pub async fn press(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
         self.approach(x, y).await?;
+        self.check_stop()?;
         self.click_here(button).await
     }
 
-    /// Glide to `(x, y)` and double-click (no motion between the two clicks).
+    /// Glide locally to `(x, y)` and double-click (no motion between the two clicks).
     pub async fn double_click(&mut self, x: i32, y: i32, button: MouseButton) -> Result<()> {
         self.approach(x, y).await?;
+        self.check_stop()?;
         self.click_here(button).await?;
         tokio::time::sleep(Duration::from_millis(45)).await;
         self.check_stop()?;
         self.click_here(button).await
     }
 
-    /// Move to `(x, y)`, hold the mouse button down for `duration_ms`, and release.
+    /// Move to `(x, y)`, hold the mouse button down for `duration_ms` (checking panic-stop
+    /// every 50 ms), and release immediately on completion, panic-stop, or cancellation.
     pub async fn long_press(
         &mut self,
         x: i32,
@@ -185,117 +322,146 @@ impl UinputDriver {
         duration_ms: u64,
     ) -> Result<()> {
         self.approach(x, y).await?;
+        self.check_stop()?;
         let key = button_to_key(button);
-        self.emit_pointer_key(key, 1)?;
-        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
-        self.emit_pointer_key(key, 0)
+        let stop_file = self.stop_file.as_deref();
+        let guard = PointerButtonGuard::press(&mut self.pointer, key)?;
+
+        let mut remaining = duration_ms;
+        while remaining > 0 {
+            let chunk = remaining.min(LONG_PRESS_STOP_POLL_MS);
+            tokio::time::sleep(Duration::from_millis(chunk)).await;
+            remaining -= chunk;
+            if let Err(err) = check_stop_file(stop_file) {
+                let _ = guard.release();
+                return Err(err);
+            }
+        }
+        guard.release()
     }
 
     /// Smoothly drag from `(x1, y1)` to `(x2, y2)` using `steps` interpolated pointer updates.
-    /// Releases `BTN_LEFT` even if an intermediate move fails.
+    /// Releases `BTN_LEFT` even if an intermediate move fails or the future is dropped.
     pub async fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32, steps: u32) -> Result<()> {
         let steps = steps.max(1);
         self.approach(x1, y1).await?;
-        self.emit_pointer_key(Key::BTN_LEFT, 1)?;
+        self.check_stop()?;
+
+        let bounds = self.bounds;
+        let stop_file = self.stop_file.as_deref();
+        let mut guard = PointerButtonGuard::press(&mut self.pointer, Key::BTN_LEFT)?;
         // Give toolkits (e.g. Swing/Logisim) time to register the press before motion.
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         let mut step_err = None;
         for i in 1..=steps {
-            if let Err(err) = self.check_stop() {
+            if let Err(err) = check_stop_file(stop_file) {
                 step_err = Some(err);
                 break;
             }
-            let t = (i as f64) / (steps as f64);
-            let cx = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
-            let cy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
-            if let Err(err) = self.move_to(cx, cy) {
+            let t = f64::from(i) / f64::from(steps);
+            let cx = (f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t).round() as i32;
+            let cy = (f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t).round() as i32;
+            let (ax, ay) = map_logical_to_abs(bounds, cx, cy);
+            let events = [
+                InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_X.0, ax),
+                InputEvent::new(EventType::ABSOLUTE, AbsoluteAxisType::ABS_Y.0, ay),
+            ];
+            if let Err(err) = guard.emit(&events) {
                 step_err = Some(err);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(8)).await;
+            if i < steps {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
         }
         if step_err.is_none() {
             // Hover over the drop target briefly so it can accept the drop.
             tokio::time::sleep(Duration::from_millis(HOVER_SETTLE_MS)).await;
         }
 
-        let release_res = self.emit_pointer_key(Key::BTN_LEFT, 0);
+        let release_res = guard.release();
         if let Some(err) = step_err {
             return Err(err);
         }
         release_res
     }
 
-    /// Optionally glide to `(x, y)`, then emit scroll-wheel notches **one at a time**
+    /// Optionally approach `(x, y)`, then emit scroll-wheel notches **one at a time**
     /// (a single event carrying e.g. -40 is clamped or ignored by some toolkits).
     /// Positive `dy` scrolls up; negative `dy` scrolls down.
     /// Positive `dx` scrolls right; negative `dx` scrolls left.
     pub async fn scroll(&mut self, pos: Option<(i32, i32)>, dx: i32, dy: i32) -> Result<()> {
         if let Some((x, y)) = pos {
-            self.approach(x, y).await?;
+            self.approach_with_settle(x, y, SCROLL_HOVER_SETTLE_MS)
+                .await?;
         }
         let dy = dy.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
         let dx = dx.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES);
         let notches = dy.abs().max(dx.abs());
         for i in 0..notches {
             self.check_stop()?;
-            let mut events = Vec::with_capacity(2);
+            let mut events = [InputEvent::new(EventType::SYNCHRONIZATION, 0, 0); 2];
+            let mut len = 0usize;
             if i < dy.abs() {
-                events.push(InputEvent::new(
+                events[len] = InputEvent::new(
                     EventType::RELATIVE,
                     RelativeAxisType::REL_WHEEL.0,
                     dy.signum(),
-                ));
+                );
+                len += 1;
             }
             if i < dx.abs() {
-                events.push(InputEvent::new(
+                events[len] = InputEvent::new(
                     EventType::RELATIVE,
                     RelativeAxisType::REL_HWHEEL.0,
                     dx.signum(),
-                ));
+                );
+                len += 1;
             }
             self.pointer
-                .emit(&events)
+                .emit(&events[..len])
                 .context("Failed to emit scroll wheel events")?;
-            tokio::time::sleep(Duration::from_millis(SCROLL_NOTCH_MS)).await;
+            if i + 1 < notches {
+                tokio::time::sleep(Duration::from_millis(SCROLL_NOTCH_MS)).await;
+            }
         }
         Ok(())
     }
 
-    /// Press a chord of keys (e.g. `["ctrl", "shift", "p"]`, `["super", "2"]`) simultaneously
-    /// and release in reverse order (releasing any pressed keys even on error).
+    /// Press a chord of keys (e.g. `["ctrl", "shift", "p"]`, `["ctrl", "+"]`, `["super", "2"]`)
+    /// simultaneously and release in reverse order (releasing any pressed keys even on error
+    /// or async cancellation). Shifted symbols like `"+"` or `"?"` automatically press
+    /// `KEY_LEFTSHIFT` if no shift key is already in the chord.
     pub async fn hotkey(&mut self, keys: &[String]) -> Result<()> {
-        if keys.is_empty() {
-            bail!("hotkey requires at least one key");
-        }
         self.check_stop()?;
-        let parsed: Vec<Key> = keys
-            .iter()
-            .map(|k| parse_key_name(k))
-            .collect::<Result<Vec<_>>>()?;
+        let chord = build_hotkey_chord(keys)?;
 
-        let mut pressed = Vec::with_capacity(parsed.len());
+        let mut guard = KeyboardKeysGuard::new(&mut self.keyboard, chord.len());
         let mut press_err = None;
-        for &key in &parsed {
-            if let Err(err) = self.emit_keyboard_key(key, 1) {
+        for (idx, &key) in chord.iter().enumerate() {
+            if let Err(err) = guard.press(key) {
                 press_err = Some(err);
                 break;
             }
-            pressed.push(key);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if idx + 1 < chord.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         if press_err.is_none() {
             tokio::time::sleep(Duration::from_millis(12)).await;
         }
 
+        let to_release = guard.pressed_rev();
         let mut release_err = None;
-        for &key in pressed.iter().rev() {
-            if let Err(err) = self.emit_keyboard_key(key, 0) {
+        for (idx, &key) in to_release.iter().enumerate() {
+            if let Err(err) = guard.release_one(key) {
                 release_err.get_or_insert(err);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if idx + 1 < to_release.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         if let Some(err) = press_err {
@@ -310,9 +476,21 @@ impl UinputDriver {
     /// Type an ASCII string via direct US-QWERTY `/dev/uinput` keycodes, batching
     /// shifted press/release pairs into single `emit()` syscalls.
     pub async fn type_ascii(&mut self, text: &str, key_delay_ms: u64) -> Result<()> {
-        for (i, ch) in text.chars().enumerate() {
+        if !is_direct_typeable(text)
+            && let Some(ch) = text.chars().find(|&c| ascii_to_key(c).is_none())
+        {
+            bail!(
+                "Character `{ch}` (U+{:04X}) is not supported by direct US keycodes; use clipboard paste",
+                ch as u32
+            );
+        }
+
+        let stop_file = self.stop_file.as_deref();
+        let mut guard = KeyboardKeysGuard::new(&mut self.keyboard, 2);
+        let mut chars = text.chars().enumerate().peekable();
+        while let Some((i, ch)) = chars.next() {
             if i % 32 == 0 {
-                self.check_stop()?;
+                check_stop_file(stop_file)?;
             }
             let Some((key, shift)) = ascii_to_key(ch) else {
                 bail!(
@@ -321,14 +499,9 @@ impl UinputDriver {
                 );
             };
             if shift {
-                self.keyboard
-                    .emit(&[
-                        InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 1),
-                        InputEvent::new(EventType::KEY, key.code(), 1),
-                    ])
-                    .context("Failed to emit shifted key press")?;
+                guard.press_shifted(key)?;
             } else {
-                self.emit_keyboard_key(key, 1)?;
+                guard.press(key)?;
             }
 
             if key_delay_ms > 0 {
@@ -336,33 +509,16 @@ impl UinputDriver {
             }
 
             if shift {
-                self.keyboard
-                    .emit(&[
-                        InputEvent::new(EventType::KEY, key.code(), 0),
-                        InputEvent::new(EventType::KEY, Key::KEY_LEFTSHIFT.code(), 0),
-                    ])
-                    .context("Failed to emit shifted key release")?;
+                guard.release_shifted(key)?;
             } else {
-                self.emit_keyboard_key(key, 0)?;
+                guard.release_one(key)?;
             }
 
-            if key_delay_ms > 0 {
+            if key_delay_ms > 0 && chars.peek().is_some() {
                 tokio::time::sleep(Duration::from_millis(key_delay_ms)).await;
             }
         }
         Ok(())
-    }
-
-    fn emit_pointer_key(&mut self, key: Key, value: i32) -> Result<()> {
-        self.pointer
-            .emit(&[InputEvent::new(EventType::KEY, key.code(), value)])
-            .context("Failed to emit pointer button event")
-    }
-
-    fn emit_keyboard_key(&mut self, key: Key, value: i32) -> Result<()> {
-        self.keyboard
-            .emit(&[InputEvent::new(EventType::KEY, key.code(), value)])
-            .context("Failed to emit keyboard key event")
     }
 }
 
@@ -371,30 +527,51 @@ pub fn is_direct_typeable(text: &str) -> bool {
     text.chars().all(|c| ascii_to_key(c).is_some())
 }
 
-/// Points to visit when gliding from `from` to `to`: `steps` evenly spaced points ending
-/// exactly at `to`. With no known start, or when already at `to`, nudge 1 px first so the
-/// kernel emits a real motion event.
-fn glide_path(from: Option<(i32, i32)>, to: (i32, i32), steps: u32) -> Vec<(i32, i32)> {
-    let nudge = (to.0 + if to.0 > 0 { -1 } else { 1 }, to.1);
-    match from {
-        Some(f) if f != to => (1..=steps.max(1))
-            .map(|i| {
-                let t = f64::from(i) / f64::from(steps.max(1));
-                (
-                    (f64::from(f.0) + f64::from(to.0 - f.0) * t).round() as i32,
-                    (f64::from(f.1) + f64::from(to.1 - f.1) * t).round() as i32,
-                )
-            })
-            .collect(),
-        _ => vec![nudge, to],
-    }
+/// Short local approach path in clamped absolute device coordinates `[0..width-1, 0..height-1]`:
+/// starts up to 12 px away from `target` inside the clamped bounds, takes 2 steps into the
+/// target, and deduplicates consecutive identical coordinates.
+fn local_approach_abs(bounds: Rect, target: (i32, i32)) -> Vec<(i32, i32)> {
+    let max_x = i64::from(bounds.width.saturating_sub(1));
+    let max_y = i64::from(bounds.height.saturating_sub(1));
+    let (tx, ty) = map_logical_to_abs(bounds, target.0, target.1);
+
+    let sx = if i64::from(tx) >= APPROACH_OFFSET_PX {
+        tx - APPROACH_OFFSET_PX as i32
+    } else if i64::from(tx) + APPROACH_OFFSET_PX <= max_x {
+        tx + APPROACH_OFFSET_PX as i32
+    } else if tx > 0 {
+        0
+    } else {
+        max_x as i32
+    };
+
+    let sy = if sx == tx {
+        if i64::from(ty) >= APPROACH_OFFSET_PX {
+            ty - APPROACH_OFFSET_PX as i32
+        } else if i64::from(ty) + APPROACH_OFFSET_PX <= max_y {
+            ty + APPROACH_OFFSET_PX as i32
+        } else if ty > 0 {
+            0
+        } else {
+            max_y as i32
+        }
+    } else {
+        ty
+    };
+
+    let mid_x = ((i64::from(sx) + i64::from(tx)) / 2) as i32;
+    let mid_y = ((i64::from(sy) + i64::from(ty)) / 2) as i32;
+
+    let mut pts = vec![(sx, sy), (mid_x, mid_y), (tx, ty)];
+    pts.dedup();
+    pts
 }
 
 pub fn map_logical_to_abs(bounds: Rect, x: i32, y: i32) -> (i32, i32) {
-    let max_x = bounds.width.saturating_sub(1) as i32;
-    let max_y = bounds.height.saturating_sub(1) as i32;
-    let ax = (x - bounds.x).clamp(0, max_x);
-    let ay = (y - bounds.y).clamp(0, max_y);
+    let max_x = i64::from(bounds.width.saturating_sub(1));
+    let max_y = i64::from(bounds.height.saturating_sub(1));
+    let ax = (i64::from(x) - i64::from(bounds.x)).clamp(0, max_x) as i32;
+    let ay = (i64::from(y) - i64::from(bounds.y)).clamp(0, max_y) as i32;
     (ax, ay)
 }
 
@@ -406,58 +583,102 @@ fn button_to_key(button: MouseButton) -> Key {
     }
 }
 
-/// Map a human-readable key name (e.g. `"ctrl"`, `"super"`, `"enter"`, `"a"`, `"f5"`)
-/// to an `evdev::Key`.
-pub fn parse_key_name(name: &str) -> Result<Key> {
+fn build_hotkey_chord(keys: &[String]) -> Result<Vec<Key>> {
+    if keys.is_empty() {
+        bail!("hotkey requires at least one key");
+    }
+    let parsed: Vec<(Key, bool)> = keys
+        .iter()
+        .map(|k| parse_key_with_shift(k))
+        .collect::<Result<Vec<_>>>()?;
+
+    let has_shift = parsed
+        .iter()
+        .any(|&(k, _)| matches!(k, Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT));
+    let needs_shift = parsed.iter().any(|&(_, shift)| shift);
+
+    let mut chord = Vec::with_capacity(parsed.len() + usize::from(needs_shift && !has_shift));
+    if needs_shift && !has_shift {
+        chord.push(Key::KEY_LEFTSHIFT);
+    }
+    for (k, _) in parsed {
+        chord.push(k);
+    }
+    Ok(chord)
+}
+
+/// Map a human-readable key name (e.g. `"ctrl"`, `"super"`, `"plus"`, `"?"`, `" "`)
+/// to `(evdev::Key, needs_shift)`.
+pub fn parse_key_with_shift(name: &str) -> Result<(Key, bool)> {
+    if name == " " {
+        return Ok((Key::KEY_SPACE, false));
+    }
     let lower = name.trim().to_ascii_lowercase();
-    let key = match lower.as_str() {
-        "ctrl" | "control" | "lctrl" | "leftctrl" => Key::KEY_LEFTCTRL,
-        "rctrl" | "rightctrl" => Key::KEY_RIGHTCTRL,
-        "shift" | "lshift" | "leftshift" => Key::KEY_LEFTSHIFT,
-        "rshift" | "rightshift" => Key::KEY_RIGHTSHIFT,
-        "alt" | "lalt" | "leftalt" => Key::KEY_LEFTALT,
-        "ralt" | "rightalt" | "altgr" => Key::KEY_RIGHTALT,
-        "super" | "meta" | "win" | "cmd" | "lsuper" | "leftmeta" => Key::KEY_LEFTMETA,
-        "rsuper" | "rmeta" | "rightmeta" => Key::KEY_RIGHTMETA,
-        "enter" | "return" => Key::KEY_ENTER,
-        "esc" | "escape" => Key::KEY_ESC,
-        "tab" => Key::KEY_TAB,
-        "space" | " " => Key::KEY_SPACE,
-        "backspace" | "bs" => Key::KEY_BACKSPACE,
-        "delete" | "del" => Key::KEY_DELETE,
-        "insert" | "ins" => Key::KEY_INSERT,
-        "home" => Key::KEY_HOME,
-        "end" => Key::KEY_END,
-        "pageup" | "pgup" => Key::KEY_PAGEUP,
-        "pagedown" | "pgdn" => Key::KEY_PAGEDOWN,
-        "up" => Key::KEY_UP,
-        "down" => Key::KEY_DOWN,
-        "left" => Key::KEY_LEFT,
-        "right" => Key::KEY_RIGHT,
-        "capslock" => Key::KEY_CAPSLOCK,
-        "print" | "printscreen" => Key::KEY_SYSRQ,
-        "f1" => Key::KEY_F1,
-        "f2" => Key::KEY_F2,
-        "f3" => Key::KEY_F3,
-        "f4" => Key::KEY_F4,
-        "f5" => Key::KEY_F5,
-        "f6" => Key::KEY_F6,
-        "f7" => Key::KEY_F7,
-        "f8" => Key::KEY_F8,
-        "f9" => Key::KEY_F9,
-        "f10" => Key::KEY_F10,
-        "f11" => Key::KEY_F11,
-        "f12" => Key::KEY_F12,
+    let pair = match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "leftctrl" => (Key::KEY_LEFTCTRL, false),
+        "rctrl" | "rightctrl" => (Key::KEY_RIGHTCTRL, false),
+        "shift" | "lshift" | "leftshift" => (Key::KEY_LEFTSHIFT, false),
+        "rshift" | "rightshift" => (Key::KEY_RIGHTSHIFT, false),
+        "alt" | "lalt" | "leftalt" => (Key::KEY_LEFTALT, false),
+        "ralt" | "rightalt" | "altgr" => (Key::KEY_RIGHTALT, false),
+        "super" | "meta" | "win" | "cmd" | "lsuper" | "leftmeta" => (Key::KEY_LEFTMETA, false),
+        "rsuper" | "rmeta" | "rightmeta" => (Key::KEY_RIGHTMETA, false),
+        "enter" | "return" => (Key::KEY_ENTER, false),
+        "esc" | "escape" => (Key::KEY_ESC, false),
+        "tab" => (Key::KEY_TAB, false),
+        "space" => (Key::KEY_SPACE, false),
+        "backspace" | "bs" => (Key::KEY_BACKSPACE, false),
+        "delete" | "del" => (Key::KEY_DELETE, false),
+        "insert" | "ins" => (Key::KEY_INSERT, false),
+        "home" => (Key::KEY_HOME, false),
+        "end" => (Key::KEY_END, false),
+        "pageup" | "pgup" => (Key::KEY_PAGEUP, false),
+        "pagedown" | "pgdn" => (Key::KEY_PAGEDOWN, false),
+        "up" => (Key::KEY_UP, false),
+        "down" => (Key::KEY_DOWN, false),
+        "left" => (Key::KEY_LEFT, false),
+        "right" => (Key::KEY_RIGHT, false),
+        "capslock" => (Key::KEY_CAPSLOCK, false),
+        "print" | "printscreen" => (Key::KEY_SYSRQ, false),
+        "menu" => (Key::KEY_COMPOSE, false),
+        "pause" => (Key::KEY_PAUSE, false),
+        "plus" => (Key::KEY_EQUAL, true),
+        "minus" => (Key::KEY_MINUS, false),
+        "equal" => (Key::KEY_EQUAL, false),
+        "comma" => (Key::KEY_COMMA, false),
+        "period" | "dot" => (Key::KEY_DOT, false),
+        "slash" => (Key::KEY_SLASH, false),
+        "backslash" => (Key::KEY_BACKSLASH, false),
+        "semicolon" => (Key::KEY_SEMICOLON, false),
+        "grave" => (Key::KEY_GRAVE, false),
+        "f1" => (Key::KEY_F1, false),
+        "f2" => (Key::KEY_F2, false),
+        "f3" => (Key::KEY_F3, false),
+        "f4" => (Key::KEY_F4, false),
+        "f5" => (Key::KEY_F5, false),
+        "f6" => (Key::KEY_F6, false),
+        "f7" => (Key::KEY_F7, false),
+        "f8" => (Key::KEY_F8, false),
+        "f9" => (Key::KEY_F9, false),
+        "f10" => (Key::KEY_F10, false),
+        "f11" => (Key::KEY_F11, false),
+        "f12" => (Key::KEY_F12, false),
         s if s.chars().count() == 1 => {
             let ch = s.chars().next().unwrap();
             match ascii_to_key(ch) {
-                Some((k, _)) => k,
+                Some(p) => p,
                 None => bail!("Unsupported key name `{name}`"),
             }
         }
         _ => bail!("Unsupported key name `{name}`"),
     };
-    Ok(key)
+    Ok(pair)
+}
+
+/// Map a human-readable key name (e.g. `"ctrl"`, `"super"`, `"enter"`, `"a"`, `"f5"`)
+/// to an `evdev::Key`.
+pub fn parse_key_name(name: &str) -> Result<Key> {
+    parse_key_with_shift(name).map(|(k, _)| k)
 }
 
 /// Map a printable US-QWERTY ASCII character (plus `\n` and `\t`) to `(Key, needs_shift)`.
@@ -650,8 +871,10 @@ fn all_supported_keys() -> AttributeSet<Key> {
         Key::KEY_PAGEDOWN,
         Key::KEY_INSERT,
         Key::KEY_DELETE,
+        Key::KEY_PAUSE,
         Key::KEY_LEFTMETA,
         Key::KEY_RIGHTMETA,
+        Key::KEY_COMPOSE,
     ];
     for k in list {
         keys.insert(k);
@@ -664,25 +887,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glide_path_ends_on_target_and_nudges_when_stationary() {
-        let p = glide_path(Some((0, 0)), (100, 40), 4);
-        assert_eq!(p.len(), 4);
-        assert_eq!(*p.last().unwrap(), (100, 40));
-        assert_eq!(p[1], (50, 20));
-        // Already at the target, or unknown start: nudge 1 px then land on target.
+    fn local_approach_stays_near_target_and_handles_negative_origin_edges() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        // Interior target approaches from 12 px left in 2 steps (3 deduplicated points).
         assert_eq!(
-            glide_path(Some((10, 10)), (10, 10), 4),
-            vec![(9, 10), (10, 10)]
+            local_approach_abs(bounds, (100, 40)),
+            vec![(88, 40), (94, 40), (100, 40)]
         );
-        assert_eq!(glide_path(None, (0, 5), 4), vec![(1, 5), (0, 5)]);
+        // Left edge approaches from 12 px right.
+        assert_eq!(
+            local_approach_abs(bounds, (0, 5)),
+            vec![(12, 5), (6, 5), (0, 5)]
+        );
+        // Negative-origin monitor right edge (logical x = -1 maps to abs x = 1919):
+        // must nudge inward inside clamped device coordinates, never clamping onto target!
+        let neg_bounds = Rect::new(-1920, 0, 1920, 1080);
+        assert_eq!(
+            local_approach_abs(neg_bounds, (-1, 500)),
+            vec![(1907, 500), (1913, 500), (1919, 500)]
+        );
+        // 1x1 display deduplicates cleanly to single point.
+        assert_eq!(
+            local_approach_abs(Rect::new(0, 0, 1, 1), (0, 0)),
+            vec![(0, 0)]
+        );
     }
 
     #[test]
-    fn maps_negative_origin_multi_monitor_coords() {
+    fn maps_negative_origin_multi_monitor_coords_without_overflow() {
         let bounds = Rect::new(-1920, 0, 3200, 1080);
         assert_eq!(map_logical_to_abs(bounds, -1920, 0), (0, 0));
         assert_eq!(map_logical_to_abs(bounds, 0, 540), (1920, 540));
         assert_eq!(map_logical_to_abs(bounds, 9999, 9999), (3199, 1079));
+        // Extreme i32 values must not overflow.
+        assert_eq!(map_logical_to_abs(bounds, i32::MIN, i32::MAX), (0, 1079));
+        assert_eq!(map_logical_to_abs(bounds, i32::MAX, i32::MIN), (3199, 0));
     }
 
     #[test]
@@ -696,11 +935,47 @@ mod tests {
     }
 
     #[test]
-    fn parses_key_names() {
+    fn parses_key_names_aliases_space_and_shift_chords() {
         assert_eq!(parse_key_name("ctrl").unwrap(), Key::KEY_LEFTCTRL);
         assert_eq!(parse_key_name("Super").unwrap(), Key::KEY_LEFTMETA);
         assert_eq!(parse_key_name("F12").unwrap(), Key::KEY_F12);
         assert_eq!(parse_key_name("p").unwrap(), Key::KEY_P);
+        assert_eq!(parse_key_name(" ").unwrap(), Key::KEY_SPACE);
+        assert_eq!(parse_key_name("menu").unwrap(), Key::KEY_COMPOSE);
+        assert_eq!(parse_key_name("pause").unwrap(), Key::KEY_PAUSE);
+        assert_eq!(parse_key_name("dot").unwrap(), Key::KEY_DOT);
+        assert_eq!(parse_key_name("period").unwrap(), Key::KEY_DOT);
+        assert_eq!(parse_key_name("minus").unwrap(), Key::KEY_MINUS);
+        assert_eq!(parse_key_name("equal").unwrap(), Key::KEY_EQUAL);
+        assert_eq!(parse_key_name("comma").unwrap(), Key::KEY_COMMA);
+        assert_eq!(parse_key_name("slash").unwrap(), Key::KEY_SLASH);
+        assert_eq!(parse_key_name("backslash").unwrap(), Key::KEY_BACKSLASH);
+        assert_eq!(parse_key_name("semicolon").unwrap(), Key::KEY_SEMICOLON);
+        assert_eq!(parse_key_name("grave").unwrap(), Key::KEY_GRAVE);
         assert!(parse_key_name("nonexistent_key").is_err());
+
+        // Shifted symbols auto-inject KEY_LEFTSHIFT in chords unless already held.
+        assert_eq!(parse_key_with_shift("+").unwrap(), (Key::KEY_EQUAL, true));
+        assert_eq!(
+            parse_key_with_shift("plus").unwrap(),
+            (Key::KEY_EQUAL, true)
+        );
+        assert_eq!(parse_key_with_shift("?").unwrap(), (Key::KEY_SLASH, true));
+
+        let chord = build_hotkey_chord(&["ctrl".into(), "+".into()]).unwrap();
+        assert_eq!(
+            chord,
+            vec![Key::KEY_LEFTSHIFT, Key::KEY_LEFTCTRL, Key::KEY_EQUAL]
+        );
+        let chord_q = build_hotkey_chord(&["?".into()]).unwrap();
+        assert_eq!(chord_q, vec![Key::KEY_LEFTSHIFT, Key::KEY_SLASH]);
+        // Don't duplicate shift when already specified.
+        let chord_explicit =
+            build_hotkey_chord(&["ctrl".into(), "shift".into(), "+".into()]).unwrap();
+        assert_eq!(
+            chord_explicit,
+            vec![Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_EQUAL]
+        );
+        assert!(build_hotkey_chord(&[]).is_err());
     }
 }

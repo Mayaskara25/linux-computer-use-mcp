@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde_json::{Map, Value, json};
 
 /// Add the shared post-action observation arguments to a mutating tool's `properties`.
@@ -18,9 +20,11 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the MCP `tools/list` JSON schema definitions for all 13 desktop tools.
-pub fn tool_definitions() -> Value {
-    json!([
+/// Return the cached MCP `tools/list` JSON schema definitions for all 13 desktop tools.
+pub fn tool_definitions() -> &'static Value {
+    static DEFS: OnceLock<Value> = OnceLock::new();
+    DEFS.get_or_init(|| {
+        json!([
         {
             "name": "desktop_snapshot",
             "description": "List interactive UI elements (stable IDs like e12) of a window; later calls return diffs.",
@@ -74,7 +78,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_press",
-            "description": "Click an element_id or (x, y).",
+            "description": "Click element_id or (x, y). GTK popups may eat the first click: repeat or press Return.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
@@ -181,6 +185,7 @@ pub fn tool_definitions() -> Value {
                     "step_delay_ms": { "type": "integer", "description": "Pause between actions (default 60, 0-2000)." },
                     "actions": {
                         "type": "array",
+                        "minItems": 1,
                         "maxItems": 20,
                         "items": {
                             "type": "object",
@@ -202,6 +207,7 @@ pub fn tool_definitions() -> Value {
             }
         }
     ])
+    })
 }
 
 #[cfg(test)]

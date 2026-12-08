@@ -1,7 +1,7 @@
 pub mod tools;
 
 use std::fmt::Write as _;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -11,10 +11,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
-use image::imageops::FilterType as ResizeFilter;
-use image::{ImageEncoder, RgbaImage};
+use image::{ImageEncoder, RgbImage};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::a11y::element_map::{
@@ -25,19 +24,20 @@ use crate::activity::{self, ActivityTracker};
 use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
-use crate::input::uinput::{UinputDriver, is_direct_typeable};
+use crate::input::uinput::{UinputDriver, is_direct_typeable, parse_key_with_shift};
 use crate::types::{Rect, WindowInfo};
 use crate::vision::som;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MAX_WIDTH: u32 = 1280;
 const DEFAULT_JPEG_QUALITY: u8 = 80;
+const BOUNDS_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_JSON_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SOCKET_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Real/effective uid of this process without `libc` (owner of `/proc/self`).
 fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
+    activity::current_uid()
 }
 
 /// Per-user private fallback directory used when `XDG_RUNTIME_DIR` is unset.
@@ -48,7 +48,7 @@ fn fallback_socket_dir() -> PathBuf {
 /// Default UNIX socket path for daemon-backed CLI mode (`$XDG_RUNTIME_DIR/linux-desktop-mcp.sock`,
 /// else `/tmp/linux-desktop-mcp-<uid>/linux-desktop-mcp.sock` inside a 0700 per-user directory).
 pub fn default_socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("linux-desktop-mcp.sock"),
         None => fallback_socket_dir().join("linux-desktop-mcp.sock"),
     }
@@ -57,41 +57,74 @@ pub fn default_socket_path() -> PathBuf {
 /// Create `dir` with mode 0700 if missing. When `strict`, an existing directory must be a real
 /// directory owned by us with mode 0700, otherwise it is refused (guards against `/tmp` squatting).
 fn prepare_socket_dir(dir: &Path, strict: bool) -> Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if strict {
-                let mode = meta.permissions().mode() & 0o777;
-                if !meta.file_type().is_dir() || meta.uid() != current_uid() || mode != 0o700 {
-                    bail!(
-                        "Refusing to use socket directory {}: it must be a directory owned by uid {} with mode 0700",
-                        dir.display(),
-                        current_uid()
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(_) => std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("Failed to create socket directory {}", dir.display())),
-    }
+    activity::ensure_private_dir(dir, strict)
 }
 
-/// Remove a stale socket at `path`; never deletes anything that is not a socket.
+/// Remove a stale socket at `path`; refuses non-sockets and live listening daemons.
 fn remove_stale_socket(path: &Path) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_socket() {
-            let _ = std::fs::remove_file(path);
-        } else {
+        if !meta.file_type().is_socket() {
             bail!(
                 "{} exists and is not a socket; refusing to remove it",
                 path.display()
             );
         }
+        // Probe whether an active daemon is already listening before unlinking.
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+            bail!(
+                "Another linux-desktop-mcp daemon is already listening on {}",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
     Ok(())
+}
+
+/// Removes the UNIX socket file on clean shutdown / drop.
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Read a single newline-delimited UTF-8 line with a hard byte cap to prevent OOM DoS.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_bytes {
+                bail!("JSON-RPC line exceeds {max_bytes}-byte limit");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > max_bytes {
+            bail!("JSON-RPC line exceeds {max_bytes}-byte limit");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    let s = String::from_utf8(std::mem::take(buf)).context("Invalid UTF-8 in JSON-RPC line")?;
+    Ok(Some(s))
 }
 
 /// Mapping from the most recent screenshot's pixel space to logical screen coordinates.
@@ -115,6 +148,20 @@ impl ShotTransform {
             (self.origin_x as f64 + x as f64 * self.logical_per_px_x).round() as i32,
             (self.origin_y as f64 + y as f64 * self.logical_per_px_y).round() as i32,
         )
+    }
+
+    /// Map an image pixel `(x, y)` to absolute logical screen coordinates after bounds-checking
+    /// that `(x, y)` lies within `[0, img_w] x [0, img_h]`.
+    pub fn to_screen_checked(&self, x: i64, y: i64) -> Result<(i32, i32)> {
+        if x < 0 || y < 0 || x > i64::from(self.img_w) || y > i64::from(self.img_h) {
+            bail!(
+                "Screenshot coordinate ({x}, {y}) is outside last screenshot bounds ({}x{}); \
+                 pass coord_space=\"screen\" for full-screen coordinates",
+                self.img_w,
+                self.img_h
+            );
+        }
+        Ok(self.to_screen(x, y))
     }
 
     /// Scale factors (image px per logical px) used to draw logical rects onto the image.
@@ -277,10 +324,48 @@ fn append_text(content: &mut Vec<Value>, extra: &str) {
     }
 }
 
+/// Reject screen point `(x, y)` if it falls inside a window on a disallowed workspace
+/// (protects multi-monitor setups where a disallowed workspace is visible on another monitor).
+fn point_block_reason(
+    allowed: &[String],
+    windows: &[WindowInfo],
+    x: i32,
+    y: i32,
+) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    let in_allowed = windows
+        .iter()
+        .any(|w| allowed.contains(&w.workspace) && w.rect.contains(x, y));
+    if in_allowed {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|w| !allowed.contains(&w.workspace) && w.rect.contains(x, y))
+        .map(|w| {
+            format!(
+                "Input blocked: coordinate ({x}, {y}) targets window {} on workspace {} (allowed: {})",
+                w.class,
+                w.workspace,
+                allowed_list(allowed)
+            )
+        })
+}
+
+/// Normalize `ViewOpts` for diff comparison by masking `coords`, so toggling `include_screenshot`
+/// (which defaults `coords` to `true`) does not discard the previous diff baseline.
+fn normalized_view_opts(opts: &ViewOpts) -> ViewOpts {
+    let mut norm = opts.clone();
+    norm.coords = false;
+    norm
+}
+
 /// What the previous snapshot printed, used for diff snapshots.
 struct PrevView {
     window_key: String,
-    view_key: String,
+    view_opts: ViewOpts,
     /// Effective modal/root scope of that view (`View::scope_note`), empty when unscoped.
     scope_key: String,
     lines: Vec<Line>,
@@ -291,10 +376,11 @@ struct PrevView {
 fn diff_baseline<'a>(
     prev: Option<&'a PrevView>,
     window_key: &str,
-    view_key: &str,
+    view_opts: &ViewOpts,
     scope_key: &str,
 ) -> (Option<&'a [Line]>, bool) {
-    let Some(p) = prev.filter(|p| p.window_key == window_key && p.view_key == view_key) else {
+    let norm = normalized_view_opts(view_opts);
+    let Some(p) = prev.filter(|p| p.window_key == window_key && p.view_opts == norm) else {
         return (None, false);
     };
     if p.scope_key != scope_key {
@@ -310,12 +396,18 @@ pub struct McpServer {
     a11y: Option<A11yClient>,
     uinput: Option<UinputDriver>,
     cached_bounds: Option<Rect>,
+    bounds_updated_at: Option<Instant>,
     elements: ElementMap,
     ids: IdRegistry,
     window_key: Option<String>,
     prev_view: Option<PrevView>,
     last_window_arg: Option<String>,
     last_shot: Option<ShotTransform>,
+    /// Sampled 64-bit hash of the previous raw screenshot for `(window_key, hash)`, used to
+    /// report `visual=changed|unchanged` on zero-AT-SPI2 windows (Swing/games/canvases).
+    last_frame_hash: Option<(String, u64)>,
+    /// Set to `true` when `tool_type` via clipboard already waited for paste+restore settle.
+    recent_paste_settled: bool,
     read_only: bool,
     /// When non-empty, mutating tools only run while the focused window is on one of these
     /// workspaces (and `desktop_focus` may only target windows on them).
@@ -345,23 +437,31 @@ impl McpServer {
             a11y: None,
             uinput: None,
             cached_bounds: None,
+            bounds_updated_at: None,
             elements: ElementMap::default(),
             ids: IdRegistry::default(),
             window_key: None,
             prev_view: None,
             last_window_arg: None,
             last_shot: None,
+            last_frame_hash: None,
+            recent_paste_settled: false,
             read_only,
             allowed_workspaces: Vec::new(),
             activity: ActivityTracker::new(state_dir, read_only, false, false),
         }
     }
 
-    /// Restrict input to windows on these workspaces (`serve --allow-workspace`). Empty = off.
+    /// Restrict input to windows on these workspaces (`serve --allow-workspace`).
+    /// Comma-separated entries (e.g. `"9,10"`) are split automatically. Empty = off.
     pub fn set_allowed_workspaces(&mut self, workspaces: Vec<String>) {
         self.allowed_workspaces = workspaces
             .into_iter()
-            .map(|w| w.trim().to_string())
+            .flat_map(|w| {
+                w.split(',')
+                    .map(|part| part.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
             .filter(|w| !w.is_empty())
             .collect();
     }
@@ -369,8 +469,8 @@ impl McpServer {
     /// Publish `state-<pid>.json` so the overlay / `status` can see this process, optionally
     /// auto-spawning the border overlay on first activity. Call inside the tokio runtime.
     pub fn enable_activity(&mut self, spawn_overlay: bool) {
-        let dir = self.activity.dir().to_path_buf();
-        self.activity = ActivityTracker::new(dir, self.read_only, true, spawn_overlay);
+        self.activity.set_publish(true);
+        self.activity.set_spawn_overlay(spawn_overlay);
     }
 
     /// Remove this process's activity state file (clean shutdown).
@@ -383,12 +483,14 @@ impl McpServer {
     pub async fn run_stdio(&mut self) -> Result<()> {
         let stdin = tokio::io::stdin();
         let mut stdout = tokio::io::stdout();
-        let mut lines = BufReader::new(stdin).lines();
+        let mut reader = BufReader::new(stdin);
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut out_buf = Vec::with_capacity(4096);
 
-        while let Some(line) = lines
-            .next_line()
-            .await
-            .context("Failed reading JSON-RPC line from stdin")?
+        while let Some(line) =
+            read_bounded_line(&mut reader, &mut line_buf, MAX_JSON_RPC_LINE_BYTES)
+                .await
+                .context("Failed reading JSON-RPC line from stdin")?
         {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -399,13 +501,17 @@ impl McpServer {
                 Ok(v) => v,
                 Err(err) => {
                     let resp = json_rpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                    write_json_line(&mut stdout, &resp).await?;
+                    if !write_json_line_buf(&mut stdout, &resp, &mut out_buf).await? {
+                        return Ok(());
+                    }
                     continue;
                 }
             };
 
-            if let Some(resp) = self.handle_request(req).await {
-                write_json_line(&mut stdout, &resp).await?;
+            if let Some(resp) = self.handle_request(req).await
+                && !write_json_line_buf(&mut stdout, &resp, &mut out_buf).await?
+            {
+                return Ok(());
             }
         }
 
@@ -416,12 +522,17 @@ impl McpServer {
     /// share persistent Hyprland, AT-SPI2, `/dev/uinput`, and `ElementMap` state (< 1 ms RTT).
     pub async fn run_unix_socket(&mut self, socket_path: &Path) -> Result<()> {
         if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            prepare_socket_dir(parent, parent == fallback_socket_dir())?;
+            let strict = parent == fallback_socket_dir()
+                || parent
+                    .to_string_lossy()
+                    .starts_with("/tmp/linux-desktop-mcp-");
+            prepare_socket_dir(parent, strict)?;
         }
         remove_stale_socket(socket_path)?;
 
         let listener = UnixListener::bind(socket_path)
             .with_context(|| format!("Failed to bind UNIX socket at {}", socket_path.display()))?;
+        let _socket_guard = SocketGuard(socket_path.to_path_buf());
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("Failed to chmod 0600 {}", socket_path.display()))?;
         eprintln!(
@@ -431,15 +542,58 @@ impl McpServer {
             self.read_only
         );
 
-        loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .context("Failed accepting UNIX socket client")?;
-            let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
+        let expected_uid = current_uid();
+        let mut line_buf = Vec::with_capacity(4096);
+        let mut out_buf = Vec::with_capacity(4096);
 
-            while let Ok(Some(line)) = lines.next_line().await {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    eprintln!("linux-desktop-mcp: accept error (continuing): {err}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            };
+
+            // Verify peer UID via SO_PEERCRED before processing any request.
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == expected_uid => {}
+                Ok(cred) => {
+                    eprintln!(
+                        "linux-desktop-mcp: rejected socket connection from uid {} (expected {})",
+                        cred.uid(),
+                        expected_uid
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("linux-desktop-mcp: failed reading peer_cred: {err}");
+                    continue;
+                }
+            }
+
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+
+            loop {
+                let next = tokio::time::timeout(
+                    SOCKET_READ_TIMEOUT,
+                    read_bounded_line(&mut reader, &mut line_buf, MAX_JSON_RPC_LINE_BYTES),
+                )
+                .await;
+                let line = match next {
+                    Ok(Ok(Some(l))) => l,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(err)) => {
+                        let resp =
+                            json_rpc_error(Value::Null, -32700, &format!("Read error: {err}"));
+                        let _ = write_json_line_buf(&mut writer, &resp, &mut out_buf).await;
+                        break;
+                    }
+                    Err(_) => break, // stalled client timed out; drop so other clients proceed
+                };
+
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -449,14 +603,15 @@ impl McpServer {
                     Err(err) => {
                         let resp =
                             json_rpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                        let _ = write_json_line(&mut writer, &resp).await;
+                        let _ = write_json_line_buf(&mut writer, &resp, &mut out_buf).await;
                         continue;
                     }
                 };
-                if let Some(resp) = self.handle_request(req).await
-                    && write_json_line(&mut writer, &resp).await.is_err()
-                {
-                    break;
+                if let Some(resp) = self.handle_request(req).await {
+                    match write_json_line_buf(&mut writer, &resp, &mut out_buf).await {
+                        Ok(true) => {}
+                        _ => break,
+                    }
                 }
             }
         }
@@ -464,18 +619,33 @@ impl McpServer {
 
     /// Process a single JSON-RPC 2.0 request or notification.
     /// Returns `None` for notifications (messages without an `id`).
-    pub async fn handle_request(&mut self, req: Value) -> Option<Value> {
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
+    pub async fn handle_request(&mut self, mut req: Value) -> Option<Value> {
+        let Some(obj) = req.as_object_mut() else {
+            return Some(json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected JSON object",
+            ));
+        };
+
+        let id = obj.remove("id");
+        let method = match obj.remove("method") {
+            Some(Value::String(m)) if !m.is_empty() => m,
+            _ => {
+                // Missing/non-string method is always Invalid Request (-32600).
+                return Some(json_rpc_error(
+                    id.unwrap_or(Value::Null),
+                    -32600,
+                    "Invalid Request: missing string `method`",
+                ));
+            }
+        };
+        let mut params = obj.remove("params").unwrap_or(Value::Null);
 
         // Notifications have no `id` and must not receive a response.
-        if id.is_none() || method.starts_with("notifications/") {
-            return None;
-        }
-        let id = id.unwrap();
+        let id = id?;
 
-        let resp = match method {
+        let resp = match method.as_str() {
             "initialize" => json_rpc_ok(
                 id,
                 json!({
@@ -492,16 +662,41 @@ impl McpServer {
             "ping" => json_rpc_ok(id, json!({})),
             "tools/list" => json_rpc_ok(id, json!({ "tools": tools::tool_definitions() })),
             "tools/call" => {
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let (name, args) = match params.as_object_mut() {
+                    Some(p) => {
+                        let name = match p.remove("name") {
+                            Some(Value::String(s)) if !s.is_empty() => s,
+                            _ => {
+                                return Some(json_rpc_error(
+                                    id,
+                                    -32602,
+                                    "Invalid params: missing string `name`",
+                                ));
+                            }
+                        };
+                        let args = match p.remove("arguments") {
+                            None | Some(Value::Null) => Value::Object(Default::default()),
+                            Some(v @ Value::Object(_)) => v,
+                            Some(_) => {
+                                return Some(json_rpc_error(
+                                    id,
+                                    -32602,
+                                    "Invalid params: `arguments` must be a JSON object",
+                                ));
+                            }
+                        };
+                        (name, args)
+                    }
+                    None => {
+                        return Some(json_rpc_error(
+                            id,
+                            -32602,
+                            "Invalid params: expected object",
+                        ));
+                    }
+                };
 
-                match self.dispatch_tool(name, &args).await {
+                match self.dispatch_tool(&name, &args).await {
                     Ok(content) => json_rpc_ok(id, json!({ "content": content })),
                     Err(err) => json_rpc_ok(
                         id,
@@ -519,42 +714,67 @@ impl McpServer {
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
-        let Some(kind) = activity::classify_tool(name, args) else {
-            return self.dispatch_inner(name, args).await;
-        };
-        let target = if self.activity.publishing() {
-            self.activity_target(args).await
-        } else {
-            String::new()
-        };
-        self.activity.begin(kind, &target);
-        let result = self.dispatch_inner(name, args).await;
-        self.activity.end();
-        result
-    }
-
-    /// Best-effort label for what the agent is acting on: the `window_id` argument if given,
-    /// else the class of the focused window.
-    async fn activity_target(&self, args: &Value) -> String {
-        let spec = args.get("window_id").and_then(Value::as_str);
-        match self.backend.list_windows().await {
-            Ok(ws) => target_label(&ws, spec),
-            Err(_) => spec.unwrap_or_default().to_string(),
+        // Pre-flight mutating gates BEFORE publishing `Controlling` activity so blocked calls
+        // (`--read-only`, panic `STOP`, `--allow-workspace`) never flash the border orange.
+        if is_mutating_tool(name) {
+            self.require_writable(name)?;
         }
+
+        // Fetch open windows at most ONCE per tool call when needed for activity label,
+        // workspace guard, `desktop_list_windows`, `desktop_snapshot`, or `desktop_type`.
+        let need_windows = self.activity.publishing()
+            || !self.allowed_workspaces.is_empty()
+            || matches!(
+                name,
+                "desktop_list_windows" | "desktop_snapshot" | "desktop_type"
+            );
+        let prefetched_windows = if need_windows {
+            self.backend.list_windows().await.ok()
+        } else {
+            None
+        };
+
+        if is_mutating_tool(name) && !self.allowed_workspaces.is_empty() {
+            self.check_workspace_with(name, args, prefetched_windows.as_deref())
+                .await?;
+        }
+
+        let _activity_guard = activity::classify_tool(name, args).map(|kind| {
+            let target = if self.activity.publishing() {
+                let spec = args.get("window_id").and_then(Value::as_str);
+                match prefetched_windows.as_deref() {
+                    Some(ws) => target_label(ws, spec),
+                    None => spec.unwrap_or_default().to_string(),
+                }
+            } else {
+                String::new()
+            };
+            self.activity.begin(kind, &target)
+        });
+
+        self.dispatch_inner(name, args, prefetched_windows).await
     }
 
-    async fn dispatch_inner(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+    async fn dispatch_inner(
+        &mut self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+    ) -> Result<Vec<Value>> {
         if name == "desktop_batch" {
             return self.tool_batch(args).await;
         }
-        let mut content = self.exec_tool(name, args).await?;
+        self.recent_paste_settled = false;
+        let mut content = self.exec_tool(name, args, prefetched_windows).await?;
         if is_mutating_tool(name) {
-            let mode = args
-                .get("observe")
-                .and_then(Value::as_str)
-                .unwrap_or("diff");
+            let mode = parse_observe_mode(args)?;
             if mode != "none" {
-                let extra = match self.observe(mode, settle_ms(args)).await {
+                let mut wait_ms = settle_ms(args);
+                // Clipboard paste+restore already slept 150 ms; avoid stacking another 150 ms.
+                if self.recent_paste_settled {
+                    wait_ms = wait_ms.saturating_sub(150);
+                }
+                let extra = match self.observe(mode, wait_ms).await {
                     Ok(text) => text,
                     Err(err) => format!("observe failed: {err:#}"),
                 };
@@ -565,64 +785,91 @@ impl McpServer {
     }
 
     /// Run one tool without any post-action observation.
-    async fn exec_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
-        if is_mutating_tool(name) && !self.allowed_workspaces.is_empty() {
+    async fn exec_tool(
+        &mut self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+    ) -> Result<Vec<Value>> {
+        if is_mutating_tool(name) {
             self.require_writable(name)?;
-            self.check_workspace(name, args).await?;
+            if !self.allowed_workspaces.is_empty() {
+                self.check_workspace_with(name, args, prefetched_windows.as_deref())
+                    .await?;
+            }
         }
         match name {
-            "desktop_list_windows" => self.tool_list_windows().await,
-            "desktop_snapshot" => self.tool_snapshot(args).await,
+            "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
+            "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_wait" => self.tool_wait(args).await,
-            "desktop_focus" => {
-                self.require_writable(name)?;
-                self.tool_focus(args).await
-            }
-            "desktop_press" => {
-                self.require_writable(name)?;
-                self.tool_press(args).await
-            }
+            "desktop_focus" => self.tool_focus(args, prefetched_windows.as_deref()).await,
+            "desktop_press" => self.tool_press(args, prefetched_windows.as_deref()).await,
             "desktop_double_click" => {
-                self.require_writable(name)?;
-                self.tool_double_click(args).await
+                self.tool_double_click(args, prefetched_windows.as_deref())
+                    .await
             }
             "desktop_long_press" => {
-                self.require_writable(name)?;
-                self.tool_long_press(args).await
+                self.tool_long_press(args, prefetched_windows.as_deref())
+                    .await
             }
-            "desktop_drag" => {
-                self.require_writable(name)?;
-                self.tool_drag(args).await
-            }
-            "desktop_scroll" => {
-                self.require_writable(name)?;
-                self.tool_scroll(args).await
-            }
-            "desktop_type" => {
-                self.require_writable(name)?;
-                self.tool_type(args).await
-            }
-            "desktop_hotkey" => {
-                self.require_writable(name)?;
-                self.tool_hotkey(args).await
-            }
+            "desktop_drag" => self.tool_drag(args, prefetched_windows.as_deref()).await,
+            "desktop_scroll" => self.tool_scroll(args, prefetched_windows.as_deref()).await,
+            "desktop_type" => self.tool_type(args, prefetched_windows.as_deref()).await,
+            "desktop_hotkey" => self.tool_hotkey(args).await,
             "desktop_batch" => bail!("desktop_batch cannot be nested"),
             other => bail!("Unknown tool: `{other}`"),
         }
     }
 
     /// Sleep `settle_ms`, then snapshot the last-used target window (no screenshot) in `mode`
-    /// (`diff` or `full`) and return the text.
+    /// (`diff` or `full`) and return the text. Preserves the previous snapshot's structural
+    /// `ViewOpts` so `desktop_snapshot(include_screenshot=true)` + `observe("diff")` stays in diff mode.
     async fn observe(&mut self, mode: &str, settle: u64) -> Result<String> {
         if settle > 0 {
             tokio::time::sleep(Duration::from_millis(settle)).await;
         }
         let mut args = json!({ "mode": if mode == "full" { "full" } else { "diff" } });
-        if let Some(w) = &self.last_window_arg {
+        if let Some(prev) = &self.prev_view {
+            if prev.view_opts.verbose {
+                args["text_format"] = json!("verbose");
+            }
+            if prev.view_opts.scope_window {
+                args["scope"] = json!("window");
+            }
+            if prev.view_opts.interactive_only {
+                args["interactive_only"] = json!(true);
+            }
+            if !prev.view_opts.denoise {
+                args["denoise"] = json!(false);
+            }
+            if prev.view_opts.max_tokens != DEFAULT_MAX_TOKENS {
+                args["max_tokens"] = json!(prev.view_opts.max_tokens);
+            }
+            if prev.view_opts.filter_role.is_some() || prev.view_opts.filter_name.is_some() {
+                let mut f = serde_json::Map::new();
+                if let Some(r) = &prev.view_opts.filter_role {
+                    f.insert("role".into(), json!(r));
+                }
+                if let Some(n) = &prev.view_opts.filter_name {
+                    f.insert("name".into(), json!(n));
+                }
+                args["filter"] = Value::Object(f);
+            }
+        }
+        if let Some(w) = self.last_window_arg.as_deref().filter(|w| *w != "all") {
             args["window_id"] = json!(w);
         }
-        let content = self.tool_snapshot(&args).await?;
+        let content = match self.tool_snapshot(&args, None).await {
+            Ok(c) => c,
+            Err(_) if args.get("window_id").is_some() => {
+                // Targeted window likely closed after the action; fall back to focused window.
+                self.last_window_arg = None;
+                args.as_object_mut().unwrap().remove("window_id");
+                self.tool_snapshot(&args, None).await?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(content
             .first()
             .and_then(|c| c.get("text"))
@@ -639,25 +886,34 @@ impl McpServer {
         if actions.is_empty() || actions.len() > MAX_BATCH_ACTIONS {
             bail!("`actions` must contain 1-{MAX_BATCH_ACTIONS} entries");
         }
-        let mode = args
-            .get("observe")
-            .and_then(Value::as_str)
-            .unwrap_or("diff")
-            .to_string();
+        let mode = parse_observe_mode(args)?.to_string();
         let step_delay = step_delay_ms(args);
+        let empty_obj = Value::Object(Default::default());
         let mut report = String::new();
         let mut failure: Option<String> = None;
+        let mut executed = 0usize;
+        let mut prev_was_wait = false;
+
         for (i, action) in actions.iter().enumerate() {
-            if i > 0 && step_delay > 0 {
+            let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
+            if i > 0 && step_delay > 0 && !prev_was_wait && is_mutating_tool(tool) {
                 tokio::time::sleep(Duration::from_millis(step_delay)).await;
             }
-            let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
-            let mut a = action.get("args").cloned().unwrap_or_else(|| json!({}));
-            if let Some(obj) = a.as_object_mut() {
-                obj.insert("observe".into(), json!("none"));
-            }
-            match self.exec_tool(tool, &a).await {
+            let a = match action.get("args") {
+                None | Some(Value::Null) => &empty_obj,
+                Some(v @ Value::Object(_)) => v,
+                Some(_) => {
+                    failure = Some(format!(
+                        "batch stopped at action {} (`{tool}`): `args` must be a JSON object ({i} earlier actions ran)",
+                        i + 1
+                    ));
+                    break;
+                }
+            };
+            match self.exec_tool(tool, a, None).await {
                 Ok(content) => {
+                    executed += 1;
+                    prev_was_wait = tool == "desktop_wait";
                     let line = content
                         .first()
                         .and_then(|c| c.get("text"))
@@ -675,7 +931,7 @@ impl McpServer {
                 }
             }
         }
-        if mode != "none" {
+        if mode != "none" && executed > 0 {
             let extra = match self.observe(&mode, settle_ms(args)).await {
                 Ok(text) => text,
                 Err(err) => format!("observe failed: {err:#}"),
@@ -690,18 +946,54 @@ impl McpServer {
 
     /// Enforce `--allow-workspace`: input needs the focused window on an allowed workspace;
     /// `desktop_focus` needs every window its selector matches on an allowed workspace.
-    async fn check_workspace(&self, tool: &str, args: &Value) -> Result<()> {
-        let windows = self.backend.list_windows().await?;
+    async fn check_workspace_with(
+        &self,
+        tool: &str,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<()> {
+        let owned;
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => {
+                owned = self.backend.list_windows().await?;
+                &owned
+            }
+        };
         let reason = if tool == "desktop_focus" {
             let spec = args.get("window_id").and_then(Value::as_str).unwrap_or("");
-            focus_block_reason(&self.allowed_workspaces, &windows, spec)
+            focus_block_reason(&self.allowed_workspaces, windows, spec)
         } else {
-            input_block_reason(&self.allowed_workspaces, &windows)
+            input_block_reason(&self.allowed_workspaces, windows)
         };
         match reason {
             Some(r) => bail!("{r}"),
             None => Ok(()),
         }
+    }
+
+    /// Verify a resolved screen coordinate `(x, y)` does not target a disallowed workspace window.
+    async fn check_point_workspace(
+        &self,
+        x: i32,
+        y: i32,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<()> {
+        if self.allowed_workspaces.is_empty() {
+            return Ok(());
+        }
+        let owned;
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => {
+                owned = self.backend.list_windows().await?;
+                &owned
+            }
+        };
+        if let Some(reason) = point_block_reason(&self.allowed_workspaces, windows, x, y) {
+            bail!("{reason}");
+        }
+        Ok(())
     }
 
     fn require_writable(&self, tool: &str) -> Result<()> {
@@ -758,14 +1050,18 @@ impl McpServer {
             anyhow!("Provide either `{id_key}` or integer `{x_key}` and `{y_key}`")
         })?;
         match args.get("coord_space").and_then(Value::as_str) {
-            None | Some("screen") => Ok((x as i32, y as i32)),
+            None | Some("screen") => {
+                let xi = i32::try_from(x).context("Coordinate `x` out of i32 range")?;
+                let yi = i32::try_from(y).context("Coordinate `y` out of i32 range")?;
+                Ok((xi, yi))
+            }
             Some("screenshot") => {
                 let shot = self.last_shot.as_ref().ok_or_else(|| {
                     anyhow!(
                         "coord_space=\"screenshot\" requires a prior `desktop_snapshot` with include_screenshot=true"
                     )
                 })?;
-                Ok(shot.to_screen(x, y))
+                shot.to_screen_checked(x, y)
             }
             Some(other) => {
                 bail!("Invalid coord_space `{other}` (use \"screen\" or \"screenshot\")")
@@ -773,18 +1069,45 @@ impl McpServer {
         }
     }
 
-    async fn tool_list_windows(&self) -> Result<Vec<Value>> {
-        let windows = self.backend.list_windows().await?;
-        let text = serde_json::to_string_pretty(&windows)?;
+    async fn tool_list_windows(&self, prefetched: Option<Vec<WindowInfo>>) -> Result<Vec<Value>> {
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => self.backend.list_windows().await?,
+        };
+        let text = serde_json::to_string(&windows)?;
         Ok(vec![json!({ "type": "text", "text": text })])
     }
 
-    async fn tool_focus(&mut self, args: &Value) -> Result<Vec<Value>> {
+    async fn tool_focus(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let window_id = args
             .get("window_id")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("Missing required string `window_id`"))?;
-        self.backend.focus_window(window_id).await?;
+        // When `--allow-workspace` is active, resolve selector to a concrete matched window ID
+        // so Hyprland regex characters (like `.`) cannot redirect focus to a disallowed workspace.
+        let resolved_target = if !self.allowed_workspaces.is_empty() {
+            let owned;
+            let windows = match prefetched {
+                Some(ws) => ws,
+                None => {
+                    owned = self.backend.list_windows().await?;
+                    &owned
+                }
+            };
+            windows_for_selector(windows, window_id)
+                .into_iter()
+                .find(|w| self.allowed_workspaces.contains(&w.workspace))
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| window_id.to_string())
+        } else {
+            window_id.to_string()
+        };
+
+        self.backend.focus_window(&resolved_target).await?;
         // Invalidate cached element coordinates so stale IDs from the previous window can't fire.
         self.elements = ElementMap::default();
         self.ids.reset();
@@ -792,15 +1115,19 @@ impl McpServer {
         self.prev_view = None;
         self.last_window_arg = None;
         self.last_shot = None;
+        self.last_frame_hash = None;
         Ok(vec![json!({
             "type": "text",
             "text": format!("Focused window {window_id}")
         })])
     }
 
-    async fn tool_snapshot(&mut self, args: &Value) -> Result<Vec<Value>> {
+    async fn tool_snapshot(
+        &mut self,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+    ) -> Result<Vec<Value>> {
         let window_arg = args.get("window_id").and_then(Value::as_str);
-        self.last_window_arg = window_arg.map(str::to_string);
         let include_screenshot = args
             .get("include_screenshot")
             .and_then(Value::as_bool)
@@ -812,15 +1139,16 @@ impl McpServer {
         let max_width = args
             .get("max_width")
             .and_then(Value::as_u64)
-            .map(|v| (v as u32).min(3840))
+            .map(|v| v.min(3840) as u32)
             .unwrap_or(DEFAULT_MAX_WIDTH);
         let format = args
             .get("format")
             .and_then(Value::as_str)
             .unwrap_or("jpeg")
             .to_ascii_lowercase();
-        // `format` historically selects the screenshot encoding; `text_format` picks the element
-        // list style (`format: "verbose"` is accepted as an alias).
+        if !matches!(format.as_str(), "jpeg" | "png" | "verbose") {
+            bail!("Invalid format `{format}` (use \"jpeg\" or \"png\")");
+        }
         let verbose = args.get("text_format").and_then(Value::as_str) == Some("verbose")
             || format == "verbose";
         let coords = args
@@ -835,156 +1163,9 @@ impl McpServer {
         let max_elements = args
             .get("max_elements")
             .and_then(Value::as_u64)
-            .map(|v| (v as usize).clamp(1, 500))
+            .map(|v| v.clamp(1, 500) as usize)
             .unwrap_or(DEFAULT_MAX_ELEMENTS);
 
-        // Fetch windows and refresh desktop bounds concurrently (~0.10 ms); if monitor layout
-        // changed (hot-plug/rescale), drop the cached uinput driver so it re-registers cleanly.
-        let (windows_res, bounds_res) =
-            tokio::join!(self.backend.list_windows(), self.backend.desktop_bounds());
-        let windows = windows_res?;
-        if let Ok(new_bounds) = bounds_res {
-            if self.cached_bounds.is_some_and(|old| old != new_bounds) {
-                self.uinput = None;
-            }
-            self.cached_bounds = Some(new_bounds);
-        }
-
-        let target_window = match window_arg {
-            Some("all") => None,
-            Some(spec) => {
-                let lower = spec.to_ascii_lowercase();
-                let found = windows.iter().find(|w| {
-                    w.id == spec
-                        || w.class.to_ascii_lowercase().contains(&lower)
-                        || w.title.to_ascii_lowercase().contains(&lower)
-                });
-                if found.is_none() {
-                    bail!("No mapped window matched `{spec}`");
-                }
-                found.cloned()
-            }
-            None => windows.iter().find(|w| w.focused).cloned(),
-        };
-
-        let t0 = Instant::now();
-        // Self-healing AT-SPI2 walk: if cached D-Bus connection fails, reconnect once and retry.
-        let snap = match self.ensure_a11y().await {
-            Ok(a11y) => match a11y
-                .snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
-                .await
-            {
-                Ok(s) => s,
-                Err(_) => {
-                    self.a11y = None;
-                    let a11y = self.ensure_a11y().await?;
-                    a11y.snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
-                        .await?
-                }
-            },
-            Err(err) => return Err(err),
-        };
-        let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        // Stable IDs: keep the registry while we stay on the same target, reset on a window change.
-        let key = target_window
-            .as_ref()
-            .map_or_else(|| "all".to_string(), |w| w.id.clone());
-        if self.window_key.as_deref() != Some(key.as_str()) {
-            self.ids.reset();
-            self.window_key = Some(key);
-        }
-        let mut elements = snap.elements;
-        self.ids.assign(&mut elements);
-        self.elements = elements;
-        let win_desc = match &target_window {
-            Some(w) => format!(
-                "[{}] {} ({}, rect={},{} {}x{})",
-                w.class, w.title, w.id, w.rect.x, w.rect.y, w.rect.width, w.rect.height
-            ),
-            None => "all registered apps".to_string(),
-        };
-
-        let mut screenshot_note = String::new();
-        let mut image_block = None;
-
-        if include_screenshot {
-            let capture_region = target_window.as_ref().map(|w| w.rect);
-            let img = self.backend.capture_screen(capture_region).await?;
-            let (orig_w, orig_h) = img.dimensions();
-            // Logical size of the captured region: window rect, or the whole desktop. grim
-            // captures physical pixels, so orig_w may be a multiple of the logical width (HiDPI).
-            let logical = capture_region
-                .or(self.cached_bounds)
-                .unwrap_or_else(|| Rect::new(0, 0, orig_w, orig_h));
-            let (out_w, out_h) = resized_dims(orig_w, orig_h, max_width);
-            let transform = shot_transform(logical, out_w, out_h);
-            let (sx, sy) = transform.image_px_per_logical();
-            let (off_x, off_y) = (transform.origin_x, transform.origin_y);
-            self.last_shot = Some(transform);
-            let elements_for_som = if annotate_som {
-                self.elements.elements().to_vec()
-            } else {
-                Vec::new()
-            };
-            let use_png = format == "png";
-
-            // Run downscaling, SoM annotation, JPEG/PNG encoding, and base64 off the Tokio reactor.
-            let encoded =
-                tokio::task::spawn_blocking(move || -> Result<(String, &'static str, u32, u32)> {
-                    let mut img = if (out_w, out_h) != (orig_w, orig_h) {
-                        image::imageops::resize(&img, out_w, out_h, ResizeFilter::Triangle)
-                    } else {
-                        img
-                    };
-
-                    if !elements_for_som.is_empty() {
-                        som::annotate_in_place_transformed(
-                            &mut img,
-                            &elements_for_som,
-                            off_x,
-                            off_y,
-                            sx,
-                            sy,
-                        );
-                    }
-
-                    let (out_w, out_h) = img.dimensions();
-                    let (bytes, mime) = if use_png {
-                        (encode_rgb_png(&img)?, "image/png")
-                    } else {
-                        (encode_rgb_jpeg(&img, quality)?, "image/jpeg")
-                    };
-                    Ok((BASE64.encode(&bytes), mime, out_w, out_h))
-                })
-                .await
-                .context("Screenshot encode task panicked")??;
-
-            let (b64, mime, out_w, out_h) = encoded;
-            screenshot_note = format!(
-                " | screenshot={orig_w}x{orig_h}->{out_w}x{out_h} ({mime}, {:.1} KB b64)",
-                (b64.len() as f64) / 1024.0
-            );
-            image_block = Some(json!({
-                "type": "image",
-                "data": b64,
-                "mimeType": mime
-            }));
-        }
-
-        let coords_note = match (&self.last_shot, image_block.is_some()) {
-            (Some(t), true) => format!(
-                "\ncoords: screenshot px -> screen = (X0 + x*Sx, Y0 + y*Sy), X0={} Y0={} Sx={:.4} Sy={:.4} (pass coord_space=\"screenshot\" to press/drag/scroll)",
-                t.origin_x, t.origin_y, t.logical_per_px_x, t.logical_per_px_y
-            ),
-            _ => String::new(),
-        };
-        let header = format!(
-            "Window: {win_desc}\nAT-SPI2: app={} visited={} elements={} walk={walk_ms:.1}ms{screenshot_note}{coords_note}\n\n",
-            snap.matched_app.as_deref().unwrap_or("(none)"),
-            snap.visited_nodes,
-            self.elements.len(),
-        );
         let mode = SnapMode::parse(args.get("mode").and_then(Value::as_str));
         let opts = ViewOpts {
             verbose,
@@ -1009,34 +1190,256 @@ impl McpServer {
                 .and_then(Value::as_u64)
                 .map_or(DEFAULT_MAX_TOKENS, |v| v.min(100_000) as usize),
         };
-        let view = self.elements.view(&opts)?;
+
+        // Refresh desktop bounds only on cold start, explicit screenshot, or after TTL expiry
+        // (avoids unnecessary portal screenshots / swaymsg spawns on every `observe` diff).
+        let need_bounds = self.cached_bounds.is_none()
+            || include_screenshot
+            || self
+                .bounds_updated_at
+                .is_none_or(|t| t.elapsed() >= BOUNDS_CACHE_TTL);
+
+        let (windows, bounds_res) = match (prefetched_windows, need_bounds) {
+            (Some(ws), true) => (ws, Some(self.backend.desktop_bounds().await)),
+            (Some(ws), false) => (ws, None),
+            (None, true) => {
+                let (w, b) =
+                    tokio::join!(self.backend.list_windows(), self.backend.desktop_bounds());
+                (w?, Some(b))
+            }
+            (None, false) => (self.backend.list_windows().await?, None),
+        };
+
+        if let Some(Ok(new_bounds)) = bounds_res {
+            if self.cached_bounds.is_some_and(|old| old != new_bounds) {
+                self.uinput = None;
+            }
+            self.cached_bounds = Some(new_bounds);
+            self.bounds_updated_at = Some(Instant::now());
+        }
+
+        let target_window = match window_arg {
+            Some("all") => None,
+            Some(spec) => {
+                let lower = spec.to_ascii_lowercase();
+                let found = windows_for_selector(&windows, spec)
+                    .into_iter()
+                    .next()
+                    .or_else(|| {
+                        windows.iter().find(|w| {
+                            w.id == spec
+                                || w.class.to_ascii_lowercase().contains(&lower)
+                                || w.title.to_ascii_lowercase().contains(&lower)
+                        })
+                    });
+                if found.is_none() {
+                    bail!("No mapped window matched `{spec}`");
+                }
+                found.cloned()
+            }
+            None => windows.iter().find(|w| w.focused).cloned(),
+        };
+
+        // Intersect window capture region with desktop_bounds so off-screen windows don't stretch transforms.
+        let capture_region = target_window.as_ref().map(|w| {
+            self.cached_bounds
+                .and_then(|b| w.rect.intersect(b))
+                .unwrap_or(w.rect)
+        });
+        let logical_region = capture_region.or(self.cached_bounds);
+
+        // Overlap AT-SPI2 walk and native screen capture concurrently when `include_screenshot` is true.
+        // Note: native `grim` (~48 ms) + fast in-process bilinear RGB downscale (~4 ms) is ~3x faster
+        // than `grim -s <scale>` (~184 ms due to single-threaded pixman resampling inside grim).
+        let t0 = Instant::now();
+        let a11y_client = self.ensure_a11y().await?;
+        let (snap_res, captured_img) = if include_screenshot {
+            let (s, c) = tokio::join!(
+                a11y_client.snapshot_window(
+                    target_window.as_ref(),
+                    max_elements,
+                    DEFAULT_MAX_DEPTH
+                ),
+                self.backend.capture_screen(capture_region),
+            );
+            (s, Some(c?))
+        } else {
+            (
+                a11y_client
+                    .snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
+                    .await,
+                None,
+            )
+        };
+
+        let snap = match snap_res {
+            Ok(s) => s,
+            Err(_) => {
+                // Self-healing reconnect once on D-Bus transport error.
+                self.a11y = None;
+                let a11y = self.ensure_a11y().await?;
+                a11y.snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
+                    .await?
+            }
+        };
+        let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Build candidate IDs & view BEFORE committing server state so errors never corrupt cache.
+        let key = target_window
+            .as_ref()
+            .map_or_else(|| "all".to_string(), |w| w.id.clone());
+        let window_changed = self.window_key.as_deref() != Some(key.as_str());
+        let mut next_ids = if window_changed {
+            IdRegistry::default()
+        } else {
+            self.ids.clone()
+        };
+        let mut elements = snap.elements;
+        let ids_reset = next_ids.assign(&mut elements);
+        let view = elements.view(&opts)?;
+
+        // Commit validated state now that both capture and view succeeded.
+        if window_changed {
+            self.last_shot = None;
+            self.last_frame_hash = None;
+        }
+        if ids_reset {
+            self.prev_view = None;
+        }
+        self.window_key = Some(key.clone());
+        self.ids = next_ids;
+        self.elements = elements;
+        self.last_window_arg = match window_arg {
+            Some("all") => None,
+            other => other.map(str::to_string),
+        };
+
+        let win_desc = match &target_window {
+            Some(w) => format!(
+                "[{}] {} ({}, rect={},{} {}x{})",
+                w.class, w.title, w.id, w.rect.x, w.rect.y, w.rect.width, w.rect.height
+            ),
+            None => "all registered apps".to_string(),
+        };
+
+        let mut screenshot_note = String::new();
+        let mut image_block = None;
+
+        if let Some(img) = captured_img {
+            let (orig_w, orig_h) = img.dimensions();
+            let logical = logical_region.unwrap_or_else(|| Rect::new(0, 0, orig_w, orig_h));
+            let (out_w, out_h) = resized_dims(orig_w, orig_h, max_width);
+            let transform = shot_transform(logical, out_w, out_h);
+            let (sx, sy) = transform.image_px_per_logical();
+            let (off_x, off_y) = (transform.origin_x, transform.origin_y);
+            self.last_shot = Some(transform);
+
+            // Annotate ONLY the visible elements in `view` (zero ghost boxes behind modals/filters
+            // and zero cloning of full `UiElement`s).
+            let som_boxes: Vec<(String, Rect)> = if annotate_som {
+                view.element_ids()
+                    .into_iter()
+                    .filter_map(|id| self.elements.get(id).map(|el| (el.id.clone(), el.rect)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let use_png = format == "png";
+
+            let encoded = tokio::task::spawn_blocking(
+                move || -> Result<(String, &'static str, u32, u32, u64)> {
+                    let frame_hash = sampled_frame_hash(&img);
+                    let mut img = if (out_w, out_h) != (orig_w, orig_h) {
+                        resize_rgb_bilinear(&img, out_w, out_h)
+                    } else {
+                        img
+                    };
+
+                    if !som_boxes.is_empty() {
+                        let refs: Vec<(&str, Rect)> =
+                            som_boxes.iter().map(|(id, r)| (id.as_str(), *r)).collect();
+                        som::annotate_boxes_transformed(&mut img, &refs, off_x, off_y, sx, sy);
+                    }
+
+                    let (out_w, out_h) = img.dimensions();
+                    let (bytes, mime) = if use_png {
+                        (encode_rgb_png(&img)?, "image/png")
+                    } else {
+                        (encode_rgb_jpeg(&img, quality)?, "image/jpeg")
+                    };
+                    Ok((BASE64.encode(&bytes), mime, out_w, out_h, frame_hash))
+                },
+            )
+            .await
+            .context("Screenshot encode task panicked")??;
+
+            let (b64, mime, out_w, out_h, frame_hash) = encoded;
+            let visual_note = match &self.last_frame_hash {
+                Some((prev_key, prev_hash)) if prev_key == &key => {
+                    if *prev_hash == frame_hash {
+                        ", visual=unchanged"
+                    } else {
+                        ", visual=changed"
+                    }
+                }
+                _ => "",
+            };
+            self.last_frame_hash = Some((key.clone(), frame_hash));
+            screenshot_note = format!(
+                " | screenshot={orig_w}x{orig_h}->{out_w}x{out_h} ({mime}, {:.1} KB b64{visual_note})",
+                (b64.len() as f64) / 1024.0
+            );
+            image_block = Some(json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": mime
+            }));
+        }
+
         let omitted = view.omitted;
         let lines = view.lines;
-        let window_key = self.window_key.clone().unwrap_or_default();
-        let view_key = format!("{opts:?}");
         let scope_key = view.scope_note.clone().unwrap_or_default();
         let (baseline, scope_changed) =
-            diff_baseline(self.prev_view.as_ref(), &window_key, &view_key, &scope_key);
-        let mut list = render_snapshot(mode, baseline, &lines, verbose);
-        if scope_changed {
-            list.insert_str(0, "(scope changed: full view)\n");
-        }
+            diff_baseline(self.prev_view.as_ref(), &key, &opts, &scope_key);
+        let list = render_snapshot(mode, baseline, &lines, verbose);
         self.prev_view = Some(PrevView {
-            window_key,
-            view_key,
+            window_key: key,
+            view_opts: normalized_view_opts(&opts),
             scope_key,
             lines,
         });
-        let more = if omitted > 0 {
-            format!("… {omitted} more (raise max_tokens, or use root/filter)\n")
-        } else {
-            String::new()
-        };
-        let scope_line = view
-            .scope_note
-            .map(|n| format!("({n})\n"))
-            .unwrap_or_default();
-        let body = format!("{header}{scope_line}{list}{more}");
+
+        let mut body = String::with_capacity(list.len() + 256);
+        let _ = write!(
+            body,
+            "Window: {win_desc}\nAT-SPI2: app={} visited={} elements={} walk={walk_ms:.1}ms{screenshot_note}",
+            snap.matched_app.as_deref().unwrap_or("(none)"),
+            snap.visited_nodes,
+            self.elements.len(),
+        );
+        if let (Some(t), true) = (&self.last_shot, image_block.is_some()) {
+            let _ = write!(
+                body,
+                "\ncoords: screenshot px -> screen = (X0 + x*Sx, Y0 + y*Sy), X0={} Y0={} Sx={:.4} Sy={:.4} (pass coord_space=\"screenshot\" to press/drag/scroll)",
+                t.origin_x, t.origin_y, t.logical_per_px_x, t.logical_per_px_y
+            );
+        }
+        body.push_str("\n\n");
+        if let Some(note) = view.scope_note {
+            let _ = writeln!(body, "({note})");
+        }
+        if ids_reset {
+            body.push_str("(id registry reset: full view)\n");
+        } else if scope_changed && mode != SnapMode::Full {
+            body.push_str("(scope changed: full view)\n");
+        }
+        body.push_str(&list);
+        if omitted > 0 {
+            let _ = writeln!(
+                body,
+                "… {omitted} more (raise max_tokens, or use root/filter)"
+            );
+        }
 
         let mut content = vec![json!({ "type": "text", "text": body })];
         if let Some(img_val) = image_block {
@@ -1046,9 +1449,26 @@ impl McpServer {
         Ok(content)
     }
 
-    async fn tool_press(&mut self, args: &Value) -> Result<Vec<Value>> {
-        let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+    async fn tool_press(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let button = parse_button(args)?;
+        if button == MouseButton::Left
+            && let Some(id) = args.get("element_id").and_then(Value::as_str)
+            && let Some(plan) = menu_item_target(&self.elements, id)
+        {
+            let (name, bus, path) = plan?;
+            let a11y = self.ensure_a11y().await?;
+            if let Some(downs) = a11y.combo_popup_item_downs(&bus, &path).await {
+                return self
+                    .select_combo_item_by_keys(downs, &name, &bus, &path)
+                    .await;
+            }
+        }
+        let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        self.check_point_workspace(x, y, prefetched).await?;
         self.ensure_uinput().await?.press(x, y, button).await?;
         Ok(vec![json!({
             "type": "text",
@@ -1056,8 +1476,49 @@ impl McpServer {
         })])
     }
 
-    async fn tool_double_click(&mut self, args: &Value) -> Result<Vec<Value>> {
+    /// Pick an item of an open GTK combo-box popup with the keyboard (`Home`, `Down` x n,
+    /// `Return`). GTK3 under Wayland reports popup items relative to the popup surface, whose
+    /// screen position AT-SPI2 does not expose, so a pointer click lands outside the popup
+    /// (dismissing it without selecting). Keys go to the focused window, which the workspace
+    /// guard has already checked.
+    async fn select_combo_item_by_keys(
+        &mut self,
+        downs: usize,
+        name: &str,
+        bus: &str,
+        path: &str,
+    ) -> Result<Vec<Value>> {
+        let a11y = self.ensure_a11y().await?;
+        if a11y.is_showing(bus, path).await != Some(true) {
+            bail!(
+                "Combo popup item `{name}` is no longer showing (popup closed); press the combo box again and re-snapshot"
+            );
+        }
+        let mut keys = vec!["Home"; 1];
+        keys.extend(std::iter::repeat_n("Down", downs));
+        keys.push("Return");
+        for key in keys {
+            self.ensure_uinput()
+                .await?
+                .hotkey(&[key.to_string()])
+                .await?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        Ok(vec![json!({
+            "type": "text",
+            "text": format!(
+                "Selected combo item `{name}` via keyboard (Home, Down x{downs}, Return): popup item coordinates are unreliable"
+            )
+        })])
+    }
+
+    async fn tool_double_click(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        self.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         self.ensure_uinput()
             .await?
@@ -1069,8 +1530,13 @@ impl McpServer {
         })])
     }
 
-    async fn tool_long_press(&mut self, args: &Value) -> Result<Vec<Value>> {
+    async fn tool_long_press(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        self.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         let duration_ms = args
             .get("duration_ms")
@@ -1087,9 +1553,15 @@ impl McpServer {
         })])
     }
 
-    async fn tool_drag(&mut self, args: &Value) -> Result<Vec<Value>> {
+    async fn tool_drag(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let (x1, y1) = self.resolve_target(args, "from_id", "x1", "y1")?;
         let (x2, y2) = self.resolve_target(args, "to_id", "x2", "y2")?;
+        self.check_point_workspace(x1, y1, prefetched).await?;
+        self.check_point_workspace(x2, y2, prefetched).await?;
         let steps = args
             .get("steps")
             .and_then(Value::as_u64)
@@ -1105,17 +1577,31 @@ impl McpServer {
         })])
     }
 
-    async fn tool_scroll(&mut self, args: &Value) -> Result<Vec<Value>> {
-        let pos = if args.get("element_id").is_some()
-            || args.get("x").is_some()
-            || args.get("y").is_some()
-        {
-            Some(self.resolve_target(args, "element_id", "x", "y")?)
+    async fn tool_scroll(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
+        let has_target = args.get("element_id").is_some_and(|v| !v.is_null())
+            || args.get("x").is_some_and(|v| !v.is_null())
+            || args.get("y").is_some_and(|v| !v.is_null());
+        let pos = if has_target {
+            let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+            self.check_point_workspace(x, y, prefetched).await?;
+            Some((x, y))
         } else {
             None
         };
-        let dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let dy = args.get("dy").and_then(Value::as_i64).unwrap_or(-3) as i32;
+        let dx = args
+            .get("dx")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(-60, 60) as i32;
+        let dy = args
+            .get("dy")
+            .and_then(Value::as_i64)
+            .unwrap_or(-3)
+            .clamp(-60, 60) as i32;
         self.ensure_uinput().await?.scroll(pos, dx, dy).await?;
         Ok(vec![json!({
             "type": "text",
@@ -1123,7 +1609,11 @@ impl McpServer {
         })])
     }
 
-    async fn tool_type(&mut self, args: &Value) -> Result<Vec<Value>> {
+    async fn tool_type(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         let text = args
             .get("text")
             .and_then(Value::as_str)
@@ -1154,11 +1644,18 @@ impl McpServer {
 
         let use_clipboard = force_clipboard || !is_direct_typeable(text);
         if use_clipboard {
-            let focused_class = match self.backend.list_windows().await {
-                Ok(ws) => ws.into_iter().find(|w| w.focused).map(|w| w.class),
-                Err(_) => None,
+            let focused_class = match prefetched {
+                Some(ws) => ws.iter().find(|w| w.focused).map(|w| w.class.clone()),
+                None => match self.backend.list_windows().await {
+                    Ok(ws) => ws.into_iter().find(|w| w.focused).map(|w| w.class),
+                    Err(_) => None,
+                },
             };
             let keys = paste_keys_for(focused_class.as_deref(), paste_override);
+            // Validate paste keys BEFORE mutating the user's clipboard.
+            for k in &keys {
+                parse_key_with_shift(k)?;
+            }
             let previous = if restore_clipboard {
                 clipboard::read_text().await
             } else {
@@ -1166,20 +1663,27 @@ impl McpServer {
             };
             clipboard::copy_text(text).await?;
             tokio::time::sleep(Duration::from_millis(20)).await;
-            self.ensure_uinput().await?.hotkey(&keys).await?;
+            let paste_res = match self.ensure_uinput().await {
+                Ok(drv) => drv.hotkey(&keys).await,
+                Err(err) => Err(err),
+            };
             if let Some(prev) = previous {
-                // Give the target app time to read the selection before we replace it.
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                if paste_res.is_ok() {
+                    // Give the target app time to read the selection before we replace it.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    self.recent_paste_settled = true;
+                }
                 if let Err(err) = clipboard::copy_text(&prev).await {
                     eprintln!("linux-desktop-mcp: failed to restore clipboard: {err:#}");
                 }
             }
+            paste_res?;
             Ok(vec![json!({
                 "type": "text",
                 "text": format!("Pasted {} bytes via clipboard + {}", text.len(), keys.join("+"))
             })])
         } else {
-            self.ensure_uinput().await?.type_ascii(text, 3).await?;
+            self.ensure_uinput().await?.type_ascii(text, 2).await?;
             Ok(vec![json!({
                 "type": "text",
                 "text": format!("Typed {} ASCII chars via /dev/uinput", text.chars().count())
@@ -1199,6 +1703,12 @@ impl McpServer {
                     .ok_or_else(|| anyhow!("All entries in `keys` must be strings"))
             })
             .collect::<Result<Vec<_>>>()?;
+        if keys.is_empty() {
+            bail!("`keys` must contain at least one key name");
+        }
+        for k in &keys {
+            parse_key_with_shift(k)?;
+        }
 
         self.ensure_uinput().await?.hotkey(&keys).await?;
         Ok(vec![json!({
@@ -1215,13 +1725,20 @@ impl McpServer {
         let max_chars = args
             .get("max_chars")
             .and_then(Value::as_u64)
-            .map_or(2000, |v| (v as usize).clamp(1, 100_000));
+            .map_or(2000, |v| v.clamp(1, 100_000) as usize);
         let el = self.elements.get(id).ok_or_else(|| {
             anyhow!("Unknown or stale element_id `{id}` (run `desktop_snapshot` first)")
         })?;
         let (bus, path) = (el.bus.clone(), el.path.clone());
         let a11y = self.ensure_a11y().await?;
-        let text = a11y.element_text(&bus, &path, max_chars).await?;
+        let text = match a11y.element_text(&bus, &path, max_chars).await {
+            Ok(t) => t,
+            Err(_) => {
+                self.a11y = None;
+                let a11y = self.ensure_a11y().await?;
+                a11y.element_text(&bus, &path, max_chars).await?
+            }
+        };
         Ok(vec![
             json!({ "type": "text", "text": text.format(max_chars) }),
         ])
@@ -1243,13 +1760,16 @@ impl McpServer {
 
 /// Send a single JSON-RPC tool call to a running `serve --socket` daemon.
 pub async fn call_unix_socket(socket_path: &Path, tool_name: &str, args: Value) -> Result<Value> {
-    let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "Failed to connect to daemon socket {} (start it with `linux-desktop-mcp serve --socket {}`)",
-            socket_path.display(),
-            socket_path.display()
-        )
-    })?;
+    let mut stream = tokio::time::timeout(SOCKET_CLIENT_TIMEOUT, UnixStream::connect(socket_path))
+        .await
+        .with_context(|| format!("Timed out connecting to daemon socket {}", socket_path.display()))?
+        .with_context(|| {
+            format!(
+                "Failed to connect to daemon socket {} (start it with `linux-desktop-mcp serve --socket {}`)",
+                socket_path.display(),
+                socket_path.display()
+            )
+        })?;
 
     let req = json!({
         "jsonrpc": "2.0",
@@ -1264,15 +1784,30 @@ pub async fn call_unix_socket(socket_path: &Path, tool_name: &str, args: Value) 
     payload.push(b'\n');
     stream.write_all(&payload).await?;
     stream.flush().await?;
+    stream.shutdown().await.ok();
 
-    let mut lines = BufReader::new(stream).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(4096);
+    let line = tokio::time::timeout(
+        SOCKET_CLIENT_TIMEOUT,
+        read_bounded_line(&mut reader, &mut buf, MAX_JSON_RPC_LINE_BYTES),
+    )
+    .await
+    .context("Timed out waiting for daemon response")??
+    .ok_or_else(|| anyhow!("Daemon closed connection without replying"))?;
     let resp: Value =
         serde_json::from_str(&line).context("Invalid JSON-RPC response from daemon")?;
     Ok(resp)
+}
+
+fn parse_observe_mode(args: &Value) -> Result<&str> {
+    match args.get("observe") {
+        None | Some(Value::Null) => Ok("diff"),
+        Some(Value::String(s)) if matches!(s.as_str(), "none" | "diff" | "full") => Ok(s.as_str()),
+        Some(other) => {
+            bail!("Invalid `observe` mode {other} (use \"none\", \"diff\", or \"full\")")
+        }
+    }
 }
 
 /// Window classes (lowercase) of terminal emulators, which paste with Ctrl+Shift+V.
@@ -1315,29 +1850,114 @@ fn paste_keys_for(focused_class: Option<&str>, override_keys: Option<Vec<String>
     keys.iter().map(ToString::to_string).collect()
 }
 
+fn is_menu_item_role(role: &str) -> bool {
+    matches!(role, "menu item" | "check menu item" | "radio menu item")
+}
+
+/// For a menu-item element, its name and AT-SPI2 identity. `Err` if the item is disabled;
+/// `None` if `id` is not a menu item. Whether it sits in a combo box popup (and how many `Down`
+/// presses reach it) is read live from AT-SPI2 by `A11yClient::combo_popup_item_downs`.
+fn menu_item_target(map: &ElementMap, id: &str) -> Option<Result<(String, String, String)>> {
+    let el = map.get(id)?;
+    if !is_menu_item_role(&el.role) {
+        return None;
+    }
+    if !el.enabled {
+        return Some(Err(anyhow!("Menu item `{}` is disabled", el.name)));
+    }
+    Some(Ok((el.name.clone(), el.bus.clone(), el.path.clone())))
+}
+
 fn parse_button(args: &Value) -> Result<MouseButton> {
-    match args.get("button").and_then(Value::as_str) {
-        Some(b) => MouseButton::from_str(b),
-        None => Ok(MouseButton::Left),
+    match args.get("button") {
+        None | Some(Value::Null) => Ok(MouseButton::Left),
+        Some(Value::String(b)) => MouseButton::from_str(b),
+        Some(other) => {
+            bail!("Invalid `button` {other} (expected \"left\", \"right\", or \"middle\")")
+        }
     }
 }
 
-fn rgba_to_rgb_bytes(img: &RgbaImage) -> Vec<u8> {
+/// Fast 64-bit FNV-1a sampled frame hash (~30 µs at 1080p) to report `visual=changed|unchanged`
+/// on consecutive screenshots of the same window (helpful for zero-AT-SPI2 canvases like Swing).
+fn sampled_frame_hash(img: &RgbImage) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for dim in [img.width(), img.height()] {
+        for b in dim.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
     let raw = img.as_raw();
-    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-    for px in raw.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
+    let step = (raw.len() / 16_384).max(1);
+    let mut i = 0;
+    while i < raw.len() {
+        h ^= u64::from(raw[i]);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += step;
     }
-    rgb
+    h
 }
 
-fn encode_rgb_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = rgba_to_rgb_bytes(img);
-    let mut buf = Vec::with_capacity(rgb.len() / 16);
+/// Fast fixed-point (8-bit fractional) bilinear downscaler for 3-channel `RgbImage`.
+/// Avoids generic per-pixel floating-point kernel overhead (~3-5 ms for 1920x1080 -> 1280x720)
+/// while keeping small UI text and icons crisp.
+fn resize_rgb_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
+        return RgbImage::new(dst_w, dst_h);
+    }
+    let src_raw = src.as_raw();
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let dw_u = dst_w as usize;
+    let dh_u = dst_h as usize;
+    let src_stride = sw_u * 3;
+
+    // Precompute horizontal source indices and 8-bit lerp weights once for all rows.
+    let mut x_map: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dw_u);
+    let max_x = sw_u - 1;
+    for dx in 0..dw_u {
+        let fx = ((dx as f64 + 0.5) * (sw as f64) / (dst_w as f64) - 0.5).clamp(0.0, max_x as f64);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let wx1 = ((fx - x0 as f64) * 256.0).round() as u32;
+        let wx0 = 256 - wx1;
+        x_map.push((x0 * 3, x1 * 3, wx0, wx1));
+    }
+
+    let mut dst_raw = vec![0u8; dw_u * dh_u * 3];
+    let max_y = sh_u - 1;
+    for (dy, dst_row) in dst_raw.chunks_exact_mut(dw_u * 3).enumerate() {
+        let fy = ((dy as f64 + 0.5) * (sh as f64) / (dst_h as f64) - 0.5).clamp(0.0, max_y as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let wy1 = ((fy - y0 as f64) * 256.0).round() as u32;
+        let wy0 = 256 - wy1;
+
+        let row0 = &src_raw[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &src_raw[y1 * src_stride..(y1 + 1) * src_stride];
+
+        for (dx, &(ox0, ox1, wx0, wx1)) in x_map.iter().enumerate() {
+            let di = dx * 3;
+            for c in 0..3 {
+                let top = u32::from(row0[ox0 + c]) * wx0 + u32::from(row0[ox1 + c]) * wx1;
+                let bot = u32::from(row1[ox0 + c]) * wx0 + u32::from(row1[ox1 + c]) * wx1;
+                dst_row[di + c] = ((top * wy0 + bot * wy1 + 32_768) >> 16) as u8;
+            }
+        }
+    }
+
+    RgbImage::from_raw(dst_w, dst_h, dst_raw).expect("exact dst_w * dst_h * 3 buffer")
+}
+
+fn encode_rgb_jpeg(img: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let raw = img.as_raw();
+    let mut buf = Vec::with_capacity(raw.len() / 16);
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
         .encode(
-            &rgb,
+            raw,
             img.width(),
             img.height(),
             image::ExtendedColorType::Rgb8,
@@ -1346,14 +1966,14 @@ fn encode_rgb_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn encode_rgb_png(img: &RgbaImage) -> Result<Vec<u8>> {
-    let rgb = rgba_to_rgb_bytes(img);
-    let mut buf = Vec::with_capacity(rgb.len() / 6);
+fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>> {
+    let raw = img.as_raw();
+    let mut buf = Vec::with_capacity(raw.len() / 6);
     let encoder =
         PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, PngFilterType::Adaptive);
     encoder
         .write_image(
-            &rgb,
+            raw,
             img.width(),
             img.height(),
             image::ExtendedColorType::Rgb8,
@@ -1381,19 +2001,65 @@ fn json_rpc_error(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-async fn write_json_line<W: AsyncWriteExt + Unpin>(writer: &mut W, val: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(val)?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
-    Ok(())
+/// Write a single JSON-RPC line reusing `buf`. Returns `Ok(false)` on clean `BrokenPipe`.
+async fn write_json_line_buf<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    val: &Value,
+    buf: &mut Vec<u8>,
+) -> Result<bool> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, val)?;
+    buf.push(b'\n');
+    let res = match writer.write_all(buf).await {
+        Ok(()) => writer.flush().await,
+        Err(e) => Err(e),
+    };
+    if buf.capacity() > 1024 * 1024 {
+        buf.clear();
+        buf.shrink_to(4096);
+    }
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::a11y::element_map::UiElement;
     use crate::types::WindowInfo;
     use async_trait::async_trait;
+
+    #[test]
+    fn menu_item_target_only_matches_enabled_menu_items() {
+        let el = |id: &str, role: &str, enabled: bool| UiElement {
+            id: id.into(),
+            role: role.into(),
+            name: format!("{id}-name"),
+            enabled,
+            bus: ":1.9".into(),
+            path: format!("/p/{id}"),
+            ..Default::default()
+        };
+        let map = ElementMap::from_elements(vec![
+            el("e1", "combo box", true),
+            el("e2", "menu item", true),
+            el("e3", "menu item", false),
+            el("e4", "radio menu item", true),
+        ]);
+        let t = |id: &str| menu_item_target(&map, id);
+        assert_eq!(
+            t("e2").unwrap().unwrap(),
+            ("e2-name".into(), ":1.9".into(), "/p/e2".into())
+        );
+        assert!(t("e4").unwrap().is_ok());
+        assert!(t("e3").unwrap().is_err());
+        // Not a menu item / unknown id: plain pointer click.
+        assert!(t("e1").is_none());
+        assert!(t("nope").is_none());
+    }
 
     struct DummyBackend;
 
@@ -1416,8 +2082,8 @@ mod tests {
         async fn focus_window(&self, _window_id: &str) -> Result<()> {
             Ok(())
         }
-        async fn capture_screen(&self, _region: Option<Rect>) -> Result<RgbaImage> {
-            Ok(RgbaImage::new(16, 16))
+        async fn capture_screen(&self, _region: Option<Rect>) -> Result<RgbImage> {
+            Ok(RgbImage::new(16, 16))
         }
         async fn desktop_bounds(&self) -> Result<Rect> {
             Ok(Rect::new(0, 0, 1920, 1080))
@@ -1557,11 +2223,29 @@ mod tests {
 
     #[test]
     fn encodes_rgb_jpeg_and_png() {
-        let img = RgbaImage::new(64, 48);
+        let img = RgbImage::new(64, 48);
         let jpg = encode_rgb_jpeg(&img, 80).unwrap();
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]); // JPEG SOI magic
         let png = encode_rgb_png(&img).unwrap();
         assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']); // PNG magic
+    }
+
+    #[test]
+    fn resize_rgb_bilinear_preserves_solid_color_and_dimensions() {
+        let mut src = RgbImage::new(100, 50);
+        for px in src.pixels_mut() {
+            *px = image::Rgb([120, 200, 40]);
+        }
+        let dst = resize_rgb_bilinear(&src, 64, 32);
+        assert_eq!(dst.dimensions(), (64, 32));
+        assert_eq!(dst.get_pixel(0, 0).0, [120, 200, 40]);
+        assert_eq!(dst.get_pixel(63, 31).0, [120, 200, 40]);
+
+        let h1 = sampled_frame_hash(&src);
+        let h2 = sampled_frame_hash(&src);
+        assert_eq!(h1, h2);
+        src.put_pixel(10, 10, image::Rgb([1, 2, 3]));
+        assert_ne!(h1, sampled_frame_hash(&src));
     }
 
     #[test]
@@ -1653,13 +2337,21 @@ mod tests {
         assert!(prepare_socket_dir(&loose, true).is_err());
         assert!(prepare_socket_dir(&loose, false).is_ok());
 
-        // Regular files are never removed; real sockets are.
+        // Regular files are never removed; LIVE sockets are refused; stale sockets are removed.
         let file = base.join("regular");
         std::fs::write(&file, b"x").unwrap();
         assert!(remove_stale_socket(&file).is_err());
         assert!(file.exists());
         let sock = base.join("s.sock");
-        let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        {
+            let _l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+            assert!(
+                remove_stale_socket(&sock).is_err(),
+                "must refuse to unlink a live listening socket"
+            );
+            assert!(sock.exists());
+        }
+        // Once the listener is dropped, the socket is stale and cleanly removed.
         remove_stale_socket(&sock).unwrap();
         assert!(!sock.exists());
         remove_stale_socket(&sock).unwrap(); // missing path is fine
@@ -1772,8 +2464,8 @@ mod tests {
         async fn focus_window(&self, _id: &str) -> Result<()> {
             Ok(())
         }
-        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbaImage> {
-            Ok(RgbaImage::new(1, 1))
+        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+            Ok(RgbImage::new(1, 1))
         }
         async fn desktop_bounds(&self) -> Result<Rect> {
             Ok(Rect::new(0, 0, 1920, 1080))
@@ -1867,23 +2559,70 @@ mod tests {
     }
 
     #[test]
-    fn diff_baseline_resets_on_scope_change() {
+    fn diff_baseline_resets_on_scope_change_and_ignores_coords_toggle() {
+        let opts_with_coords = ViewOpts {
+            coords: true,
+            ..Default::default()
+        };
         let prev = PrevView {
             window_key: "w".into(),
-            view_key: "v".into(),
+            view_opts: normalized_view_opts(&opts_with_coords),
             scope_key: "scoped to modal dialog \"Save\"".into(),
             lines: vec![("e1".into(), "btn OK".into())],
         };
-        // Same scope: diff against the previous lines.
-        let (b, changed) = diff_baseline(Some(&prev), "w", "v", "scoped to modal dialog \"Save\"");
+        // Same scope with coords=false (as in observe("diff")): still diffs against previous!
+        let (b, changed) = diff_baseline(
+            Some(&prev),
+            "w",
+            &ViewOpts::default(),
+            "scoped to modal dialog \"Save\"",
+        );
         assert!(b.is_some() && !changed);
         // Modal closed: no baseline, flagged as a scope change.
-        let (b, changed) = diff_baseline(Some(&prev), "w", "v", "");
+        let (b, changed) = diff_baseline(Some(&prev), "w", &ViewOpts::default(), "");
         assert!(b.is_none() && changed);
         // Different window or view: plain full snapshot, no note.
-        let (b, changed) = diff_baseline(Some(&prev), "other", "v", "");
+        let (b, changed) = diff_baseline(Some(&prev), "other", &ViewOpts::default(), "");
         assert!(b.is_none() && !changed);
-        assert!(diff_baseline(None, "w", "v", "").0.is_none());
+        assert!(
+            diff_baseline(None, "w", &ViewOpts::default(), "")
+                .0
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn json_rpc_validation_and_workspace_comma_and_point_guard() {
+        let mut srv = McpServer::with_backend(Box::new(DummyBackend), true);
+        // Non-object JSON -> -32600.
+        let bad = srv.handle_request(json!(123)).await.unwrap();
+        assert_eq!(bad["error"]["code"], -32600);
+        // Missing tools/call name -> -32602.
+        let bad_params = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad_params["error"]["code"], -32602);
+
+        // Comma splitting in set_allowed_workspaces.
+        srv.set_allowed_workspaces(vec!["9, 10".into()]);
+        assert_eq!(srv.allowed_workspaces, vec!["9", "10"]);
+
+        // Multi-monitor point guard rejects clicks on disallowed workspace windows.
+        let mut w1 = win("0xa", "kitty", "1", false);
+        w1.rect = Rect::new(1920, 0, 1920, 1080);
+        let mut w9 = win("0xb", "calc", "9", true);
+        w9.rect = Rect::new(0, 0, 1920, 1080);
+        let ws = vec![w1, w9];
+        assert!(point_block_reason(&["9".into()], &ws, 500, 500).is_none());
+        assert!(point_block_reason(&["9".into()], &ws, 2100, 500).is_some());
+
+        // Bounds check on ShotTransform::to_screen_checked.
+        let t = shot_transform(Rect::new(0, 0, 1920, 1080), 960, 540);
+        assert!(t.to_screen_checked(100, 100).is_ok());
+        assert!(t.to_screen_checked(2000, 100).is_err());
     }
 
     #[test]

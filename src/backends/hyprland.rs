@@ -1,9 +1,13 @@
 use std::env;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use image::RgbaImage;
+use image::RgbImage;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -12,11 +16,21 @@ use tokio::process::Command;
 use crate::backends::CompositorBackend;
 use crate::types::{Rect, WindowInfo};
 
+const IPC_TIMEOUT: Duration = Duration::from_secs(3);
+const GRIM_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(dead_code)]
+enum SocketError {
+    Connect(anyhow::Error),
+    Io(anyhow::Error),
+}
+
 /// Hyprland compositor backend using Hyprland's UNIX IPC socket (with `hyprctl` fallback)
 /// and `grim` for Wayland screen capture.
 #[derive(Debug, Clone)]
 pub struct HyprlandBackend {
     socket_path: Option<PathBuf>,
+    lua_dispatch: Arc<AtomicBool>,
 }
 
 impl HyprlandBackend {
@@ -26,17 +40,22 @@ impl HyprlandBackend {
             env::var_os("XDG_RUNTIME_DIR"),
             env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
         ) {
-            (Some(runtime_dir), Some(sig)) => {
-                let path = PathBuf::from(runtime_dir)
-                    .join("hypr")
-                    .join(sig)
-                    .join(".socket.sock");
-                if path.exists() { Some(path) } else { None }
-            }
+            (Some(runtime_dir), Some(sig)) => resolve_socket_path(Path::new(&runtime_dir), &sig),
             _ => None,
         };
 
-        Ok(Self { socket_path })
+        Ok(Self {
+            socket_path,
+            lua_dispatch: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_socket_path(socket_path: Option<PathBuf>) -> Self {
+        Self {
+            socket_path,
+            lua_dispatch: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// Return the resolved Hyprland IPC socket path, if available.
@@ -45,32 +64,54 @@ impl HyprlandBackend {
     }
 
     /// Send a raw command over Hyprland's `.socket.sock` and return raw bytes.
-    async fn send_socket_command_bytes(&self, cmd: &str) -> Result<Vec<u8>> {
-        let path = self
-            .socket_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("Hyprland IPC socket path is unavailable"))?;
-
-        let mut stream = UnixStream::connect(path).await.with_context(|| {
-            format!("Failed to connect to Hyprland socket at {}", path.display())
+    /// Distinguishes pre-connect failures from post-connect I/O failures so mutating
+    /// dispatchers never double-execute via `hyprctl` fallback.
+    async fn send_socket_command_bytes(
+        &self,
+        cmd: &str,
+    ) -> std::result::Result<Vec<u8>, SocketError> {
+        let path = self.socket_path.as_ref().ok_or_else(|| {
+            SocketError::Connect(anyhow!("Hyprland IPC socket path is unavailable"))
         })?;
 
-        stream
-            .write_all(cmd.as_bytes())
+        let mut stream = tokio::time::timeout(IPC_TIMEOUT, UnixStream::connect(path))
             .await
-            .context("Failed to write command to Hyprland socket")?;
-        stream
-            .shutdown()
-            .await
-            .context("Failed to half-close Hyprland socket")?;
+            .map_err(|_| {
+                SocketError::Connect(anyhow!(
+                    "Timed out connecting to Hyprland socket at {}",
+                    path.display()
+                ))
+            })?
+            .with_context(|| format!("Failed to connect to Hyprland socket at {}", path.display()))
+            .map_err(SocketError::Connect)?;
 
-        let mut buf = Vec::with_capacity(4096);
-        stream
-            .read_to_end(&mut buf)
-            .await
-            .context("Failed to read response from Hyprland socket")?;
+        let io_fut = async {
+            stream
+                .write_all(cmd.as_bytes())
+                .await
+                .context("Failed to write command to Hyprland socket")?;
+            stream
+                .shutdown()
+                .await
+                .context("Failed to half-close Hyprland socket")?;
 
-        Ok(buf)
+            let mut buf = Vec::with_capacity(4096);
+            stream
+                .read_to_end(&mut buf)
+                .await
+                .context("Failed to read response from Hyprland socket")?;
+            Ok::<Vec<u8>, anyhow::Error>(buf)
+        };
+
+        tokio::time::timeout(IPC_TIMEOUT, io_fut)
+            .await
+            .map_err(|_| {
+                SocketError::Io(anyhow!(
+                    "Timed out waiting for Hyprland socket response after {}s",
+                    IPC_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(SocketError::Io)
     }
 
     /// Query Hyprland JSON IPC (e.g. `clients`, `monitors`, `activewindow`),
@@ -83,10 +124,11 @@ impl HyprlandBackend {
             }
         }
 
-        let output = Command::new("hyprctl")
-            .args([command, "-j"])
-            .output()
+        let mut cmd = Command::new("hyprctl");
+        cmd.args([command, "-j"]).kill_on_drop(true);
+        let output = tokio::time::timeout(IPC_TIMEOUT, cmd.output())
             .await
+            .with_context(|| format!("Timed out executing `hyprctl {command} -j`"))?
             .with_context(|| format!("Failed to execute `hyprctl {command} -j`"))?;
 
         if !output.status.success() {
@@ -121,20 +163,27 @@ impl HyprlandBackend {
     async fn dispatch_raw(&self, payload: &str) -> Result<()> {
         if self.socket_path.is_some() {
             let socket_cmd = format!("dispatch {payload}");
-            if let Ok(resp) = self.send_socket_command_bytes(&socket_cmd).await {
-                let text = String::from_utf8_lossy(&resp);
-                let trimmed = text.trim();
-                if trimmed == "ok" {
-                    return Ok(());
+            match self.send_socket_command_bytes(&socket_cmd).await {
+                Ok(resp) => {
+                    let text = String::from_utf8_lossy(&resp);
+                    let trimmed = text.trim();
+                    if trimmed == "ok" {
+                        return Ok(());
+                    }
+                    bail!("Hyprland dispatch `{payload}` returned error: {trimmed}");
                 }
-                bail!("Hyprland dispatch `{payload}` returned error: {trimmed}");
+                // Only fall back to `hyprctl` if connecting to the socket itself failed;
+                // post-connect I/O failures may have already dispatched the command.
+                Err(SocketError::Io(err)) => return Err(err),
+                Err(SocketError::Connect(_)) => {}
             }
         }
 
-        let output = Command::new("hyprctl")
-            .args(["dispatch", payload])
-            .output()
+        let mut cmd = Command::new("hyprctl");
+        cmd.args(["dispatch", payload]).kill_on_drop(true);
+        let output = tokio::time::timeout(IPC_TIMEOUT, cmd.output())
             .await
+            .with_context(|| format!("Timed out executing `hyprctl dispatch {payload}`"))?
             .with_context(|| format!("Failed to execute `hyprctl dispatch {payload}`"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -149,6 +198,68 @@ impl HyprlandBackend {
 
         Ok(())
     }
+}
+
+fn is_safe_instance_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && !sig.contains('/')
+        && !sig.contains('\\')
+        && !sig.contains("..")
+        && !sig.contains('\0')
+}
+
+fn resolve_socket_path(runtime_dir: &Path, sig: &OsStr) -> Option<PathBuf> {
+    let sig_str = sig.to_str()?;
+    if !is_safe_instance_signature(sig_str) {
+        return None;
+    }
+    let path = runtime_dir.join("hypr").join(sig_str).join(".socket.sock");
+    if path.exists() { Some(path) } else { None }
+}
+
+fn format_grim_scale(scale_hint: Option<f64>) -> Option<String> {
+    let s = scale_hint?;
+    if s.is_finite() && s > 0.05 && s < 0.999 {
+        Some(format!("{s:.4}"))
+    } else {
+        None
+    }
+}
+
+/// Shared Wayland `grim` screenshot helper used by Hyprland and Sway/wlroots backends.
+/// Uses uncompressed PPM (`-t ppm -`), optional compositor-side downscaling (`-s <scale>`),
+/// a 5 s timeout, and zero-extra-allocation in-place PPM decoding on a blocking thread.
+pub(crate) async fn capture_with_grim(
+    region: Option<Rect>,
+    scale_hint: Option<f64>,
+) -> Result<RgbImage> {
+    let mut cmd = Command::new("grim");
+    cmd.kill_on_drop(true);
+    if let Some(rect) = region {
+        if !rect.is_non_empty() {
+            bail!("Capture region must have non-zero width and height");
+        }
+        cmd.args(["-g", &rect.to_grim_geometry()]);
+    }
+    if let Some(scale_arg) = format_grim_scale(scale_hint) {
+        cmd.args(["-s", &scale_arg]);
+    }
+    cmd.args(["-t", "ppm", "-"]);
+
+    let output = tokio::time::timeout(GRIM_TIMEOUT, cmd.output())
+        .await
+        .context("Timed out waiting for `grim`")?
+        .context("Failed to execute `grim` (is `grim` installed?)")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("`grim` exited with {}: {}", output.status, stderr.trim());
+    }
+
+    let stdout = output.stdout;
+    tokio::task::spawn_blocking(move || decode_ppm_p6_to_rgb(stdout))
+        .await
+        .context("PPM decode task panicked")?
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,7 +316,10 @@ fn default_scale() -> f64 {
     1.0
 }
 
-fn parse_windows(clients_json: &[u8], active_address: Option<&str>) -> Result<Vec<WindowInfo>> {
+fn parse_windows(
+    clients_json: &[u8],
+    active_address: Option<Option<&str>>,
+) -> Result<Vec<WindowInfo>> {
     let clients: Vec<HyprClient> =
         serde_json::from_slice(clients_json).context("Failed to parse Hyprland clients JSON")?;
 
@@ -216,8 +330,12 @@ fn parse_windows(clients_json: &[u8], active_address: Option<&str>) -> Result<Ve
         }
         let width = u32::try_from(c.size[0]).unwrap_or(0);
         let height = u32::try_from(c.size[1]).unwrap_or(0);
+        // `Some(Some(addr))` => exact focused window;
+        // `Some(None)` => `activewindow` returned `{}` (empty workspace: no window is focused);
+        // `None` => `activewindow` IPC itself failed, fall back to `focusHistoryID == 0`.
         let focused = match active_address {
-            Some(addr) => !addr.is_empty() && addr == c.address,
+            Some(Some(addr)) => !addr.is_empty() && addr == c.address,
+            Some(None) => false,
             None => c.focus_history_id == 0,
         };
 
@@ -247,7 +365,11 @@ fn parse_desktop_bounds(monitors_json: &[u8]) -> Result<Rect> {
 
     for m in monitors.into_iter().filter(|m| !m.disabled) {
         found = true;
-        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let scale = if m.scale.is_finite() && m.scale > 0.0 {
+            m.scale
+        } else {
+            1.0
+        };
         // Odd transforms (1, 3, 5, 7) are 90°/270° rotations that swap width and height.
         let (raw_w, raw_h) = if m.transform % 2 == 1 {
             (m.height, m.width)
@@ -259,16 +381,22 @@ fn parse_desktop_bounds(monitors_json: &[u8]) -> Result<Rect> {
 
         min_x = min_x.min(m.x);
         min_y = min_y.min(m.y);
-        max_x = max_x.max(m.x + logical_w);
-        max_y = max_y.max(m.y + logical_h);
+        max_x = max_x.max(m.x.saturating_add(logical_w));
+        max_y = max_y.max(m.y.saturating_add(logical_h));
     }
 
     if !found {
         bail!("No enabled Hyprland monitors found");
     }
 
-    let total_w = u32::try_from(max_x - min_x).context("Invalid monitor width")?;
-    let total_h = u32::try_from(max_y - min_y).context("Invalid monitor height")?;
+    let total_w = u32::try_from(max_x.checked_sub(min_x).context("Monitor width overflow")?)
+        .context("Invalid monitor width")?;
+    let total_h = u32::try_from(
+        max_y
+            .checked_sub(min_y)
+            .context("Monitor height overflow")?,
+    )
+    .context("Invalid monitor height")?;
     Ok(Rect::new(min_x, min_y, total_w, total_h))
 }
 
@@ -284,14 +412,18 @@ impl CompositorBackend for HyprlandBackend {
             self.query_json_bytes("activewindow")
         );
         let clients_json = clients_res?;
-        let active_addr = match active_res {
-            Ok(bytes) => serde_json::from_slice::<HyprActiveWindow>(&bytes)
-                .ok()
-                .and_then(|w| w.address),
+        let active_addr: Option<Option<String>> = match active_res {
+            Ok(bytes) => match serde_json::from_slice::<HyprActiveWindow>(&bytes) {
+                Ok(w) => Some(w.address.filter(|a| !a.is_empty())),
+                Err(_) => None,
+            },
             Err(_) => None,
         };
 
-        parse_windows(&clients_json, active_addr.as_deref())
+        parse_windows(
+            &clients_json,
+            active_addr.as_ref().map(|opt| opt.as_deref()),
+        )
     }
 
     async fn focus_window(&self, window_id: &str) -> Result<()> {
@@ -311,40 +443,32 @@ impl CompositorBackend for HyprlandBackend {
             format!("address:{trimmed}")
         };
 
+        let lua_payload = format!("hl.dsp.focus({{ window = \"{target}\" }})");
+        if self.lua_dispatch.load(Ordering::Relaxed) {
+            return self.dispatch_raw(&lua_payload).await;
+        }
+
         match self.dispatch("focuswindow", &target).await {
             Ok(()) => Ok(()),
             // Hyprland >= 0.57 with a Lua config rejects legacy dispatcher syntax.
             Err(err) if is_lua_syntax_error(&format!("{err:#}")) => {
-                self.dispatch_raw(&format!("hl.dsp.focus({{ window = \"{target}\" }})"))
-                    .await
+                self.lua_dispatch.store(true, Ordering::Relaxed);
+                self.dispatch_raw(&lua_payload).await
             }
             Err(err) => Err(err),
         }
     }
 
-    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbaImage> {
-        let mut cmd = Command::new("grim");
-        if let Some(rect) = region {
-            if !rect.is_non_empty() {
-                bail!("Capture region must have non-zero width and height");
-            }
-            cmd.args(["-g", &rect.to_grim_geometry()]);
-        }
-        // Use uncompressed PPM (`-t ppm`) instead of PNG to avoid zlib encode/decode
-        // overhead, and parse the P6 header directly into a single RgbaImage (saves ~12 MB RSS @ 1080p).
-        cmd.args(["-t", "ppm", "-"]);
+    async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage> {
+        self.capture_screen_scaled(region, None).await
+    }
 
-        let output = cmd
-            .output()
-            .await
-            .context("Failed to execute `grim` (is `grim` installed?)")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("`grim` exited with {}: {}", output.status, stderr.trim());
-        }
-
-        decode_ppm_p6_to_rgba(&output.stdout)
+    async fn capture_screen_scaled(
+        &self,
+        region: Option<Rect>,
+        scale_hint: Option<f64>,
+    ) -> Result<RgbImage> {
+        capture_with_grim(region, scale_hint).await
     }
 
     async fn desktop_bounds(&self) -> Result<Rect> {
@@ -366,18 +490,19 @@ fn is_lua_syntax_error(msg: &str) -> bool {
     msg.contains("hl.dispatch") || msg.contains("dispatch in lua")
 }
 
-/// Fast single-allocation decoder for binary PPM (`P6`) frames from `grim -t ppm -`.
-/// Avoids `image`'s intermediate `RgbImage` buffer (~6.2 MB @ 1080p) and `pnm` feature bloat.
-pub(crate) fn decode_ppm_p6_to_rgba(data: &[u8]) -> Result<RgbaImage> {
+/// Zero-extra-allocation decoder for binary PPM (`P6`) frames from `grim -t ppm -`
+/// and `import ... ppm:-`. Shifts pixel bytes in-place with `copy_within` and transfers
+/// ownership of the buffer directly into `RgbImage::from_raw`.
+pub(crate) fn decode_ppm_p6_to_rgb(mut data: Vec<u8>) -> Result<RgbImage> {
     let mut idx = 0usize;
 
-    let read_token = |data: &[u8], idx: &mut usize| -> Result<String> {
+    let read_token = |buf: &[u8], idx: &mut usize| -> Result<String> {
         loop {
-            while *idx < data.len() && data[*idx].is_ascii_whitespace() {
+            while *idx < buf.len() && buf[*idx].is_ascii_whitespace() {
                 *idx += 1;
             }
-            if *idx < data.len() && data[*idx] == b'#' {
-                while *idx < data.len() && data[*idx] != b'\n' {
+            if *idx < buf.len() && buf[*idx] == b'#' {
+                while *idx < buf.len() && buf[*idx] != b'\n' {
                     *idx += 1;
                 }
             } else {
@@ -385,26 +510,26 @@ pub(crate) fn decode_ppm_p6_to_rgba(data: &[u8]) -> Result<RgbaImage> {
             }
         }
         let start = *idx;
-        while *idx < data.len() && !data[*idx].is_ascii_whitespace() {
+        while *idx < buf.len() && !buf[*idx].is_ascii_whitespace() {
             *idx += 1;
         }
         if start == *idx {
             bail!("Unexpected EOF while parsing PPM header");
         }
-        Ok(String::from_utf8_lossy(&data[start..*idx]).into_owned())
+        Ok(String::from_utf8_lossy(&buf[start..*idx]).into_owned())
     };
 
-    let magic = read_token(data, &mut idx)?;
+    let magic = read_token(&data, &mut idx)?;
     if magic != "P6" {
         bail!("Expected binary PPM `P6`, got `{magic}`");
     }
-    let width: u32 = read_token(data, &mut idx)?
+    let width: u32 = read_token(&data, &mut idx)?
         .parse()
         .context("Invalid PPM width")?;
-    let height: u32 = read_token(data, &mut idx)?
+    let height: u32 = read_token(&data, &mut idx)?
         .parse()
         .context("Invalid PPM height")?;
-    let maxval: u32 = read_token(data, &mut idx)?
+    let maxval: u32 = read_token(&data, &mut idx)?
         .parse()
         .context("Invalid PPM maxval")?;
     if maxval != 255 {
@@ -423,21 +548,23 @@ pub(crate) fn decode_ppm_p6_to_rgba(data: &[u8]) -> Result<RgbaImage> {
     let expected_rgb_bytes = pixel_count
         .checked_mul(3)
         .context("PPM byte length overflow")?;
-    let rgb = data
-        .get(idx..idx + expected_rgb_bytes)
-        .ok_or_else(|| anyhow!("Truncated PPM pixel data"))?;
-
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
-    for chunk in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+    let end = idx
+        .checked_add(expected_rgb_bytes)
+        .context("PPM data end offset overflow")?;
+    if end > data.len() {
+        bail!("Truncated PPM pixel data");
     }
 
-    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow!("Failed to construct RgbaImage"))
+    data.copy_within(idx..end, 0);
+    data.truncate(expected_rgb_bytes);
+
+    RgbImage::from_raw(width, height, data).ok_or_else(|| anyhow!("Failed to construct RgbImage"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UnixListener;
 
     #[test]
     fn validates_window_selectors_and_detects_lua_errors() {
@@ -452,13 +579,38 @@ mod tests {
     }
 
     #[test]
-    fn decodes_ppm_p6_directly_to_rgba() {
+    fn validates_instance_signature_and_grim_scale() {
+        assert!(is_safe_instance_signature("abc123_1700000000"));
+        assert!(!is_safe_instance_signature(""));
+        assert!(!is_safe_instance_signature("../etc"));
+        assert!(!is_safe_instance_signature("a/b"));
+        assert!(!is_safe_instance_signature("a\\b"));
+
+        assert_eq!(format_grim_scale(Some(0.5)), Some("0.5000".to_string()));
+        assert_eq!(format_grim_scale(Some(1.0)), None);
+        assert_eq!(format_grim_scale(Some(0.05)), None);
+        assert_eq!(format_grim_scale(Some(f64::NAN)), None);
+        assert_eq!(format_grim_scale(Some(f64::INFINITY)), None);
+        assert_eq!(format_grim_scale(None), None);
+    }
+
+    #[test]
+    fn decodes_ppm_p6_in_place_to_rgb() {
         let mut ppm = b"P6\n# test comment\n2 1\n255\n".to_vec();
         ppm.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
-        let img = decode_ppm_p6_to_rgba(&ppm).unwrap();
+        let img = decode_ppm_p6_to_rgb(ppm).unwrap();
         assert_eq!(img.dimensions(), (2, 1));
-        assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30, 255]);
-        assert_eq!(img.get_pixel(1, 0).0, [40, 50, 60, 255]);
+        assert_eq!(img.get_pixel(0, 0).0, [10, 20, 30]);
+        assert_eq!(img.get_pixel(1, 0).0, [40, 50, 60]);
+    }
+
+    #[test]
+    fn rejects_truncated_or_overflowing_ppm() {
+        let truncated = b"P6\n2 2\n255\n\x01\x02\x03".to_vec();
+        assert!(decode_ppm_p6_to_rgb(truncated).is_err());
+
+        let huge = b"P6\n4294967295 4294967295\n255\n".to_vec();
+        assert!(decode_ppm_p6_to_rgb(huge).is_err());
     }
 
     #[test]
@@ -488,7 +640,7 @@ mod tests {
             }
         ]"#;
 
-        let windows = parse_windows(sample, Some("0x55563eb219f0")).unwrap();
+        let windows = parse_windows(sample, Some(Some("0x55563eb219f0"))).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].id, "0x55563eb219f0");
         assert_eq!(windows[0].class, "kitty");
@@ -496,6 +648,15 @@ mod tests {
         assert_eq!(windows[0].rect, Rect::new(22, 22, 1876, 1036));
         assert!(windows[0].focused);
         assert_eq!(windows[0].pid, Some(165063));
+
+        // Empty workspace (`activewindow` succeeded with `{}` -> `Some(None)`): NO window is focused,
+        // even when multiple background windows carry `focusHistoryID: 0`.
+        let multi = br#"[
+            { "address": "0x1", "mapped": true, "at": [0,0], "size": [100,100], "workspace": {"name":"1"}, "class": "kitty", "title": "a", "focusHistoryID": 0 },
+            { "address": "0x2", "mapped": true, "at": [0,0], "size": [100,100], "workspace": {"name":"2"}, "class": "kitty", "title": "b", "focusHistoryID": 0 }
+        ]"#;
+        let none_focused = parse_windows(multi, Some(None)).unwrap();
+        assert!(none_focused.iter().all(|w| !w.focused));
     }
 
     #[test]
@@ -508,5 +669,57 @@ mod tests {
 
         let bounds = parse_desktop_bounds(sample).unwrap();
         assert_eq!(bounds, Rect::new(-1920, 0, 3200, 1080));
+
+        // Zero or negative scales defensively fall back to 1.0.
+        let bad_scale = br#"[
+            { "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 0.0, "transform": 0, "disabled": false }
+        ]"#;
+        assert_eq!(
+            parse_desktop_bounds(bad_scale).unwrap(),
+            Rect::new(0, 0, 1920, 1080)
+        );
+    }
+
+    #[tokio::test]
+    async fn caches_lua_dispatch_mode_after_first_syntax_error() {
+        let sock_path =
+            std::env::temp_dir().join(format!("ldm-hypr-lua-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut cmd = String::new();
+                stream.read_to_string(&mut cmd).await.unwrap();
+                let reply = if cmd.starts_with("dispatch focuswindow ") {
+                    "error: 3 [string \"return hl.dispatch(focuswindow ...\"]:1: ')' expected"
+                } else {
+                    "ok"
+                };
+                received.push(cmd);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            received
+        });
+
+        let backend = HyprlandBackend::with_socket_path(Some(sock_path.clone()));
+        backend.focus_window("0xabc").await.unwrap();
+        backend.focus_window("0xdef").await.unwrap();
+
+        let cmds = server.await.unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0], "dispatch focuswindow address:0xabc");
+        assert_eq!(
+            cmds[1],
+            "dispatch hl.dsp.focus({ window = \"address:0xabc\" })"
+        );
+        // Second call went straight to Lua dispatch in 1 RTT!
+        assert_eq!(
+            cmds[2],
+            "dispatch hl.dsp.focus({ window = \"address:0xdef\" })"
+        );
     }
 }

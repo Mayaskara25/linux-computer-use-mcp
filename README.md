@@ -50,7 +50,7 @@ If `/dev/uinput` needs permission, `doctor` prints the exact one-time `udev` rul
   }
 }
 ```
-*(Pass `"--read-only"` in `args` to allow inspection/snapshots while blocking all clicks and keystrokes.)*
+*(Pass `"--read-only"` in `args` to allow inspection/snapshots while blocking all clicks and keystrokes. For agents, also pass `"--allow-workspace", "9"` (or set `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9`) so input is refused unless the focused window is on that workspace.)*
 
 ### Warm UNIX-Socket Daemon Mode (For Bash/CLI-First Agents)
 
@@ -61,6 +61,8 @@ linux-desktop-mcp serve --socket &
 linux-desktop-mcp call desktop_snapshot '{"include_screenshot": false}'
 linux-desktop-mcp call desktop_press '{"element_id": "e1"}'
 ```
+
+`call --image-out /tmp/shot.jpg desktop_snapshot '{"include_screenshot": true}'` saves any returned screenshot to a file so CLI agents can open it; the printed line then includes the path.
 
 ### Chromium / Electron / Qt accessibility
 
@@ -82,6 +84,8 @@ linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus whe
 | `desktop_batch` | Up to 20 `{tool, args}` actions in order (stops at the first error and reports its index), then one observation |
 | `desktop_wait` | Settle delay for UI transitions |
 
+`desktop_batch` waits `step_delay_ms` (default 60, 0-2000) between actions, which helps slow toolkits (GTK dialogs, Electron) register one step before the next.
+
 Every mutating tool (`desktop_press`, `double_click`, `long_press`, `drag`, `scroll`, `type`, `hotkey`, `focus`) and `desktop_batch` accepts `observe` (`none` / `diff` (default) / `full`) and `settle_ms` (default 150, 0-5000) and appends the resulting snapshot to its result, so no separate snapshot call is needed after an action.
 
 ## Quantized Performance ([BENCHMARKS.md](BENCHMARKS.md))
@@ -96,7 +100,7 @@ Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
 
 - No root daemon required: only standard `input` group access to `/dev/uinput`.
 - `--read-only` flag blocks all mutating input and focus tools for safe testing.
-- `--allow-workspace <name>` (repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) refuses input unless the focused window is on an allowed workspace, and `desktop_focus` may only target windows there. Read-only tools are unaffected. Recommended for test runs, e.g. `serve --allow-workspace 9`.
+- `--allow-workspace <name>` (**recommended for agents**; repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) refuses input unless the focused window is on an allowed workspace, and `desktop_focus` may only target windows there. Read-only tools are unaffected. Recommended for test runs, e.g. `serve --allow-workspace 9`.
 - All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
 
 ## Safety & Visibility
@@ -169,8 +173,20 @@ bind = SUPER SHIFT, Escape, exec, linux-desktop-mcp stop
 bindsym $mod+Shift+Escape exec linux-desktop-mcp stop
 ```
 
+## Tested with
+
+Agents: Claude Code and Antigravity (Gemini). Apps, on Hyprland:
+
+- GTK3 and GTK4 apps (nautilus, gnome-text-editor, GTK file dialogs): accessibility tree, element IDs.
+- Firefox: accessibility tree (web forms, values, static text).
+- ONLYOFFICE Desktop Editors: canvas needs vision (screenshots and coordinates); its native GTK file dialogs expose a tree.
+- Logisim-evolution: vision only.
+
+Other compositors and toolkits (Sway, X11, GNOME, KDE, Qt, Electron) are implemented but not tested; see [docs/TESTING.md](docs/TESTING.md) for the test plan and known issues.
+
 ## Project Docs
 
+- **[CHANGELOG.md](CHANGELOG.md)** — Release notes.
 - **[BENCHMARKS.md](BENCHMARKS.md)** — Quantized latency, accuracy, payload, and footprint ledger across phases.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Add a new compositor backend in ~60 lines.
 - **[docs/TESTING.md](docs/TESTING.md)** — Live test plan: app matrix, test cases, results template and a copy-paste agent prompt.

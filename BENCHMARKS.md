@@ -82,3 +82,21 @@ Every phase records objective numbers via `./target/release/linux-desktop-mcp be
 | :--- | ---: | ---: |
 | `linux-desktop-mcp call desktop_list_windows` | `2.66 ms` | **`3.48 ms`** |
 | `linux-desktop-mcp call desktop_snapshot '{"include_screenshot":false}'` | `2.46 ms` | **`2.84 ms`** |
+
+---
+
+## Post-Audit Hardening & Optimization Pass (`113/113` tests, `clippy -D warnings` clean)
+
+Key structural upgrades: end-to-end `RgbImage` + zero-copy in-place `P6` PPM decode, concurrent `a11y`+`capture`, fixed-point bilinear RGB downscaler (`resize_rgb_bilinear`), `Cache.GetItems()` AT-SPI2 fast path + sliding-window BFS, deduplicated `list_windows()`, TTL-cached `desktop_bounds()`, `inotify` 0 Hz idle overlay with **4 thin edge surfaces & 4-side simultaneous emerge/retract animation**, and `observe("diff")` baseline preservation after screenshots.
+
+| Metric | Before (Pre-Audit HEAD) | After (Post-Audit) | Delta / Notes |
+| :--- | ---: | ---: | :--- |
+| Unit tests | `68` passing | **`113` passing** | `+45` tests (`0.17 s`), `0` clippy warnings |
+| `capture_screen` (`1920x1080`, `RgbImage`) | `54.99–64.58 ms` | **`48.66 ms`** (`min 46.18 ms`) | In-place `P6` decode, `-4.7 MB` RSS |
+| `list_windows` (warm) | `0.31–0.34 ms` | **`0.17 ms`** | **`-48%`** |
+| `MCP desktop_snapshot +JPEG 1280px` | `136.07 ms` (Phase 5) / `202.97 ms` (`grim -s`) | **`96.26 ms`** (`min 89.56 ms`, `221.6 KB`) | **`-29%` vs Phase 5**, **`2.1×` faster than `grim -s`** |
+| `MCP desktop_snapshot +JPEG 800px` | `125.97 ms` (Phase 5) | **`72.55 ms`** (`min 64.49 ms`, `98.8 KB`) | **`-42%` vs Phase 5** |
+| `Diff after screenshot` (`observe("diff")`) | Broken (full dump) | **`PASS` (`1.64 ms`)** | Restores 5–10× token savings in vision+a11y loops |
+| `cursor_accuracy` (5 points, Hyprland) | `0.00 px` | **`0.00 px`** | `mean=0.00 px`, `max=0.00 px` |
+| `bench` peak RSS (`VmHWM`) | `31,348 kB` | **`26,664 kB`** | **`-4.7 MB` (`-15%`)** |
+| **Live 4-Edge Overlay Footprint** | `16–133 MB` pinned SHM, `10 Hz` poll | **`6,396 kB` (`6.2 MB`) total RSS, `1` thread, `0 Hz` idle** | `inotify`-driven, 4-side simultaneous emerge/retract |

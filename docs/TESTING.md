@@ -294,16 +294,39 @@ Run each Chromium test twice: once launched normally (relying on
 
 ---
 
-## 7. Known issues (as of 2026-12-07)
+## 7. Known issues (as of 2026-12-09)
 
 Report these anyway when you hit them, but don't count them as new bugs:
 
 - Duplicate GTK4 elements (a toggle nested in a button with the same name and rect).
 - Some controls are unnamed (no `labelled-by` lookup yet), e.g. pavucontrol combos and toggles.
 - The slider value is the position as a % of its range, which can differ from the app's own label (pavucontrol goes to 153%).
-- The first change report after a dialog closes lists the whole window as added.
-- The status/waybar target shows a window ID instead of the app name after `desktop_focus`.
 - The border overlay appears in full-screen screenshots (window screenshots avoid it).
 - `window_id:"all"` coordinates are unreliable on Wayland.
 - Typing assumes a US keyboard layout; use `use_clipboard:true` on other layouts.
 - Untested backends: Sway, X11, GNOME/KDE (window list and focus not implemented there).
+- **GTK popups swallow the first outside click (toolkit behaviour, B9).** While a popup holds
+  the pointer grab (the filename completion list under a GTK file chooser's Name entry, an open
+  menu, a combo popup), the first click anywhere else only dismisses the popup. Pressing *Save*
+  right after typing a name that has completions (for example `round` with `round2.*` on disk)
+  therefore only closes the list; the second press works. Workarounds: press the button twice,
+  or press `Return` in the entry. Reproduced with a plain GTK3 `FileChooserDialog`, so it is
+  not specific to ONLYOFFICE. Typing a name without completions (`p5test.docx`) submits on the first click.
+- **Popup menu items have no usable screen position on GTK3/Wayland.** AT-SPI2 reports their
+  rects relative to the popup surface, and the surface position is not exposed. Combo-box
+  popups are handled (see B8 below); items of ordinary menus (File menu, context menus) may
+  still be reported at the wrong place, so open the menu and use the keyboard (`Down`, `Return`)
+  or a screenshot instead of `element_id`.
+- **GTK4 list rows are reported about 16 px above where they are drawn** (nautilus, 44 px rows).
+  The centre still lands inside the row, so clicks work, but don't rely on pixel-exact rects there.
+- **Logisim-evolution rejects file names with anything but letters, digits, `.` and `_`.**
+  `half-adder.circ` raises a modal error; use `half_adder.circ`.
+
+### Round-2 bugs B7-B9 (fixed or explained, 2026-12-09)
+
+| Bug | Outcome |
+|---|---|
+| B7: off-viewport rows listed at stale positions (nautilus scrolled to the bottom) | **Fixed.** Rows are clipped against the nearest scroll container (`scroll pane`, `viewport`, `list`, `tree table`, `table`, `tree`) and the window: an element with under 30% of its area or under 4 px of height inside the clip is dropped; kept elements keep their real rect. Also fixed a second cause: GTK4 leaves recycled, unbound row widgets in the AT-SPI cache (53 cached rows for a list of 19), which showed up as phantom `row "0 bytes"` entries; cached children beyond the parent's `child_count` are now discarded. Live check: scrolled to `file-60`, `file-42` (above the viewport) is no longer listed, and `desktop_press` on a listed row selected it (`*` and the check mark). |
+| B8: GTK3 combo popup item click dismisses the popup | **Fixed for combo boxes.** The popup's items are reported relative to the popup surface (for example `@1041,249` while the popup is really at y 804), so the click landed on the dialog header and dismissed the popup. `desktop_press` on a `menu item` that is a child of a combo box now selects it with the keyboard (`Home`, `Down` x n, `Return`), n counted from the live AT-SPI2 child list (enabled, visible items before it). Checked live on a GTK3 combo in a window and in a GTK3 Save dialog. |
+| B9: Save button needs a second click | **GTK behaviour, documented above.** The first click is consumed by the filename completion popup. |
+

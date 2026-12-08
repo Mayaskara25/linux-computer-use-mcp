@@ -1,6 +1,6 @@
 # Maintainer: mayaskara <https://github.com/Mayaskara25>
 pkgname=linux-desktop-mcp
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Computer-use MCP server for Linux/Wayland (AT-SPI2 accessibility trees + /dev/uinput input)"
 arch=('x86_64')
@@ -14,11 +14,13 @@ optdepends=(
   'xclip: clipboard on X11'
   'wmctrl: X11 window enumeration'
   'xdotool: X11 window focus'
-  'scrot: X11 screenshots'
+  'imagemagick: fast X11 screenshots via import'
+  'scrot: X11 screenshots fallback'
+  'libnotify: overlay fallback notifications via notify-send'
 )
 install=$pkgname.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('78b6a96eba12458c3bf7c6e3602f9ed5f7128d1ae3508b0f41f79644f018ccd7')
+sha256sums=('SKIP') # TODO: set after tagging v0.2.0
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -36,6 +38,7 @@ build() {
 check() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
   cargo test --frozen
 }
 
