@@ -51,7 +51,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 14 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 15 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -252,6 +252,25 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "desktop_zoom",
+            "description": "Zoom into a screen/screenshot region at native or 2x/3x scale. Keeps last screenshot coord_space.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "coord_space": coord_space(),
+                    "scale": { "type": "integer", "enum": [1, 2, 3], "description": "Nearest-neighbour scale (default 1)." },
+                    "max_width": { "type": "integer", "description": "Downscale cap px (default 0 native)." },
+                    "format": { "type": "string", "enum": ["jpeg", "png"] },
+                    "quality": { "type": "integer" }
+                },
+                "required": ["x", "y", "width", "height"]
+            }
+        },
+        {
             "name": "desktop_wait",
             "description": "Sleep ms milliseconds.",
             "inputSchema": {
@@ -271,8 +290,8 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
-    /// Hard ceiling after the Phase 6 additions (name targets, `desktop_wait_for`, `expect`).
-    const BYTES_BUDGET: usize = 9800;
+    /// Hard ceiling after the Phase 6 + 0.2.1 additions (name targets, wait_for, expect, zoom).
+    const BYTES_BUDGET: usize = 10600;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -283,7 +302,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -293,9 +312,14 @@ mod tests {
             };
             assert!(d.len() <= max, "{} description too long: {d}", t["name"]);
         }
-        // Name targets, wait_for and expect add schema; keep growth bounded (budget ~2.4k tokens).
+        // Keep tools/list compact as new tools are added.
         assert!(bytes < BYTES_BUDGET, "{bytes}");
-        for name in ["desktop_batch", "desktop_get_text", "desktop_wait_for"] {
+        for name in [
+            "desktop_batch",
+            "desktop_get_text",
+            "desktop_wait_for",
+            "desktop_zoom",
+        ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }
         let press = tools.iter().find(|t| t["name"] == "desktop_press").unwrap();

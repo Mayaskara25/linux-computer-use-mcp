@@ -880,6 +880,7 @@ impl McpServer {
             "desktop_wait_for" => self.tool_wait_for(args).await,
             "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
             "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
+            "desktop_zoom" => self.tool_zoom(args).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_wait" => self.tool_wait(args).await,
             "desktop_focus" => self.tool_focus(args, prefetched_windows.as_deref()).await,
@@ -1580,6 +1581,127 @@ impl McpServer {
         Ok(content)
     }
 
+    async fn desktop_bounds_cached(&mut self) -> Result<Rect> {
+        let stale = self
+            .bounds_updated_at
+            .is_none_or(|t| t.elapsed() >= BOUNDS_CACHE_TTL);
+        if self.cached_bounds.is_none() || stale {
+            let new_bounds = self.backend.desktop_bounds().await?;
+            if self.cached_bounds.is_some_and(|old| old != new_bounds) {
+                self.uinput = None;
+            }
+            self.cached_bounds = Some(new_bounds);
+            self.bounds_updated_at = Some(Instant::now());
+        }
+        Ok(self.cached_bounds.expect("cached_bounds populated above"))
+    }
+
+    async fn tool_zoom(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let x = args
+            .get("x")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing required integer `x`"))?;
+        let y = args
+            .get("y")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing required integer `y`"))?;
+        let width = args
+            .get("width")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing required integer `width`"))?;
+        let height = args
+            .get("height")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing required integer `height`"))?;
+        let coord_space = args.get("coord_space").and_then(Value::as_str);
+        let scale = match args.get("scale") {
+            None | Some(Value::Null) => 1u32,
+            Some(v) => match v.as_u64() {
+                Some(s @ 1..=3) => s as u32,
+                _ => bail!("Invalid `scale` {v} (must be 1, 2, or 3)"),
+            },
+        };
+        let max_width = args
+            .get("max_width")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(3840) as u32)
+            .unwrap_or(0);
+        let format = args
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("jpeg")
+            .to_ascii_lowercase();
+        if !matches!(format.as_str(), "jpeg" | "png") {
+            bail!("Invalid format `{format}` (use \"jpeg\" or \"png\")");
+        }
+        let quality = args
+            .get("quality")
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(30, 95) as u8)
+            .unwrap_or(DEFAULT_JPEG_QUALITY);
+
+        let bounds = self.desktop_bounds_cached().await?;
+        let rect = resolve_region_rect(
+            x,
+            y,
+            width,
+            height,
+            coord_space,
+            bounds,
+            self.last_shot.as_ref(),
+        )?;
+
+        let img = self.backend.capture_screen(Some(rect)).await?;
+        let (orig_w, orig_h) = img.dimensions();
+        if orig_w == 0 || orig_h == 0 {
+            bail!("Captured zoom image is empty ({orig_w}x{orig_h})");
+        }
+        let use_png = format == "png";
+        let (b64, mime, out_w, out_h) =
+            tokio::task::spawn_blocking(move || -> Result<(String, &'static str, u32, u32)> {
+                let mut img = if scale > 1 {
+                    upscale_rgb_nearest(&img, scale)
+                } else {
+                    img
+                };
+                let (cur_w, cur_h) = img.dimensions();
+                // Protect against huge upscaled allocations while keeping native resolution up to 3840 px.
+                let cap = if max_width > 0 { max_width } else { 3840 };
+                let (dst_w, dst_h) = resized_dims(cur_w, cur_h, cap);
+                if (dst_w, dst_h) != (cur_w, cur_h) {
+                    img = resize_rgb_bilinear(&img, dst_w, dst_h);
+                }
+                let (out_w, out_h) = img.dimensions();
+                let (bytes, mime) = if use_png {
+                    (encode_rgb_png(&img)?, "image/png")
+                } else {
+                    (encode_rgb_jpeg(&img, quality)?, "image/jpeg")
+                };
+                Ok((BASE64.encode(&bytes), mime, out_w, out_h))
+            })
+            .await
+            .context("Zoom encode task panicked")??;
+
+        let x1 = i64::from(rect.x) + i64::from(rect.width);
+        let y1 = i64::from(rect.y) + i64::from(rect.height);
+        let header = format!(
+            "Zoom: screen={},{} {}x{} (x={}..{}, y={}..{}) | image={orig_w}x{orig_h} scale={scale}x -> {out_w}x{out_h} ({mime}, {:.1} KB b64)\nNote: desktop_zoom does not replace the stored screenshot coord_space.",
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            rect.x,
+            x1,
+            rect.y,
+            y1,
+            (b64.len() as f64) / 1024.0
+        );
+        Ok(vec![
+            json!({ "type": "text", "text": header }),
+            json!({ "type": "image", "data": b64, "mimeType": mime }),
+        ])
+    }
+
     async fn tool_press(
         &mut self,
         args: &Value,
@@ -2093,6 +2215,128 @@ fn sampled_frame_hash(img: &RgbImage) -> u64 {
     h
 }
 
+/// Resolve a `(x, y, width, height)` region in `"screen"` or `"screenshot"` space and clamp it
+/// to `bounds`. Returns an error if the region is empty, invalid, or disjoint from `bounds`.
+fn resolve_region_rect(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    coord_space: Option<&str>,
+    bounds: Rect,
+    last_shot: Option<&ShotTransform>,
+) -> Result<Rect> {
+    if width <= 0 || height <= 0 {
+        bail!("Region `width` and `height` must be positive integers");
+    }
+    let (rx0, ry0, rx1, ry1) = match coord_space {
+        None | Some("screen") => {
+            let x1 = x
+                .checked_add(width)
+                .ok_or_else(|| anyhow!("Region `x + width` overflows i64"))?;
+            let y1 = y
+                .checked_add(height)
+                .ok_or_else(|| anyhow!("Region `y + height` overflows i64"))?;
+            (x, y, x1, y1)
+        }
+        Some("screenshot") => {
+            let shot = last_shot.ok_or_else(|| {
+                anyhow!(
+                    "coord_space=\"screenshot\" requires a prior `desktop_snapshot` with include_screenshot=true"
+                )
+            })?;
+            let sx0 = x.max(0);
+            let sy0 = y.max(0);
+            let sx1 = x.saturating_add(width).min(i64::from(shot.img_w));
+            let sy1 = y.saturating_add(height).min(i64::from(shot.img_h));
+            if sx1 <= sx0 || sy1 <= sy0 {
+                bail!(
+                    "Region ({x},{y} {width}x{height}) is outside last screenshot bounds ({}x{})",
+                    shot.img_w,
+                    shot.img_h
+                );
+            }
+            let (lx0, ly0) = shot.to_screen(sx0, sy0);
+            let (lx1, ly1) = shot.to_screen(sx1, sy1);
+            let lw = (i64::from(lx1) - i64::from(lx0)).max(1);
+            let lh = (i64::from(ly1) - i64::from(ly0)).max(1);
+            (
+                i64::from(lx0),
+                i64::from(ly0),
+                i64::from(lx0) + lw,
+                i64::from(ly0) + lh,
+            )
+        }
+        Some(other) => {
+            bail!("Invalid coord_space `{other}` (use \"screen\" or \"screenshot\")")
+        }
+    };
+
+    let bx0 = i64::from(bounds.x);
+    let by0 = i64::from(bounds.y);
+    let bx1 = bx0 + i64::from(bounds.width);
+    let by1 = by0 + i64::from(bounds.height);
+
+    let cx0 = rx0.max(bx0);
+    let cy0 = ry0.max(by0);
+    let cx1 = rx1.min(bx1);
+    let cy1 = ry1.min(by1);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        bail!(
+            "Region ({rx0},{ry0} {}x{}) is outside desktop bounds ({},{} {}x{})",
+            rx1 - rx0,
+            ry1 - ry0,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height
+        );
+    }
+    let cx = i32::try_from(cx0).context("Clamped region `x` out of i32 range")?;
+    let cy = i32::try_from(cy0).context("Clamped region `y` out of i32 range")?;
+    let cw = u32::try_from(cx1 - cx0).context("Clamped region `width` out of u32 range")?;
+    let ch = u32::try_from(cy1 - cy0).context("Clamped region `height` out of u32 range")?;
+    Ok(Rect::new(cx, cy, cw, ch))
+}
+
+/// Fast integer nearest-neighbour upscaler (`scale` in 2..=3) for tiny UI detail.
+fn upscale_rgb_nearest(src: &RgbImage, scale: u32) -> RgbImage {
+    let (sw, sh) = src.dimensions();
+    if scale <= 1 || sw == 0 || sh == 0 {
+        return src.clone();
+    }
+    let scale_u = scale as usize;
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let dw_u = sw_u * scale_u;
+    let dh_u = sh_u * scale_u;
+    let src_raw = src.as_raw();
+    let src_stride = sw_u * 3;
+    let dst_stride = dw_u * 3;
+    let mut dst_raw = vec![0u8; dst_stride * dh_u];
+
+    for sy in 0..sh_u {
+        let srow = &src_raw[sy * src_stride..(sy + 1) * src_stride];
+        let first_dy = sy * scale_u;
+        let first_row = &mut dst_raw[first_dy * dst_stride..(first_dy + 1) * dst_stride];
+        for sx in 0..sw_u {
+            let px = &srow[sx * 3..sx * 3 + 3];
+            let base = sx * scale_u * 3;
+            for rep in 0..scale_u {
+                first_row[base + rep * 3..base + (rep + 1) * 3].copy_from_slice(px);
+            }
+        }
+        let (src_rows, rest) = dst_raw.split_at_mut((first_dy + 1) * dst_stride);
+        let template = &src_rows[first_dy * dst_stride..(first_dy + 1) * dst_stride];
+        for rep in 1..scale_u {
+            let start = (rep - 1) * dst_stride;
+            rest[start..start + dst_stride].copy_from_slice(template);
+        }
+    }
+
+    RgbImage::from_raw(sw * scale, sh * scale, dst_raw).expect("exact upscaled RGB buffer")
+}
+
 /// Fast fixed-point (8-bit fractional) bilinear downscaler for 3-channel `RgbImage`.
 /// Avoids generic per-pixel floating-point kernel overhead (~3-5 ms for 1920x1080 -> 1280x720)
 /// while keeping small UI text and icons crisp.
@@ -2320,7 +2564,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
 
         let wins = srv
             .handle_request(json!({
@@ -3431,5 +3675,182 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("4. desktop_wait"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn desktop_zoom_crops_clamps_scales_and_maps_screenshot_space() {
+        use std::sync::{Arc, Mutex};
+
+        struct ZoomBackend {
+            screen: RgbImage,
+            last_rect: Arc<Mutex<Option<Option<Rect>>>>,
+        }
+
+        #[async_trait]
+        impl CompositorBackend for ZoomBackend {
+            fn name(&self) -> &'static str {
+                "zoom-fake"
+            }
+            async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+                Ok(vec![win("0x1", "app", "1", true)])
+            }
+            async fn focus_window(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage> {
+                *self.last_rect.lock().unwrap() = Some(region);
+                let r = region
+                    .unwrap_or_else(|| Rect::new(0, 0, self.screen.width(), self.screen.height()));
+                let mut out = RgbImage::new(r.width, r.height);
+                for dy in 0..r.height {
+                    for dx in 0..r.width {
+                        let px = self.screen.get_pixel((r.x as u32) + dx, (r.y as u32) + dy);
+                        out.put_pixel(dx, dy, *px);
+                    }
+                }
+                Ok(out)
+            }
+            async fn desktop_bounds(&self) -> Result<Rect> {
+                Ok(Rect::new(0, 0, self.screen.width(), self.screen.height()))
+            }
+        }
+
+        let mut screen = RgbImage::new(200, 100);
+        for y in 0..100u32 {
+            for x in 0..200u32 {
+                screen.put_pixel(x, y, image::Rgb([x as u8, y as u8, 42]));
+            }
+        }
+        let last_rect = Arc::new(Mutex::new(None));
+        // Read-only + workspace guard + locked session: desktop_zoom must still work.
+        let mut srv = McpServer::with_backend(
+            Box::new(ZoomBackend {
+                screen,
+                last_rect: last_rect.clone(),
+            }),
+            true,
+        );
+        srv.set_allowed_workspaces(vec!["9".into()]);
+        srv.set_lock_guard(SessionLockGuard::with_probe(
+            Arc::new(crate::session_lock::StaticLockProbe(
+                crate::session_lock::LockState::Locked,
+            )),
+            Duration::ZERO,
+        ));
+
+        // 1. Native PNG crop in screen coordinates.
+        let r = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": 10, "y": 20, "width": 30, "height": 15, "format": "png" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(
+            *last_rect.lock().unwrap(),
+            Some(Some(Rect::new(10, 20, 30, 15)))
+        );
+        assert!(
+            text_of(&r).contains("screen=10,20 30x15"),
+            "{}",
+            text_of(&r)
+        );
+        assert_eq!(r["content"][1]["mimeType"], "image/png");
+        let raw = BASE64
+            .decode(r["content"][1]["data"].as_str().unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&raw).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (30, 15));
+        assert_eq!(decoded.get_pixel(0, 0).0, [10, 20, 42]);
+        assert_eq!(decoded.get_pixel(29, 14).0, [39, 34, 42]);
+
+        // 2. Clamping to desktop bounds (both negative origin and past far edge).
+        let r = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": -10, "y": 80, "width": 50, "height": 50, "format": "png" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(
+            *last_rect.lock().unwrap(),
+            Some(Some(Rect::new(0, 80, 40, 20)))
+        );
+
+        // 3. Nearest-neighbour upscale x3.
+        let r = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": 5, "y": 6, "width": 4, "height": 3, "scale": 3, "format": "png" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        let raw = BASE64
+            .decode(r["content"][1]["data"].as_str().unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&raw).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (12, 9));
+        for dy in 0..3u32 {
+            for dx in 0..3u32 {
+                assert_eq!(decoded.get_pixel(dx, dy).0, [5, 6, 42]);
+                assert_eq!(decoded.get_pixel(9 + dx, 6 + dy).0, [8, 8, 42]);
+            }
+        }
+
+        // 4. max_width downscales the scaled output.
+        let r = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": 0, "y": 0, "width": 80, "height": 40, "scale": 2, "max_width": 100, "format": "png" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        let raw = BASE64
+            .decode(r["content"][1]["data"].as_str().unwrap())
+            .unwrap();
+        let decoded = image::load_from_memory(&raw).unwrap().to_rgb8();
+        assert_eq!(decoded.dimensions(), (100, 50));
+
+        // 5. Screenshot coordinate mapping: error before snapshot, mapped after, and keeps last_shot.
+        let err = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": 10, "y": 5, "width": 20, "height": 10, "coord_space": "screenshot" }),
+        )
+        .await;
+        assert_eq!(err["isError"], true);
+        assert!(
+            text_of(&err).contains("desktop_snapshot"),
+            "{}",
+            text_of(&err)
+        );
+
+        let shot = shot_transform(Rect::new(20, 10, 160, 80), 80, 40);
+        srv.last_shot = Some(shot);
+        let r = call(
+            &mut srv,
+            "desktop_zoom",
+            json!({ "x": 10, "y": 5, "width": 20, "height": 10, "coord_space": "screenshot", "format": "png" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(
+            *last_rect.lock().unwrap(),
+            Some(Some(Rect::new(40, 20, 40, 20)))
+        );
+        // Zoom must not overwrite last_shot.
+        assert_eq!(srv.last_shot, Some(shot));
+
+        // 6. Invalid / empty / out-of-bounds inputs fail cleanly.
+        for bad in [
+            json!({ "x": 0, "y": 0, "width": 0, "height": 10 }),
+            json!({ "x": 0, "y": 0, "width": 10, "height": -1 }),
+            json!({ "x": 300, "y": 0, "width": 10, "height": 10 }),
+            json!({ "x": 0, "y": 0, "width": 10, "height": 10, "scale": 4 }),
+            json!({ "x": 0, "y": 0, "width": 10, "height": 10, "coord_space": "bogus" }),
+        ] {
+            let r = call(&mut srv, "desktop_zoom", bad).await;
+            assert_eq!(r["isError"], true, "{r}");
+        }
     }
 }
