@@ -1870,6 +1870,13 @@ impl McpServer {
         let el = self.elements.get(id).ok_or_else(|| {
             anyhow!("Unknown or stale element_id `{id}` (run `desktop_snapshot` first)")
         })?;
+        if is_secret_role(&el.role) {
+            // Never read password field contents, even if the toolkit exposes them unmasked.
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!("name: {}\n(password field: contents are not read)", el.name),
+            })]);
+        }
         let (bus, path) = (el.bus.clone(), el.path.clone());
         let a11y = self.ensure_a11y().await?;
         let text = match a11y.element_text(&bus, &path, max_chars).await {
@@ -1897,6 +1904,11 @@ impl McpServer {
             "text": format!("Waited {ms}ms")
         })])
     }
+}
+
+/// Roles whose text content must never be read back (password fields).
+fn is_secret_role(role: &str) -> bool {
+    role == "password text"
 }
 
 /// Send a single JSON-RPC tool call to a running `serve --socket` daemon.
@@ -2925,6 +2937,23 @@ mod tests {
         let r = call(&mut srv, "desktop_get_text", json!({ "element_id": "e7" })).await;
         assert_eq!(r["isError"], true);
         assert!(text_of(&r).contains("stale"));
+    }
+
+    #[tokio::test]
+    async fn get_text_never_reads_password_fields() {
+        let mut srv = McpServer::with_backend(Box::new(DummyBackend), true);
+        let mut pwd = mk("password text", "Password", "/p");
+        pwd.id = "e1".into();
+        srv.elements = ElementMap::from_elements(vec![pwd]);
+        // Returns before any AT-SPI2 read, so this works without a live bus.
+        let r = call(&mut srv, "desktop_get_text", json!({ "element_id": "e1" })).await;
+        assert_ne!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(
+            t.contains("contents are not read") && t.contains("Password"),
+            "{t}"
+        );
+        assert!(is_secret_role("password text") && !is_secret_role("entry"));
     }
 
     fn mk(role: &str, name: &str, path: &str) -> crate::a11y::element_map::UiElement {

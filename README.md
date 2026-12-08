@@ -115,10 +115,12 @@ Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
 
 ## Security & Safety
 
-- No root daemon required: only standard `input` group access to `/dev/uinput`.
+- No root daemon required: `/dev/uinput` access comes from a `uaccess` udev rule (only the user logged in at the seat), not the `input` group.
+- Password fields are never read back: snapshots show no value, and `desktop_get_text` refuses their contents.
 - `--read-only` flag blocks all mutating input and focus tools for safe testing.
 - `--allow-workspace <name>` (**recommended for agents**; repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) refuses input unless the focused window is on an allowed workspace, and `desktop_focus` may only target windows there. Read-only tools are unaffected. Recommended for test runs, e.g. `serve --allow-workspace 9`.
 - All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
+- Found a vulnerability? Please report it privately; see [SECURITY.md](SECURITY.md).
 
 ## Safety & Visibility
 
