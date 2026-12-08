@@ -91,6 +91,7 @@ linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus whe
 | :--- | :--- |
 | `desktop_snapshot` | Compact element list with stable IDs (`e17 btn Save`, `e18 in "Search" =hello *`, `e19 chk Wrap ✓ !dis`). IDs survive UI changes within a window. `mode`: `auto` (default; diffs after the first full snapshot) / `full` / `diff`; `root`, `filter {role,name}`, `interactive_only`, `denoise`, `scope: "window"` (open modal dialogs are scoped to by default); `max_tokens` (default 1500, priority-ordered), `max_elements`; `coords` (`@x,y,wxh`, implied by `include_screenshot`), `text_format: "verbose"` for the legacy format; optional Set-of-Mark screenshot (`max_width`, `format`: `jpeg`/`png`, `quality`) |
 | `desktop_zoom` | Full-resolution crop of a screen or screenshot region (`x`, `y`, `width`, `height`, optional `coord_space`, nearest-neighbour `scale`: `1`/`2`/`3`, `max_width`, `format`, `quality`); read-only and preserves the stored screenshot `coord_space` |
+| `desktop_ocr` | OCR visible text via optional `tesseract` CLI (`window_id`, `region`, `coord_space`, `min_conf` default 60, `max_tokens`); defaults to the focused window and returns compact `o1 "File" @x,y wxh` lines in screen coordinates (read-only; reads whatever is visible on screen) |
 | `desktop_get_text` | Full name, Text-interface content and Value of `element_id` or a name `target` (`max_chars`, default 2000); snapshot names are cut to 40 chars |
 | `desktop_list_windows` / `desktop_focus` | Window enumeration and focus control |
 | `desktop_press` / `desktop_double_click` / `desktop_long_press` | Click by `element_id`, name `target` or `(x, y)` with `left`/`right`/`middle` |
@@ -105,6 +106,8 @@ linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus whe
 `desktop_batch` waits `step_delay_ms` (default 60, 0-2000) between actions, which helps slow toolkits (GTK dialogs, Electron) register one step before the next.
 
 Every mutating tool (`desktop_press`, `double_click`, `long_press`, `drag`, `scroll`, `type`, `hotkey`, `focus`) and `desktop_batch` accepts `observe` (`none` / `diff` (default) / `full`) and `settle_ms` (default 150, 0-5000) and appends the resulting snapshot to its result, so no separate snapshot call is needed after an action.
+
+**Vision fallback.** For apps that expose no useful AT-SPI2 tree (canvas apps such as ONLYOFFICE, Java/Swing apps such as Logisim-evolution, or games), combine `desktop_snapshot` (`include_screenshot: true`) with `desktop_zoom` (full-resolution or `2x`/`3x` nearest-neighbour crop without replacing the screenshot `coord_space`) and `desktop_ocr` (optional `tesseract` + `eng` language data; `sudo pacman -S tesseract tesseract-data-eng` on Arch). Note that `desktop_ocr` reads whatever text is visibly rendered on screen (unlike AT-SPI2 snapshots, it cannot distinguish unmasked password fields).
 
 ## Quantized Performance ([BENCHMARKS.md](BENCHMARKS.md))
 

@@ -410,7 +410,8 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_list_windows"
         | "desktop_get_text"
         | "desktop_wait_for"
-        | "desktop_zoom" => Some(Activity::Observing),
+        | "desktop_zoom"
+        | "desktop_ocr" => Some(Activity::Observing),
         "desktop_batch" => {
             let mut result = None;
             for a in args

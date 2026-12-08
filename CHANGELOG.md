@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 - `desktop_zoom` (read-only): full-resolution crop of a screen or screenshot region with optional `2x`/`3x` nearest-neighbour upscaling and `max_width` cap; preserves the stored `coord_space:"screenshot"` transform.
+- `desktop_ocr` (read-only, optional `tesseract` CLI): OCR visible text in the focused window, a named window, or a region (`--psm 11 tsv`, confidence filter default 60, private `0600` temp image), returning compact screen-coordinate lines (`o1 "File" @x,y wxh`). `doctor` reports `tesseract` as an optional check.
 
 ### Security
 - Lock-screen guard: all mutating input and focus tools (including each step of `desktop_batch`) are refused while the session is locked (detected via logind `LockedHint` with `/proc` screen-locker detection for `hyprlock`/`swaylock`/`gtklock`/`waylock`). Read-only tools stay allowed; `doctor` reports the session lock state.

@@ -29,7 +29,7 @@ use crate::input::clipboard;
 use crate::input::uinput::{UinputDriver, is_direct_typeable, parse_key_with_shift};
 use crate::session_lock::SessionLockGuard;
 use crate::types::{Rect, WindowInfo};
-use crate::vision::som;
+use crate::vision::{ocr, som};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_MAX_WIDTH: u32 = 1280;
@@ -451,6 +451,9 @@ pub struct McpServer {
     /// Test seam: maps returned by successive fresh walks (the last one repeats).
     #[cfg(test)]
     fake_walks: std::collections::VecDeque<ElementMap>,
+    /// Test seam: raw tesseract TSV returned instead of spawning `tesseract`.
+    #[cfg(test)]
+    fake_ocr_tsv: Option<String>,
 }
 
 impl McpServer {
@@ -498,6 +501,8 @@ impl McpServer {
             ),
             #[cfg(test)]
             fake_walks: Default::default(),
+            #[cfg(test)]
+            fake_ocr_tsv: None,
         }
     }
 
@@ -776,12 +781,12 @@ impl McpServer {
         }
 
         // Fetch open windows at most ONCE per tool call when needed for activity label,
-        // workspace guard, `desktop_list_windows`, `desktop_snapshot`, or `desktop_type`.
+        // workspace guard, `desktop_list_windows`, `desktop_snapshot`, `desktop_ocr`, or `desktop_type`.
         let need_windows = self.activity.publishing()
             || !self.allowed_workspaces.is_empty()
             || matches!(
                 name,
-                "desktop_list_windows" | "desktop_snapshot" | "desktop_type"
+                "desktop_list_windows" | "desktop_snapshot" | "desktop_ocr" | "desktop_type"
             );
         let prefetched_windows = if need_windows {
             self.backend.list_windows().await.ok()
@@ -881,6 +886,7 @@ impl McpServer {
             "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
             "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
             "desktop_zoom" => self.tool_zoom(args).await,
+            "desktop_ocr" => self.tool_ocr(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_wait" => self.tool_wait(args).await,
             "desktop_focus" => self.tool_focus(args, prefetched_windows.as_deref()).await,
@@ -1700,6 +1706,135 @@ impl McpServer {
             json!({ "type": "text", "text": header }),
             json!({ "type": "image", "data": b64, "mimeType": mime }),
         ])
+    }
+
+    async fn tool_ocr(
+        &mut self,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+    ) -> Result<Vec<Value>> {
+        let min_conf = match args.get("min_conf") {
+            None | Some(Value::Null) => ocr::DEFAULT_MIN_CONF,
+            Some(v) => {
+                let c = v
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("`min_conf` must be a number in 0..=100"))?;
+                if !c.is_finite() || !(0.0..=100.0).contains(&c) {
+                    bail!("Invalid `min_conf` {c} (must be between 0 and 100)");
+                }
+                c as f32
+            }
+        };
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_MAX_TOKENS, |v| v.min(100_000) as usize);
+
+        let bounds = self.desktop_bounds_cached().await?;
+        let (capture_rect, target_desc) =
+            if let Some(region_val) = args.get("region").filter(|v| !v.is_null()) {
+                let obj = region_val
+                    .as_object()
+                    .ok_or_else(|| anyhow!("`region` must be an object {{x, y, width, height}}"))?;
+                let x = obj
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("Missing integer `region.x`"))?;
+                let y = obj
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("Missing integer `region.y`"))?;
+                let width = obj
+                    .get("width")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("Missing integer `region.width`"))?;
+                let height = obj
+                    .get("height")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("Missing integer `region.height`"))?;
+                let coord_space = args.get("coord_space").and_then(Value::as_str);
+                let rect = resolve_region_rect(
+                    x,
+                    y,
+                    width,
+                    height,
+                    coord_space,
+                    bounds,
+                    self.last_shot.as_ref(),
+                )?;
+                (rect, "region".to_string())
+            } else {
+                let windows = match prefetched_windows {
+                    Some(ws) => ws,
+                    None => self.backend.list_windows().await?,
+                };
+                let window_arg = args.get("window_id").and_then(Value::as_str);
+                let target_window = pick_window(&windows, window_arg)?;
+                match target_window {
+                    Some(w) => {
+                        let rect = w.rect.intersect(bounds).ok_or_else(|| {
+                            anyhow!(
+                                "Window {} ({},{} {}x{}) is outside desktop bounds ({},{} {}x{})",
+                                w.class,
+                                w.rect.x,
+                                w.rect.y,
+                                w.rect.width,
+                                w.rect.height,
+                                bounds.x,
+                                bounds.y,
+                                bounds.width,
+                                bounds.height
+                            )
+                        })?;
+                        (rect, format!("[{}] {}", w.class, w.title))
+                    }
+                    None => (bounds, "full screen".to_string()),
+                }
+            };
+
+        let t0 = Instant::now();
+        let img = self.backend.capture_screen(Some(capture_rect)).await?;
+        let (img_w, img_h) = img.dimensions();
+        if img_w == 0 || img_h == 0 {
+            bail!("Captured OCR image is empty ({img_w}x{img_h})");
+        }
+        let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ocr = Instant::now();
+        #[cfg(test)]
+        let tsv = if let Some(fake) = &self.fake_ocr_tsv {
+            fake.clone()
+        } else {
+            ocr::run_tesseract_tsv(&img).await?
+        };
+        #[cfg(not(test))]
+        let tsv = ocr::run_tesseract_tsv(&img).await?;
+        let ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
+
+        let parsed = ocr::parse_tsv(&tsv, min_conf);
+        let mapped = ocr::map_lines_to_screen(&parsed, capture_rect, img_w, img_h);
+        let (formatted, omitted) = ocr::format_ocr_lines(&mapped, max_tokens);
+
+        let mut body = format!(
+            "OCR: {target_desc} | screen={},{} {}x{} | lines={} min_conf={min_conf:.0} capture={capture_ms:.1}ms ocr={ocr_ms:.1}ms (coords are screen px)\n\n",
+            capture_rect.x,
+            capture_rect.y,
+            capture_rect.width,
+            capture_rect.height,
+            mapped.len(),
+        );
+        if formatted.is_empty() {
+            let _ = writeln!(body, "(no text recognized above min_conf={min_conf:.0})");
+        } else {
+            body.push_str(&formatted);
+            if omitted > 0 {
+                let _ = writeln!(
+                    body,
+                    "… {omitted} more (raise max_tokens or pass a smaller region)"
+                );
+            }
+        }
+        Ok(vec![json!({ "type": "text", "text": body })])
     }
 
     async fn tool_press(
@@ -2564,7 +2699,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
 
         let wins = srv
             .handle_request(json!({
@@ -3852,5 +3987,103 @@ mod tests {
             let r = call(&mut srv, "desktop_zoom", bad).await;
             assert_eq!(r["isError"], true, "{r}");
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_ocr_defaults_to_focused_window_maps_coords_and_allows_read_only() {
+        use std::sync::{Arc, Mutex};
+
+        struct OcrBackend {
+            windows: Vec<WindowInfo>,
+            last_rect: Arc<Mutex<Option<Option<Rect>>>>,
+        }
+
+        #[async_trait]
+        impl CompositorBackend for OcrBackend {
+            fn name(&self) -> &'static str {
+                "ocr-fake"
+            }
+            async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+                Ok(self.windows.clone())
+            }
+            async fn focus_window(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage> {
+                *self.last_rect.lock().unwrap() = Some(region);
+                let r = region.unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
+                Ok(RgbImage::new(r.width, r.height))
+            }
+            async fn desktop_bounds(&self) -> Result<Rect> {
+                Ok(Rect::new(0, 0, 1920, 1080))
+            }
+        }
+
+        let mut focused = win("0x1", "logisim", "1", true);
+        focused.rect = Rect::new(100, 30, 800, 600);
+        let last_rect = Arc::new(Mutex::new(None));
+        let mut srv = McpServer::with_backend(
+            Box::new(OcrBackend {
+                windows: vec![focused],
+                last_rect: last_rect.clone(),
+            }),
+            true,
+        );
+        srv.set_allowed_workspaces(vec!["9".into()]);
+        srv.set_lock_guard(SessionLockGuard::with_probe(
+            Arc::new(crate::session_lock::StaticLockProbe(
+                crate::session_lock::LockState::Locked,
+            )),
+            Duration::ZERO,
+        ));
+        srv.fake_ocr_tsv = Some(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+             5\t1\t1\t1\t1\t1\t20\t10\t38\t16\t92.0\tFile\n\
+             5\t1\t2\t1\t1\t1\t50\t80\t40\t16\t45.0\tLowConf\n"
+                .to_string(),
+        );
+
+        // 1. Default captures the focused window rect (not full screen) and maps to screen coords.
+        let r = call(&mut srv, "desktop_ocr", json!({})).await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(
+            *last_rect.lock().unwrap(),
+            Some(Some(Rect::new(100, 30, 800, 600)))
+        );
+        let t = text_of(&r);
+        assert!(t.contains("screen=100,30 800x600"), "{t}");
+        assert!(t.contains("o1 \"File\" @120,40 38x16"), "{t}");
+        assert!(!t.contains("LowConf"), "{t}");
+
+        // 2. Lowering min_conf includes LowConf.
+        let r = call(&mut srv, "desktop_ocr", json!({ "min_conf": 40 })).await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert!(text_of(&r).contains("o2 \"LowConf\" @150,110 40x16"));
+
+        // 3. Explicit region with coord_space="screenshot" maps through last_shot.
+        srv.last_shot = Some(shot_transform(Rect::new(200, 100, 400, 300), 200, 150));
+        let r = call(
+            &mut srv,
+            "desktop_ocr",
+            json!({
+                "region": { "x": 10, "y": 20, "width": 50, "height": 40 },
+                "coord_space": "screenshot"
+            }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(
+            *last_rect.lock().unwrap(),
+            Some(Some(Rect::new(220, 140, 100, 80)))
+        );
+        assert!(
+            text_of(&r).contains("o1 \"File\" @240,150 38x16"),
+            "{}",
+            text_of(&r)
+        );
+
+        // 4. Invalid min_conf is rejected.
+        let bad = call(&mut srv, "desktop_ocr", json!({ "min_conf": 150 })).await;
+        assert_eq!(bad["isError"], true);
     }
 }

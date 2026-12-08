@@ -85,6 +85,12 @@ pub async fn run_doctor() -> bool {
         lock_state,
     ];
     checks.extend(tool_checks_for_compositor(&kind));
+    checks.push(check_tool(
+        "OCR engine (tesseract, optional)",
+        "tesseract",
+        false,
+        "Install `tesseract` with English data for `desktop_ocr` (e.g. `sudo pacman -S tesseract tesseract-data-eng` or `sudo apt install tesseract-ocr tesseract-ocr-eng`).",
+    ));
 
     println!("linux-desktop-mcp doctor\n");
     let mut ok_count = 0usize;

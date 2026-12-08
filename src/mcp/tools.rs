@@ -51,7 +51,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 15 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 16 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -271,6 +271,29 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "desktop_ocr",
+            "description": "OCR visible text in a window or region via tesseract; returns screen rects. Reads visible pixels.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string", "description": "Window selector or 'all' (default focused window)." },
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "coord_space": coord_space(),
+                    "min_conf": { "type": "number", "description": "Min word confidence 0-100 (default 60)." },
+                    "max_tokens": { "type": "integer", "description": "Output budget (default 1500)." }
+                }
+            }
+        },
+        {
             "name": "desktop_wait",
             "description": "Sleep ms milliseconds.",
             "inputSchema": {
@@ -290,8 +313,8 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
-    /// Hard ceiling after the Phase 6 + 0.2.1 additions (name targets, wait_for, expect, zoom).
-    const BYTES_BUDGET: usize = 10600;
+    /// Hard ceiling after the Phase 6 + 0.2.1 additions (name targets, wait_for, expect, zoom, ocr).
+    const BYTES_BUDGET: usize = 11400;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -302,7 +325,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -319,6 +342,7 @@ mod tests {
             "desktop_get_text",
             "desktop_wait_for",
             "desktop_zoom",
+            "desktop_ocr",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }

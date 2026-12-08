@@ -102,8 +102,8 @@ directory, and copy the `mcp-test` fixtures and checkers there. Only one desktop
 
 ### 0.4.0: vision fallback and scale
 - Automatic fallback: an empty or useless tree returns a marked screenshot with a hint.
-- OCR text layer (tesseract, optional dependency): on-screen words with boxes as cheap text for Tier 2 apps.
-- Zoom tool: a full-resolution crop of a region (agents currently crop screenshots themselves).
+- ~~OCR text layer (tesseract, optional dependency)~~ — done in 0.2.1 (`desktop_ocr`).
+- ~~Zoom tool: a full-resolution crop of a region~~ — done in 0.2.1 (`desktop_zoom`).
 - Toolkit profiles: move per-toolkit quirks out of the walker into one table; record real trees as test
   fixtures so a fix for one toolkit can't break another.
 - Walker performance only where a real app needs it: stop at the token budget, bulk fetch via
