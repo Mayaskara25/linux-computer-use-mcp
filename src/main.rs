@@ -14,6 +14,7 @@ use linux_desktop_mcp::input::MouseButton;
 use linux_desktop_mcp::input::clipboard;
 use linux_desktop_mcp::input::uinput::{UinputDriver, is_direct_typeable};
 use linux_desktop_mcp::mcp::{McpServer, call_unix_socket, default_socket_path};
+use linux_desktop_mcp::session_lock;
 use linux_desktop_mcp::types::Rect;
 use linux_desktop_mcp::vision::som;
 
@@ -246,6 +247,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Focus { window_id } => {
             activity::check_stop(&activity::state_dir())?;
+            session_lock::check_system_unlocked().await?;
             let backend = detect_backend()?;
             backend.focus_window(&window_id).await?;
             out_line(&format!(
@@ -277,6 +279,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::TestClick { x, y, button } => {
             let state_dir = activity::state_dir();
             activity::check_stop(&state_dir)?;
+            session_lock::check_system_unlocked().await?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;
@@ -295,6 +298,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let state_dir = activity::state_dir();
             activity::check_stop(&state_dir)?;
+            session_lock::check_system_unlocked().await?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;
@@ -322,6 +326,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::TestHotkey { keys } => {
             let state_dir = activity::state_dir();
             activity::check_stop(&state_dir)?;
+            session_lock::check_system_unlocked().await?;
             let backend = detect_backend()?;
             let bounds = backend.desktop_bounds().await?;
             let mut driver = UinputDriver::new(bounds).await?;

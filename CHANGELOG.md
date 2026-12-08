@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- Lock-screen guard: all mutating input and focus tools (including each step of `desktop_batch`) are refused while the session is locked (detected via logind `LockedHint` with `/proc` screen-locker detection for `hyprlock`/`swaylock`/`gtklock`/`waylock`). Read-only tools stay allowed; `doctor` reports the session lock state.
 - `desktop_get_text` never reads the contents of password fields, even when a toolkit exposes them unmasked.
 - Added SECURITY.md with private vulnerability reporting.
 

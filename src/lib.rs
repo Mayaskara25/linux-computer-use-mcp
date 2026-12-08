@@ -5,5 +5,6 @@ pub mod doctor;
 pub mod input;
 pub mod mcp;
 pub mod overlay;
+pub mod session_lock;
 pub mod types;
 pub mod vision;

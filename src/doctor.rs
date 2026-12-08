@@ -47,10 +47,11 @@ pub async fn run_doctor() -> bool {
         }
     };
 
-    let (compositor, overlay_support, session_res) = tokio::join!(
+    let (compositor, overlay_support, session_res, lock_state) = tokio::join!(
         check_compositor(&kind),
         check_overlay_support(),
-        session_fut
+        session_fut,
+        check_lock_state()
     );
 
     let (at_spi2, a11y_status) = match &session_res {
@@ -81,6 +82,7 @@ pub async fn run_doctor() -> bool {
         overlay_support,
         check_overlay_running(),
         check_stop_state(),
+        lock_state,
     ];
     checks.extend(tool_checks_for_compositor(&kind));
 
@@ -257,6 +259,30 @@ fn check_stop_state() -> CheckResult {
             detail: "not engaged".to_string(),
             fix: None,
         }
+    }
+}
+
+async fn check_lock_state() -> CheckResult {
+    let (state, detail) = crate::session_lock::probe_system_detail().await;
+    match state {
+        crate::session_lock::LockState::Locked => CheckResult {
+            name: "Session lock",
+            status: CheckStatus::Warn,
+            detail: format!("LOCKED ({detail}); all mutating tools are blocked"),
+            fix: Some("Unlock the screen before sending mutating input.".to_string()),
+        },
+        crate::session_lock::LockState::Unlocked => CheckResult {
+            name: "Session lock",
+            status: CheckStatus::Ok,
+            detail,
+            fix: None,
+        },
+        crate::session_lock::LockState::Unknown => CheckResult {
+            name: "Session lock",
+            status: CheckStatus::Warn,
+            detail,
+            fix: None,
+        },
     }
 }
 

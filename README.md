@@ -119,6 +119,7 @@ Run `./target/release/linux-desktop-mcp bench` on your own machine to verify:
 - Password fields are never read back: snapshots show no value, and `desktop_get_text` refuses their contents.
 - `--read-only` flag blocks all mutating input and focus tools for safe testing.
 - `--allow-workspace <name>` (**recommended for agents**; repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) refuses input unless the focused window is on an allowed workspace, and `desktop_focus` may only target windows there. Read-only tools are unaffected. Recommended for test runs, e.g. `serve --allow-workspace 9`.
+- Lock-screen guard: all mutating input and focus tools are automatically refused while the session is locked (detected via systemd-logind `LockedHint` or a running `hyprlock`/`swaylock`/`gtklock`/`waylock`), while read-only tools stay available.
 - All AT-SPI2 and clipboard operations have strict timeouts so stalled apps cannot hang the server.
 - Found a vulnerability? Please report it privately; see [SECURITY.md](SECURITY.md).
 

@@ -27,6 +27,7 @@ use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
 use crate::input::uinput::{UinputDriver, is_direct_typeable, parse_key_with_shift};
+use crate::session_lock::SessionLockGuard;
 use crate::types::{Rect, WindowInfo};
 use crate::vision::som;
 
@@ -446,6 +447,7 @@ pub struct McpServer {
     /// workspaces (and `desktop_focus` may only target windows on them).
     allowed_workspaces: Vec<String>,
     activity: ActivityTracker,
+    lock_guard: SessionLockGuard,
     /// Test seam: maps returned by successive fresh walks (the last one repeats).
     #[cfg(test)]
     fake_walks: std::collections::VecDeque<ElementMap>,
@@ -485,6 +487,15 @@ impl McpServer {
             read_only,
             allowed_workspaces: Vec::new(),
             activity: ActivityTracker::new(state_dir, read_only, false, false),
+            #[cfg(not(test))]
+            lock_guard: SessionLockGuard::system(),
+            #[cfg(test)]
+            lock_guard: SessionLockGuard::with_probe(
+                std::sync::Arc::new(crate::session_lock::StaticLockProbe(
+                    crate::session_lock::LockState::Unlocked,
+                )),
+                Duration::ZERO,
+            ),
             #[cfg(test)]
             fake_walks: Default::default(),
         }
@@ -502,6 +513,12 @@ impl McpServer {
             })
             .filter(|w| !w.is_empty())
             .collect();
+    }
+
+    /// Override the session lock guard (used by unit tests to inject a fake lock probe).
+    #[cfg(test)]
+    pub fn set_lock_guard(&mut self, guard: SessionLockGuard) {
+        self.lock_guard = guard;
     }
 
     /// Publish `state-<pid>.json` so the overlay / `status` can see this process, optionally
@@ -753,9 +770,9 @@ impl McpServer {
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
         // Pre-flight mutating gates BEFORE publishing `Controlling` activity so blocked calls
-        // (`--read-only`, panic `STOP`, `--allow-workspace`) never flash the border orange.
+        // (`--read-only`, panic `STOP`, session lock, `--allow-workspace`) never flash the border orange.
         if is_mutating_tool(name) {
-            self.require_writable(name)?;
+            self.require_writable(name).await?;
         }
 
         // Fetch open windows at most ONCE per tool call when needed for activity label,
@@ -838,7 +855,7 @@ impl McpServer {
         prefetched_windows: Option<Vec<WindowInfo>>,
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
-            self.require_writable(name)?;
+            self.require_writable(name).await?;
             if !self.allowed_workspaces.is_empty() {
                 self.check_workspace_with(name, args, prefetched_windows.as_deref())
                     .await?;
@@ -1103,11 +1120,12 @@ impl McpServer {
         Ok(())
     }
 
-    fn require_writable(&self, tool: &str) -> Result<()> {
+    async fn require_writable(&self, tool: &str) -> Result<()> {
         if self.read_only {
             bail!("Tool `{tool}` is blocked because server is running in --read-only mode");
         }
         self.activity.check_stop()?;
+        self.lock_guard.check_unlocked().await?;
         Ok(())
     }
 
@@ -3313,5 +3331,105 @@ mod tests {
             t.contains("invalid `expect`") && !t.contains("Waited"),
             "{t}"
         );
+    }
+
+    #[tokio::test]
+    async fn lock_screen_guard_blocks_mutating_tools_and_batch_but_allows_reads() {
+        use crate::session_lock::{LOCKED_MESSAGE, LockProbe, LockState, StaticLockProbe};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Locked -> mutating tools blocked with exact message; read-only tools allowed.
+        let mut srv = McpServer::with_backend(Box::new(DummyBackend), false);
+        srv.set_lock_guard(SessionLockGuard::with_probe(
+            Arc::new(StaticLockProbe(LockState::Locked)),
+            Duration::ZERO,
+        ));
+        for (tool, args) in [
+            (
+                "desktop_press",
+                json!({ "x": 1, "y": 1, "observe": "none" }),
+            ),
+            ("desktop_type", json!({ "text": "abc", "observe": "none" })),
+            (
+                "desktop_focus",
+                json!({ "window_id": "0x1", "observe": "none" }),
+            ),
+        ] {
+            let r = call(&mut srv, tool, args).await;
+            assert_eq!(r["isError"], true, "{tool} should be blocked");
+            assert!(
+                text_of(&r).contains(LOCKED_MESSAGE),
+                "{tool}: {}",
+                text_of(&r)
+            );
+        }
+        // Read-only tools stay allowed while locked.
+        let r = call(&mut srv, "desktop_list_windows", json!({})).await;
+        assert!(r.get("isError").is_none(), "{r}");
+        let r = call(&mut srv, "desktop_wait", json!({ "ms": 1 })).await;
+        assert!(r.get("isError").is_none(), "{r}");
+
+        // 2. Unlocked and Unknown -> mutating gate passes.
+        for state in [LockState::Unlocked, LockState::Unknown] {
+            srv.set_lock_guard(SessionLockGuard::with_probe(
+                Arc::new(StaticLockProbe(state)),
+                Duration::ZERO,
+            ));
+            let r = call(
+                &mut srv,
+                "desktop_focus",
+                json!({ "window_id": "0x1", "observe": "none" }),
+            )
+            .await;
+            assert!(r.get("isError").is_none(), "state={state:?}: {r}");
+        }
+
+        // 3. Batch stops at the first mutating action once locked (including mid-batch lock).
+        struct FlipAfterFirstCheck {
+            locked: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl LockProbe for FlipAfterFirstCheck {
+            async fn probe(&self) -> LockState {
+                if self.locked.swap(true, Ordering::SeqCst) {
+                    LockState::Locked
+                } else {
+                    LockState::Unlocked
+                }
+            }
+        }
+        srv.set_lock_guard(SessionLockGuard::with_probe(
+            Arc::new(FlipAfterFirstCheck {
+                locked: AtomicBool::new(false),
+            }),
+            Duration::ZERO,
+        ));
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({
+                "observe": "none",
+                "step_delay_ms": 0,
+                "actions": [
+                    { "tool": "desktop_wait", "args": { "ms": 1 } },
+                    { "tool": "desktop_focus", "args": { "window_id": "0x1" } },
+                    { "tool": "desktop_press", "args": { "x": 1, "y": 1 } },
+                    { "tool": "desktop_wait", "args": { "ms": 1 } }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(
+            t.contains("action 3") && t.contains(LOCKED_MESSAGE),
+            "expected stop at action 3 with locked message, got: {t}"
+        );
+        assert!(
+            t.contains("1. desktop_wait") && t.contains("2. desktop_focus"),
+            "{t}"
+        );
+        assert!(!t.contains("4. desktop_wait"), "{t}");
     }
 }

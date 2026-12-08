@@ -69,4 +69,5 @@ Out of scope:
 - Prefer `serve --read-only` for agents that only need to look.
 - Use a separate user account for unattended or experimental agents.
 - Know the panic stop: `linux-desktop-mcp stop` (bind it to a key) halts all input until `resume`.
+- Lock your screen when stepping away: mutating input is automatically refused while the session is locked (via logind `LockedHint` or a running `hyprlock`/`swaylock`/`gtklock`/`waylock`), so keystrokes cannot land in the lock-screen password field.
 - Don't add yourself to the `input` group for this tool; the shipped `uaccess` udev rule is narrower.
