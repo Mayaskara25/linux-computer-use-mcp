@@ -361,7 +361,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
             let t0 = Instant::now();
             let snap = a11y
-                .snapshot_window(target_window, max_elements, max_depth)
+                .snapshot_window_in(target_window, &windows, max_elements, max_depth)
                 .await?;
             let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

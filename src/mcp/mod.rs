@@ -21,7 +21,7 @@ use self::targets::Condition;
 use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
-use crate::a11y::{A11yClient, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
+use crate::a11y::{A11yClient, ComboPopup, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS};
 use crate::activity::{self, ActivityTracker};
 use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
@@ -306,6 +306,10 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
             )
         })
 }
+
+/// Warning line `desktop_type` appends when no focused element can take text.
+const NO_EDITABLE_FOCUS: &str =
+    "warning: no editable element has focus; text may have gone nowhere";
 
 const DEFAULT_STEP_DELAY_MS: u64 = 60;
 
@@ -1210,7 +1214,22 @@ impl McpServer {
             window_id.to_string()
         };
 
+        // Focusing the window that was just snapshotted changes nothing about its elements or its
+        // screenshot transform, so keep both (`coord_space:"screenshot"` keeps working).
+        let same_window = match prefetched {
+            Some(ws) => pick_window(ws, Some(&resolved_target)).ok().flatten(),
+            None => pick_window(&self.backend.list_windows().await?, Some(&resolved_target))
+                .ok()
+                .flatten(),
+        }
+        .is_some_and(|w| self.window_key.as_deref() == Some(w.id.as_str()));
         self.backend.focus_window(&resolved_target).await?;
+        if same_window {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!("Focused window {window_id}")
+            })]);
+        }
         // Invalidate cached element coordinates so stale IDs from the previous window can't fire.
         self.elements = ElementMap::default();
         self.ids.reset();
@@ -1338,8 +1357,9 @@ impl McpServer {
         let a11y_client = self.ensure_a11y().await?;
         let (snap_res, captured_img) = if include_screenshot {
             let (s, c) = tokio::join!(
-                a11y_client.snapshot_window(
+                a11y_client.snapshot_window_in(
                     target_window.as_ref(),
+                    &windows,
                     max_elements,
                     DEFAULT_MAX_DEPTH
                 ),
@@ -1349,7 +1369,12 @@ impl McpServer {
         } else {
             (
                 a11y_client
-                    .snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
+                    .snapshot_window_in(
+                        target_window.as_ref(),
+                        &windows,
+                        max_elements,
+                        DEFAULT_MAX_DEPTH,
+                    )
                     .await,
                 None,
             )
@@ -1361,8 +1386,13 @@ impl McpServer {
                 // Self-healing reconnect once on D-Bus transport error.
                 self.a11y = None;
                 let a11y = self.ensure_a11y().await?;
-                a11y.snapshot_window(target_window.as_ref(), max_elements, DEFAULT_MAX_DEPTH)
-                    .await?
+                a11y.snapshot_window_in(
+                    target_window.as_ref(),
+                    &windows,
+                    max_elements,
+                    DEFAULT_MAX_DEPTH,
+                )
+                .await?
             }
         };
         let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1544,10 +1574,8 @@ impl McpServer {
         {
             let (name, bus, path) = plan?;
             let a11y = self.ensure_a11y().await?;
-            if let Some(downs) = a11y.combo_popup_item_downs(&bus, &path).await {
-                return self
-                    .select_combo_item_by_keys(downs, &name, &bus, &path)
-                    .await;
+            if let Some(popup) = a11y.combo_popup_info(&bus, &path).await {
+                return self.select_combo_item(&popup, &name, &bus, &path).await;
             }
         }
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
@@ -1559,14 +1587,15 @@ impl McpServer {
         })])
     }
 
-    /// Pick an item of an open GTK combo-box popup with the keyboard (`Home`, `Down` x n,
-    /// `Return`). GTK3 under Wayland reports popup items relative to the popup surface, whose
-    /// screen position AT-SPI2 does not expose, so a pointer click lands outside the popup
-    /// (dismissing it without selecting). Keys go to the focused window, which the workspace
-    /// guard has already checked.
-    async fn select_combo_item_by_keys(
+    /// Pick an item of an open GTK combo-box popup. GTK3 under Wayland reports popup items
+    /// relative to the popup surface, whose screen position AT-SPI2 does not expose, so a pointer
+    /// click lands outside the popup (dismissing it without selecting). The item's own AT-SPI2
+    /// "click" action selects it and closes the popup without any input; only when that is not
+    /// available are keys sent (to the focused window, which the workspace guard has already
+    /// checked). Either way the combo's value is re-read and a mismatch is an error.
+    async fn select_combo_item(
         &mut self,
-        downs: usize,
+        popup: &ComboPopup,
         name: &str,
         bus: &str,
         path: &str,
@@ -1577,22 +1606,36 @@ impl McpServer {
                 "Combo popup item `{name}` is no longer showing (popup closed); press the combo box again and re-snapshot"
             );
         }
-        let mut keys = vec!["Home"; 1];
-        keys.extend(std::iter::repeat_n("Down", downs));
-        keys.push("Return");
-        for key in keys {
-            self.ensure_uinput()
-                .await?
-                .hotkey(&[key.to_string()])
-                .await?;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        let current = a11y.object_name(&popup.combo_bus, &popup.combo_path).await;
+        let how = if a11y.do_default_action(bus, path).await {
+            "AT-SPI action".to_string()
+        } else {
+            let keys = combo_key_plan(&popup.names, &current, popup.target);
+            for key in &keys {
+                self.ensure_uinput()
+                    .await?
+                    .hotkey(&[(*key).to_string()])
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            format!("keyboard ({})", keys.join(", "))
+        };
+        // The combo's name follows its active item; give the toolkit a moment to update.
+        let a11y = self.ensure_a11y().await?;
+        let mut shown = String::new();
+        for _ in 0..8 {
+            shown = a11y.object_name(&popup.combo_bus, &popup.combo_path).await;
+            if combo_shows(&shown, name) {
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Selected combo item `{name}` via {how}; combo now shows `{shown}`")
+                })]);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
-        Ok(vec![json!({
-            "type": "text",
-            "text": format!(
-                "Selected combo item `{name}` via keyboard (Home, Down x{downs}, Return): popup item coordinates are unreliable"
-            )
-        })])
+        bail!(
+            "Selected combo item `{name}` via {how}, but the combo shows `{shown}` (was `{current}`); not reporting success"
+        )
     }
 
     async fn tool_double_click(
@@ -1726,14 +1769,16 @@ impl McpServer {
         };
 
         let use_clipboard = force_clipboard || !is_direct_typeable(text);
-        if use_clipboard {
-            let focused_class = match prefetched {
-                Some(ws) => ws.iter().find(|w| w.focused).map(|w| w.class.clone()),
-                None => match self.backend.list_windows().await {
-                    Ok(ws) => ws.into_iter().find(|w| w.focused).map(|w| w.class),
-                    Err(_) => None,
-                },
-            };
+        let focused_win = match prefetched {
+            Some(ws) => ws.iter().find(|w| w.focused).cloned(),
+            None => match self.backend.list_windows().await {
+                Ok(ws) => ws.into_iter().find(|w| w.focused),
+                Err(_) => None,
+            },
+        };
+        let warning = self.no_editable_focus_warning(focused_win.as_ref()).await;
+        let mut content = if use_clipboard {
+            let focused_class = focused_win.as_ref().map(|w| w.class.clone());
             let keys = paste_keys_for(focused_class.as_deref(), paste_override);
             // Validate paste keys BEFORE mutating the user's clipboard.
             for k in &keys {
@@ -1761,17 +1806,30 @@ impl McpServer {
                 }
             }
             paste_res?;
-            Ok(vec![json!({
+            vec![json!({
                 "type": "text",
                 "text": format!("Pasted {} bytes via clipboard + {}", text.len(), keys.join("+"))
-            })])
+            })]
         } else {
             self.ensure_uinput().await?.type_ascii(text, 2).await?;
-            Ok(vec![json!({
+            vec![json!({
                 "type": "text",
                 "text": format!("Typed {} ASCII chars via /dev/uinput", text.chars().count())
-            })])
+            })]
+        };
+        if let Some(w) = warning {
+            content.push(json!({ "type": "text", "text": w }));
         }
+        Ok(content)
+    }
+
+    /// Cheap pre-typing check (one AT-SPI2 cache read, no walk): `Some(warning)` when elements
+    /// are focused but none can take text, e.g. an infobar swallowed the click that should have
+    /// focused the field. Typing still goes ahead, since some apps expose no tree at all.
+    async fn no_editable_focus_warning(&mut self, win: Option<&WindowInfo>) -> Option<String> {
+        let win = win?;
+        let a11y = self.ensure_a11y().await.ok()?;
+        (a11y.focus_is_editable(win).await == Some(false)).then(|| NO_EDITABLE_FOCUS.to_string())
     }
 
     async fn tool_hotkey(&mut self, args: &Value) -> Result<Vec<Value>> {
@@ -1939,7 +1997,7 @@ fn is_menu_item_role(role: &str) -> bool {
 
 /// For a menu-item element, its name and AT-SPI2 identity. `Err` if the item is disabled;
 /// `None` if `id` is not a menu item. Whether it sits in a combo box popup (and how many `Down`
-/// presses reach it) is read live from AT-SPI2 by `A11yClient::combo_popup_item_downs`.
+/// presses reach it) is read live from AT-SPI2 by `A11yClient::combo_popup_info`.
 fn menu_item_target(map: &ElementMap, id: &str) -> Option<Result<(String, String, String)>> {
     let el = map.get(id)?;
     if !is_menu_item_role(&el.role) {
@@ -1949,6 +2007,29 @@ fn menu_item_target(map: &ElementMap, id: &str) -> Option<Result<(String, String
         return Some(Err(anyhow!("Menu item `{}` is disabled", el.name)));
     }
     Some(Ok((el.name.clone(), el.bus.clone(), el.path.clone())))
+}
+
+/// Whether the combo's accessible name shows the item `want` (case-insensitive, trimmed).
+fn combo_shows(shown: &str, want: &str) -> bool {
+    shown.trim().eq_ignore_ascii_case(want.trim())
+}
+
+/// Keys that move a GTK combo popup's highlight to item `target` and activate it. The popup opens
+/// with the combo's current item highlighted, so when that item is known the move is relative
+/// (`Down`/`Up` x delta); otherwise `Home` first. Always ends with `Return`.
+fn combo_key_plan(names: &[String], current: &str, target: usize) -> Vec<&'static str> {
+    let cur = names.iter().position(|n| combo_shows(current, n));
+    let mut keys = Vec::new();
+    match cur {
+        Some(c) if c <= target => keys.extend(std::iter::repeat_n("Down", target - c)),
+        Some(c) => keys.extend(std::iter::repeat_n("Up", c - target)),
+        None => {
+            keys.push("Home");
+            keys.extend(std::iter::repeat_n("Down", target));
+        }
+    }
+    keys.push("Return");
+    keys
 }
 
 fn parse_button(args: &Value) -> Result<MouseButton> {
@@ -2114,6 +2195,22 @@ mod tests {
     use crate::a11y::element_map::UiElement;
     use crate::types::WindowInfo;
     use async_trait::async_trait;
+
+    #[test]
+    fn combo_key_plan_is_relative_to_the_highlighted_item() {
+        let names: Vec<String> = ["A", "B", "C", "D"].map(String::from).to_vec();
+        // Highlight starts on the current item: move relative to it.
+        assert_eq!(combo_key_plan(&names, "B", 3), ["Down", "Down", "Return"]);
+        assert_eq!(combo_key_plan(&names, "D", 0), ["Up", "Up", "Up", "Return"]);
+        assert_eq!(combo_key_plan(&names, "C", 2), ["Return"]);
+        // Unknown current value: fall back to Home + Down x n.
+        assert_eq!(
+            combo_key_plan(&names, "?", 2),
+            ["Home", "Down", "Down", "Return"]
+        );
+        assert!(combo_shows(" b ", "B"));
+        assert!(!combo_shows("Word", "Word Template"));
+    }
 
     #[test]
     fn menu_item_target_only_matches_enabled_menu_items() {
@@ -2388,13 +2485,20 @@ mod tests {
         let bad = json!({ "x": 1, "y": 2, "coord_space": "nope" });
         assert!(srv.resolve_target(&bad, "element_id", "x", "y").is_err());
 
-        // desktop_focus clears the transform.
-        srv.handle_request(json!({
-            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
-            "params": { "name": "desktop_focus", "arguments": { "window_id": "0x1" } }
-        }))
-        .await
-        .unwrap();
+        // desktop_focus on the window the transform belongs to keeps it ...
+        let focus = |id: u32, win: &str| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "desktop_focus", "arguments": { "window_id": win } }
+            })
+        };
+        srv.window_key = Some("0x1".into());
+        srv.handle_request(focus(9, "0x1")).await.unwrap();
+        assert!(srv.last_shot.is_some());
+        assert_eq!(srv.window_key.as_deref(), Some("0x1"));
+        // ... but focusing a different window invalidates it.
+        srv.window_key = Some("0x2".into());
+        srv.handle_request(focus(10, "0x1")).await.unwrap();
         assert!(srv.last_shot.is_none());
     }
 

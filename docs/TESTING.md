@@ -317,9 +317,10 @@ Report these anyway when you hit them, but don't count them as new bugs:
   not specific to ONLYOFFICE. Typing a name without completions (`p5test.docx`) submits on the first click.
 - **Popup menu items have no usable screen position on GTK3/Wayland.** AT-SPI2 reports their
   rects relative to the popup surface, and the surface position is not exposed. Combo-box
-  popups are handled (see B8 below); items of ordinary menus (File menu, context menus) may
-  still be reported at the wrong place, so open the menu and use the keyboard (`Down`, `Return`)
-  or a screenshot instead of `element_id`.
+  popups are handled (see B8 below, selected through the item's AT-SPI2 action); items of ordinary
+  menus (File menu, context menus) may still be reported at the wrong place, so open the menu and
+  use the keyboard (`Down`, `Return`) or a screenshot instead of `element_id`.
+- Qt apps need `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`; Chromium/Chrome need `--force-renderer-accessibility`.
 - **GTK4 list rows are reported about 16 px above where they are drawn** (nautilus, 44 px rows).
   The centre still lands inside the row, so clicks work, but don't rely on pixel-exact rects there.
 - **Logisim-evolution rejects file names with anything but letters, digits, `.` and `_`.**
@@ -330,6 +331,6 @@ Report these anyway when you hit them, but don't count them as new bugs:
 | Bug | Outcome |
 |---|---|
 | B7: off-viewport rows listed at stale positions (nautilus scrolled to the bottom) | **Fixed.** Rows are clipped against the nearest scroll container (`scroll pane`, `viewport`, `list`, `tree table`, `table`, `tree`) and the window: an element with under 30% of its area or under 4 px of height inside the clip is dropped; kept elements keep their real rect. Also fixed a second cause: GTK4 leaves recycled, unbound row widgets in the AT-SPI cache (53 cached rows for a list of 19), which showed up as phantom `row "0 bytes"` entries; cached children beyond the parent's `child_count` are now discarded. Live check: scrolled to `file-60`, `file-42` (above the viewport) is no longer listed, and `desktop_press` on a listed row selected it (`*` and the check mark). |
-| B8: GTK3 combo popup item click dismisses the popup | **Fixed for combo boxes.** The popup's items are reported relative to the popup surface (for example `@1041,249` while the popup is really at y 804), so the click landed on the dialog header and dismissed the popup. `desktop_press` on a `menu item` that is a child of a combo box now selects it with the keyboard (`Home`, `Down` x n, `Return`), n counted from the live AT-SPI2 child list (enabled, visible items before it). Checked live on a GTK3 combo in a window and in a GTK3 Save dialog. |
+| B8: GTK3 combo popup item click dismisses the popup | **Fixed for combo boxes.** The popup's items are reported relative to the popup surface (for example `@1041,249` while the popup is really at y 804), so the click landed on the dialog header and dismissed the popup. `desktop_press` on a `menu item` that is a child of a combo box now runs the item's AT-SPI2 `click` action (round 3: the old `Home`, `Down` x n keyboard path landed one item off because GTK pre-highlights the active item); the keyboard is only a fallback, relative to the highlighted item, and the combo's value is re-read so a mismatch is an error. Checked live on a GTK3 combo in a window and in a GTK3 Save dialog (first, middle, last and current item). |
 | B9: Save button needs a second click | **GTK behaviour, documented above.** The first click is consumed by the filename completion popup. |
 

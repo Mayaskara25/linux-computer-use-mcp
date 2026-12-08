@@ -210,6 +210,48 @@ struct SnapshotLimits {
     deadline: Instant,
 }
 
+/// Roles that take typed text even without an `Editable` marker.
+fn is_text_input_role(role: &str) -> bool {
+    matches!(
+        role,
+        "entry" | "password text" | "terminal" | "autocomplete" | "spin button"
+    ) || is_document_role(role)
+}
+
+/// Whether one cached element, when focused, is a place typed text can go.
+fn is_editable_focus(role: &str, states: &[u32], interfaces: &[String]) -> bool {
+    is_text_input_role(role)
+        || has_state(states, STATE_EDITABLE)
+        || interfaces.iter().any(|i| i.ends_with("EditableText"))
+}
+
+/// `Some(true)` when a focused item is editable, `Some(false)` when only non-editable items are
+/// focused, `None` when nothing (showing) is focused.
+fn focus_editable_in<'a>(items: impl Iterator<Item = &'a CachedItem>) -> Option<bool> {
+    let mut any_focused = false;
+    for it in items {
+        if !has_state(&it.states, STATE_FOCUSED) || has_state(&it.states, STATE_DEFUNCT) {
+            continue;
+        }
+        any_focused = true;
+        if is_editable_focus(&role_name_from_id(it.role), &it.states, &it.interfaces) {
+            return Some(true);
+        }
+    }
+    any_focused.then_some(false)
+}
+
+/// A GTK combo box's open popup, as read by [`A11yClient::combo_popup_info`].
+#[derive(Debug, Clone)]
+pub struct ComboPopup {
+    pub combo_bus: String,
+    pub combo_path: String,
+    /// Names of the enabled, visible items, in popup order.
+    pub names: Vec<String>,
+    /// Index of the requested item in `names`.
+    pub target: usize,
+}
+
 #[derive(Debug, Clone)]
 struct NodeRef {
     bus_name: Arc<str>,
@@ -225,6 +267,10 @@ struct NodeRef {
     in_document: bool,
     /// Visible region (screen coordinates) imposed by the nearest scrollable ancestor.
     clip: Option<Rect>,
+    /// Screen rect of the toplevel (window) this node lives in. Toolkits report extents relative
+    /// to the node's OWN toplevel, so a dialog's elements must be shifted by the dialog's origin,
+    /// never by the origin of whichever window was picked for the walk.
+    origin: Option<Rect>,
 }
 
 #[derive(Debug)]
@@ -275,6 +321,8 @@ struct CacheCandidate {
     clip_cand: Option<usize>,
     /// Scroll container kept only to supply its rect as a clip region (never an element).
     clip_only: bool,
+    /// Screen rect of the toplevel this candidate lives in (see [`NodeRef::origin`]).
+    origin: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,9 +397,24 @@ impl A11yClient {
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
+        self.snapshot_window_in(window, &[], max_elements, max_depth)
+            .await
+    }
+
+    /// Like [`Self::snapshot_window`], but `all_windows` (every mapped window) lets the walk give
+    /// each toplevel of the matched app its own origin, so a child dialog's elements are placed
+    /// correctly even when the main window was the one picked.
+    pub async fn snapshot_window_in(
+        &self,
+        window: Option<&WindowInfo>,
+        all_windows: &[WindowInfo],
+        max_elements: usize,
+        max_depth: usize,
+    ) -> Result<SnapshotResult> {
+        let tops = toplevel_origins(window, all_windows);
         tokio::time::timeout(
             SNAPSHOT_TIMEOUT,
-            self.snapshot_window_inner(window, max_elements, max_depth),
+            self.snapshot_window_inner(window, &tops, max_elements, max_depth),
         )
         .await
         .context("AT-SPI2 snapshot timed out (5s)")?
@@ -360,6 +423,7 @@ impl A11yClient {
     async fn snapshot_window_inner(
         &self,
         window: Option<&WindowInfo>,
+        tops: &[TopOrigin],
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
@@ -386,6 +450,15 @@ impl A11yClient {
             });
         }
 
+        // A dialog can already exist in AT-SPI2 before the compositor lists its window (focus
+        // lag right after it opened); then its origin is read from the dialog itself.
+        let mut tops = tops.to_vec();
+        if window.is_some() && start_nodes.len() == 1 {
+            self.add_unlisted_dialog_origins(&start_nodes[0], &mut tops)
+                .await;
+        }
+        let tops = tops.as_slice();
+
         let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
         for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
             node.lenient_showing = toolkit_omits_showing(&toolkit);
@@ -395,7 +468,7 @@ impl A11yClient {
         // (1 RTT for the entire tree) before falling back to live BFS.
         if start_nodes.len() == 1
             && let Some((visited_nodes, elements)) = self
-                .try_snapshot_via_cache(&start_nodes[0], window, limits)
+                .try_snapshot_via_cache(&start_nodes[0], window, tops, limits)
                 .await
         {
             return Ok(SnapshotResult {
@@ -406,8 +479,52 @@ impl A11yClient {
         }
 
         Ok(self
-            .snapshot_via_live_bfs(start_nodes, matched_app, window, limits)
+            .snapshot_via_live_bfs(start_nodes, matched_app, window, tops, limits)
             .await)
+    }
+
+    /// For showing dialog children of `app` that no listed window matches by title, query the
+    /// dialog's own screen extents and add them to `tops`. Skipped for single-toplevel apps and
+    /// for degenerate extents (Wayland-native toolkits report `0,0`).
+    async fn add_unlisted_dialog_origins(&self, app: &NodeRef, tops: &mut Vec<TopOrigin>) {
+        let Ok(children) = get_children(&self.conn, &app.bus_name, app.path.as_str()).await else {
+            return;
+        };
+        if children.len() < 2 {
+            return;
+        }
+        let mut set = JoinSet::new();
+        for (bus, path) in children.into_iter().filter(|(b, _)| !b.is_empty()) {
+            let conn = self.conn.clone();
+            set.spawn(async move {
+                tokio::time::timeout(NODE_CALL_TIMEOUT, async {
+                    let (role, states, name) = tokio::join!(
+                        get_role_name(&conn, &bus, path.as_str()),
+                        get_state(&conn, &bus, path.as_str()),
+                        get_name(&conn, &bus, path.as_str()),
+                    );
+                    let role = role?;
+                    let key = name.trim().to_ascii_lowercase();
+                    if !is_modal_role(&role) || key.is_empty() || !has_state(&states, STATE_SHOWING)
+                    {
+                        return None;
+                    }
+                    let r = get_extents(&conn, &bus, path.as_str(), 0).await?;
+                    Some((key, r))
+                })
+                .await
+                .ok()
+                .flatten()
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some((key, r))) = joined
+                && let Some(r) = usable_screen_origin(r)
+                && !tops.iter().any(|(t, _)| *t == key)
+            {
+                tops.push((key, r));
+            }
+        }
     }
 
     /// Try to snapshot a matched app via `org.a11y.atspi.Cache.GetItems()` on
@@ -417,6 +534,7 @@ impl A11yClient {
         &self,
         app_node: &NodeRef,
         window: Option<&WindowInfo>,
+        tops: &[TopOrigin],
         limits: SnapshotLimits,
     ) -> Option<(usize, ElementMap)> {
         let remaining = limits.deadline.saturating_duration_since(Instant::now());
@@ -431,7 +549,7 @@ impl A11yClient {
         .ok()??;
 
         let (candidates, modals, visited_nodes) =
-            cache_walk_candidates(&cache, app_node, window, limits.max_depth)?;
+            cache_walk_candidates(&cache, app_node, window, tops, limits.max_depth)?;
 
         let window_rect = window.map(|w| w.rect);
         let coord_type: u32 = if window_rect.is_some() { 1 } else { 0 };
@@ -502,12 +620,12 @@ impl A11yClient {
                 next_consume += 1;
 
                 let cand = &candidates[idx];
-                let parent_clip = cand.clip_cand.and_then(|c| clips[c]).or(window_rect);
+                let parent_clip = cand.clip_cand.and_then(|c| clips[c]).or(cand.origin);
                 if cand.clip_only {
                     if let Some(raw_rect) = dyn_data.extents {
                         clips[idx] = Some(narrow_clip(
                             parent_clip,
-                            normalize_rect(raw_rect, window_rect),
+                            normalize_rect(raw_rect, cand.origin),
                         ));
                     } else {
                         clips[idx] = parent_clip;
@@ -531,10 +649,12 @@ impl A11yClient {
                     && is_actionable_role(&cand.role, &name)
                     && let Some(raw_rect) = dyn_data.extents
                 {
-                    let rect = normalize_rect(raw_rect, window_rect);
+                    let rect = normalize_rect(raw_rect, cand.origin);
+                    let popup_item = is_combo_popup_item(&cand.role, parent_el, &elements);
                     if rect.is_non_empty()
-                        && is_on_screen(rect, window_rect)
-                        && mostly_visible(rect, parent_clip)
+                        && (popup_item
+                            || (is_on_screen(rect, cand.origin)
+                                && mostly_visible(rect, parent_clip)))
                     {
                         let el_idx = elements.len();
                         cand_to_el[idx] = Some(el_idx);
@@ -573,6 +693,7 @@ impl A11yClient {
         start_nodes: Vec<NodeRef>,
         matched_app: Option<String>,
         window: Option<&WindowInfo>,
+        tops: &[TopOrigin],
         limits: SnapshotLimits,
     ) -> SnapshotResult {
         let mut queue: VecDeque<NodeRef> = VecDeque::with_capacity(start_nodes.len());
@@ -670,24 +791,32 @@ impl A11yClient {
                     data.node.parent_el,
                     limits.max_elements,
                 );
-                let node_clip = data.node.clip.or(window_rect);
+                let node_origin = if data.node.depth == 1 {
+                    origin_for(&data.name, tops, data.node.origin)
+                } else {
+                    data.node.origin
+                };
+                let node_clip = data.node.clip.or(node_origin);
                 let mut child_clip = data.node.clip;
                 if wants_clip(&data.role, data.node.in_document, data.node.lenient_showing)
                     && let Some(raw_rect) = data.extents
                 {
                     child_clip = Some(narrow_clip(
                         node_clip,
-                        normalize_rect(raw_rect, window_rect),
+                        normalize_rect(raw_rect, node_origin),
                     ));
                 }
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(raw_rect) = data.extents
                 {
-                    let rect = normalize_rect(raw_rect, window_rect);
+                    let rect = normalize_rect(raw_rect, node_origin);
+                    let popup_item =
+                        is_combo_popup_item(&data.role, data.node.parent_el, &elements);
                     if rect.is_non_empty()
-                        && is_on_screen(rect, window_rect)
-                        && mostly_visible(rect, data.node.clip)
+                        && (popup_item
+                            || (is_on_screen(rect, node_origin)
+                                && mostly_visible(rect, data.node.clip)))
                     {
                         let el_idx = elements.len();
                         child_parent = Some(el_idx);
@@ -748,6 +877,7 @@ impl A11yClient {
                             lenient_showing: data.node.lenient_showing,
                             in_document: child_in_document,
                             clip: child_clip,
+                            origin: node_origin,
                         });
                     }
                 }
@@ -801,12 +931,12 @@ impl A11yClient {
         Some(has_state(&states, STATE_SHOWING))
     }
 
-    /// If `path` is an item of a combo box's popup menu (item -> menu -> combo box), return how
-    /// many `Down` presses reach it after `Home`: the enabled, visible menu items before it in
-    /// the menu's live child list. Read from AT-SPI2 parent/child links, which stay correct even
+    /// If `path` is an item of a combo box's popup menu (item -> menu -> combo box), describe the
+    /// popup: the combo's reference, the names of its enabled, visible menu items in order and
+    /// this item's index among them. Read from AT-SPI2 parent/child links, which stay correct even
     /// though the popup's rects are not (and the snapshot may list only some of its items).
     /// `None` if the item is not in a combo popup or the chain cannot be read.
-    pub async fn combo_popup_item_downs(&self, bus: &str, path: &str) -> Option<usize> {
+    pub async fn combo_popup_info(&self, bus: &str, path: &str) -> Option<ComboPopup> {
         let fut = async {
             let (menu_bus, menu_path) = get_parent(&self.conn, bus, path).await?;
             let (combo_bus, combo_path) =
@@ -817,36 +947,90 @@ impl A11yClient {
             let siblings = get_children(&self.conn, &menu_bus, menu_path.as_str())
                 .await
                 .ok()?;
-            let mut downs = 0usize;
+            let mut names = Vec::new();
+            let mut target = None;
             for (sib_bus, sib_path) in siblings {
                 let sib_bus = if sib_bus.is_empty() {
                     menu_bus.clone()
                 } else {
                     sib_bus
                 };
-                if sib_bus == bus && sib_path.as_str() == path {
-                    return Some(downs);
-                }
-                let (role, states) = tokio::join!(
+                let (role, states, name) = tokio::join!(
                     get_role_name(&self.conn, &sib_bus, sib_path.as_str()),
-                    get_state(&self.conn, &sib_bus, sib_path.as_str())
+                    get_state(&self.conn, &sib_bus, sib_path.as_str()),
+                    get_name(&self.conn, &sib_bus, sib_path.as_str())
                 );
-                if role.is_some_and(|r| {
+                let selectable = role.is_some_and(|r| {
                     matches!(
                         r.as_ref(),
                         "menu item" | "check menu item" | "radio menu item"
                     )
                 }) && has_state(&states, STATE_SENSITIVE)
-                    && has_state(&states, STATE_VISIBLE)
-                {
-                    downs += 1;
+                    && has_state(&states, STATE_VISIBLE);
+                if sib_bus == bus && sib_path.as_str() == path {
+                    target = Some(names.len());
+                    if !selectable {
+                        return None;
+                    }
+                }
+                if selectable {
+                    names.push(name);
                 }
             }
-            None
+            Some(ComboPopup {
+                combo_bus,
+                combo_path: combo_path.to_string(),
+                names,
+                target: target?,
+            })
         };
         tokio::time::timeout(Duration::from_secs(3), fut)
             .await
             .ok()?
+    }
+
+    /// Whether keyboard input would land in something that takes text: `Some(true)` if a focused
+    /// element of `window`'s app is editable (entry, editable text, terminal, document...),
+    /// `Some(false)` if elements are focused but none is, `None` if it cannot be told (app not
+    /// found, no cache, nothing focused). One `Cache.GetItems` round trip, no tree walk.
+    pub async fn focus_is_editable(&self, window: &WindowInfo) -> Option<bool> {
+        let fut = async {
+            let root_children = get_children(
+                &self.conn,
+                "org.a11y.atspi.Registry",
+                "/org/a11y/atspi/accessible/root",
+            )
+            .await
+            .ok()?;
+            let (nodes, _) = self.select_target_apps(&root_children, Some(window)).await;
+            let app = nodes.first()?;
+            let cache = fetch_app_cache(&self.conn, &app.bus_name).await?;
+            focus_editable_in(cache.values())
+        };
+        tokio::time::timeout(Duration::from_millis(400), fut)
+            .await
+            .ok()?
+    }
+
+    /// Run the object's first AT-SPI2 action (`org.a11y.atspi.Action.DoAction(0)`; "click" on GTK3
+    /// popup menu items). `false` if it has no such action or the call fails.
+    pub async fn do_default_action(&self, bus: &str, path: &str) -> bool {
+        let call = self.conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Action"),
+            "DoAction",
+            &(0i32,),
+        );
+        match tokio::time::timeout(Duration::from_secs(2), call).await {
+            Ok(Ok(reply)) => reply.body().deserialize::<bool>().unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Current accessible name of an object (empty on error).
+    pub async fn object_name(&self, bus: &str, path: &str) -> String {
+        get_name_timeout(&self.conn, bus, path, Duration::from_secs(2)).await
     }
 
     async fn select_target_apps(
@@ -866,6 +1050,7 @@ impl A11yClient {
                     lenient_showing: false,
                     in_document: false,
                     clip: None,
+                    origin: None,
                 })
                 .collect();
             return (all, None);
@@ -911,6 +1096,7 @@ impl A11yClient {
                         lenient_showing: false,
                         in_document: false,
                         clip: None,
+                        origin: Some(win.rect),
                     }],
                     Some(label),
                 );
@@ -952,6 +1138,7 @@ impl A11yClient {
                     lenient_showing: false,
                     in_document: false,
                     clip: None,
+                    origin: Some(win.rect),
                 }],
                 Some(name),
             );
@@ -1027,6 +1214,17 @@ fn select_depth1_windows(
                 keep[i] = true;
             }
         }
+    }
+
+    // The target window IS one of the kept dialogs (title == dialog name): the app's main frame
+    // is another toplevel, so leave its menu bar and widgets out of this window's view.
+    let win_name = win.title.trim().to_ascii_lowercase();
+    if !win_name.is_empty()
+        && candidates.iter().zip(&keep).any(|(c, k)| {
+            *k && is_modal_role(&c.role) && c.name.trim().to_ascii_lowercase() == win_name
+        })
+    {
+        return keep;
     }
 
     if frames.is_empty() {
@@ -1332,6 +1530,7 @@ fn cache_walk_candidates(
     cache: &HashMap<NodeKey, CachedItem>,
     app_node: &NodeRef,
     window: Option<&WindowInfo>,
+    tops: &[TopOrigin],
     max_depth: usize,
 ) -> Option<(Vec<CacheCandidate>, Vec<String>, usize)> {
     if cache.len() <= 1 {
@@ -1350,6 +1549,7 @@ fn cache_walk_candidates(
         modal: Option<usize>,
         in_document: bool,
         clip_cand: Option<usize>,
+        origin: Option<Rect>,
     }
 
     let mut queue: VecDeque<WalkEntry> = VecDeque::new();
@@ -1362,6 +1562,7 @@ fn cache_walk_candidates(
         modal: None,
         in_document: false,
         clip_cand: None,
+        origin: app_node.origin,
     });
 
     let mut candidates: Vec<CacheCandidate> = Vec::new();
@@ -1376,6 +1577,11 @@ fn cache_walk_candidates(
         visited_nodes += 1;
 
         let item = cache.get(&entry.key)?;
+        let entry_origin = if entry.depth == 1 {
+            origin_for(&item.name, tops, entry.origin)
+        } else {
+            entry.origin
+        };
         let mut role = role_name_from_id(item.role);
         if role == "text" && has_state(&item.states, STATE_EDITABLE) {
             role = Cow::Borrowed("entry");
@@ -1425,6 +1631,7 @@ fn cache_walk_candidates(
                 lenient_showing,
                 clip_cand: entry.clip_cand,
                 clip_only: true,
+                origin: entry_origin,
             });
         }
         if is_potentially_actionable_role(&role) && has_interface(&item.interfaces, "Component") {
@@ -1456,6 +1663,7 @@ fn cache_walk_candidates(
                 lenient_showing,
                 clip_cand: entry.clip_cand,
                 clip_only: false,
+                origin: entry_origin,
             });
         }
 
@@ -1488,6 +1696,7 @@ fn cache_walk_candidates(
                         modal: my_modal,
                         in_document: child_in_document,
                         clip_cand: child_clip_cand,
+                        origin: entry_origin,
                     });
                 }
             }
@@ -1501,6 +1710,7 @@ fn cache_walk_candidates(
                         modal: my_modal,
                         in_document: child_in_document,
                         clip_cand: child_clip_cand,
+                        origin: entry_origin,
                     });
                 }
             }
@@ -1572,6 +1782,27 @@ async fn fetch_cache_candidate_dynamic(
         extents,
         text_name,
         value,
+    }
+}
+
+/// A menu item of a combo box's popup list (item -> menu -> combo box). GTK3 reports these
+/// relative to the popup surface, whose position is unknown, and aligns the active item with the
+/// combo, so items above it get negative coordinates. They are kept despite the bogus rects: they
+/// are activated through AT-SPI2, never by pointer.
+fn is_combo_popup_item(role: &str, parent_el: Option<usize>, elements: &[UiElement]) -> bool {
+    if !matches!(role, "menu item" | "check menu item" | "radio menu item") {
+        return false;
+    }
+    let Some(parent) = parent_el.and_then(|i| elements.get(i)) else {
+        return false;
+    };
+    match parent.role.as_str() {
+        "combo box" => true,
+        "menu" => parent
+            .parent
+            .and_then(|i| elements.get(i))
+            .is_some_and(|g| g.role == "combo box"),
+        _ => false,
     }
 }
 
@@ -2326,6 +2557,43 @@ async fn get_toolkit_name(conn: &zbus::Connection, bus_name: &str, path: &str) -
     String::try_from(val).unwrap_or_default()
 }
 
+/// `(lowercased trimmed title, screen rect)` of one mapped window of the walked app.
+type TopOrigin = (String, Rect);
+
+/// Windows of `window`'s process (same pid), keyed by title, so each toplevel the walk meets can
+/// be given its own origin. Empty when the pid is unknown or no other windows were supplied.
+fn toplevel_origins(window: Option<&WindowInfo>, all: &[WindowInfo]) -> Vec<TopOrigin> {
+    let Some(win) = window else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|w| w.pid.is_some() && w.pid == win.pid)
+        .filter_map(|w| {
+            let t = w.title.trim().to_ascii_lowercase();
+            (!t.is_empty()).then_some((t, w.rect))
+        })
+        .collect()
+}
+
+/// A toplevel's own screen extents are usable as an origin only when non-empty and not the
+/// `0,0` some Wayland-native toolkits report for everything.
+fn usable_screen_origin(r: Rect) -> Option<Rect> {
+    (r.is_non_empty() && (r.x != 0 || r.y != 0)).then_some(r)
+}
+
+/// Origin of the depth-1 toplevel called `name`: its own window's rect when one matches by
+/// title, else `default` (the picked window's rect).
+fn origin_for(name: &str, tops: &[TopOrigin], default: Option<Rect>) -> Option<Rect> {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return default;
+    }
+    tops.iter()
+        .find(|(t, _)| *t == n)
+        .map(|(_, r)| *r)
+        .or(default)
+}
+
 /// Convert window-relative AT-SPI2 extents (`ATSPI_COORD_TYPE_WINDOW`) into logical
 /// screen coordinates using `window_rect`, with saturating arithmetic.
 fn normalize_rect(raw: Rect, window_rect: Option<Rect>) -> Rect {
@@ -2932,10 +3200,11 @@ mod tests {
             lenient_showing: false,
             in_document: false,
             clip: None,
+            origin: None,
         };
         let win = test_window("Target Window", true);
         let (cands, modals, visited) =
-            cache_walk_candidates(&cache, &app_node, Some(&win), DEFAULT_MAX_DEPTH)
+            cache_walk_candidates(&cache, &app_node, Some(&win), &[], DEFAULT_MAX_DEPTH)
                 .expect("complete cache walk");
 
         assert!(modals.is_empty());
@@ -2948,6 +3217,176 @@ mod tests {
         assert_eq!(cands[1].role, "slider");
         assert_eq!(cands[1].name, "Volume");
         assert_eq!(cands[1].fetch_value, ValueFetchKind::SliderReadout);
+    }
+
+    /// Main frame + child dialog of one app. Elements carry the origin of their OWN toplevel, and
+    /// a dialog target does not drag in the main frame's widgets (Qt menu bar quirk).
+    #[test]
+    fn cache_walk_gives_each_toplevel_its_own_origin() {
+        let bus: Arc<str> = Arc::from(":1.7");
+        let root = obj_path("/root");
+        let main = obj_path("/main");
+        let dlg = obj_path("/dlg");
+        let menu = obj_path("/main/menu");
+        let cancel = obj_path("/dlg/cancel");
+        let showing = state_bits(&[STATE_VISIBLE, STATE_SHOWING, STATE_ENABLED]);
+        let item = |path: &OwnedObjectPath,
+                    parent: &OwnedObjectPath,
+                    idx: i32,
+                    kids: i32,
+                    name: &str,
+                    role: u32|
+         -> RawCacheItemIndexed {
+            (
+                (bus.to_string(), path.clone()),
+                (bus.to_string(), root.clone()),
+                (bus.to_string(), parent.clone()),
+                idx,
+                kids,
+                vec!["org.a11y.atspi.Component".into()],
+                name.into(),
+                role,
+                String::new(),
+                showing.clone(),
+            )
+        };
+        let build = || {
+            build_cache_from_indexed_items(
+                vec![
+                    item(&root, &root, 0, 2, "vlc", 75),
+                    item(&main, &root, 0, 1, "Main", 23),
+                    item(&dlg, &root, 1, 1, "Open files", 16),
+                    item(&menu, &main, 0, 0, "Media", 35),
+                    item(&cancel, &dlg, 0, 0, "Cancel", 43),
+                ],
+                &bus,
+            )
+        };
+        let app_node = NodeRef {
+            bus_name: Arc::clone(&bus),
+            path: root.clone(),
+            depth: 0,
+            parent_el: None,
+            modal: None,
+            lenient_showing: false,
+            in_document: false,
+            clip: None,
+            origin: None,
+        };
+        let main_rect = Rect::new(22, 22, 1876, 1036);
+        let dlg_rect = Rect::new(623, 279, 654, 443);
+        let tops = vec![
+            ("main".to_string(), main_rect),
+            ("open files".to_string(), dlg_rect),
+        ];
+
+        // Main window picked (focus lag): the dialog's button still gets the DIALOG origin.
+        let mut main_win = test_window("Main", true);
+        main_win.rect = main_rect;
+        let mut app = app_node.clone();
+        app.origin = Some(main_rect);
+        let (cands, _, _) =
+            cache_walk_candidates(&build(), &app, Some(&main_win), &tops, DEFAULT_MAX_DEPTH)
+                .expect("walk");
+        let origin_of = |n: &str| cands.iter().find(|c| c.name == n).and_then(|c| c.origin);
+        assert_eq!(origin_of("Cancel"), Some(dlg_rect));
+        assert_eq!(origin_of("Media"), Some(main_rect));
+
+        // Dialog picked: the main frame's menu bar is left out.
+        let mut dlg_win = test_window("Open files", true);
+        dlg_win.rect = dlg_rect;
+        app.origin = Some(dlg_rect);
+        let (cands, _, _) =
+            cache_walk_candidates(&build(), &app, Some(&dlg_win), &tops, DEFAULT_MAX_DEPTH)
+                .expect("walk");
+        assert!(cands.iter().any(|c| c.name == "Cancel"));
+        assert!(!cands.iter().any(|c| c.name == "Media"));
+    }
+
+    #[test]
+    fn combo_popup_items_bypass_the_on_screen_filter() {
+        let el = |role: &str| UiElement {
+            role: role.into(),
+            ..Default::default()
+        };
+        let mut menu = el("menu");
+        menu.parent = Some(0);
+        let mut orphan_menu = el("menu");
+        orphan_menu.parent = Some(1);
+        let els = vec![el("combo box"), el("push button"), menu, orphan_menu];
+        assert!(is_combo_popup_item("menu item", Some(2), &els));
+        assert!(!is_combo_popup_item("menu item", Some(3), &els));
+        assert!(is_combo_popup_item("menu item", Some(0), &els));
+        assert!(is_combo_popup_item("radio menu item", Some(0), &els));
+        assert!(!is_combo_popup_item("menu item", Some(1), &els));
+        assert!(!is_combo_popup_item("menu item", None, &els));
+        assert!(!is_combo_popup_item("push button", Some(0), &els));
+    }
+
+    #[test]
+    fn editable_focus_detection() {
+        let focused = state_bits(&[STATE_FOCUSED, STATE_SHOWING]);
+        let editable = state_bits(&[STATE_FOCUSED, STATE_EDITABLE]);
+        assert!(is_editable_focus("entry", &focused, &[]));
+        assert!(is_editable_focus("terminal", &focused, &[]));
+        assert!(is_editable_focus("document web", &focused, &[]));
+        assert!(is_editable_focus("section", &editable, &[]));
+        assert!(is_editable_focus(
+            "combo box",
+            &focused,
+            &["org.a11y.atspi.EditableText".to_string()]
+        ));
+        assert!(!is_editable_focus("push button", &focused, &[]));
+        assert!(!is_editable_focus("combo box", &focused, &[]));
+    }
+
+    #[test]
+    fn focus_editable_in_distinguishes_editable_non_editable_and_none() {
+        let bus: Arc<str> = Arc::from(":1.1");
+        let item = |role: u32, bits: &[usize]| CachedItem {
+            bus: Arc::clone(&bus),
+            path: obj_path("/x"),
+            children: vec![],
+            interfaces: vec![],
+            name: String::new(),
+            role,
+            description: String::new(),
+            states: state_bits(bits),
+            declared_child_count: None,
+        };
+        let button = item(43, &[STATE_FOCUSED, STATE_SHOWING]);
+        let entry = item(79, &[STATE_FOCUSED, STATE_SHOWING]);
+        let idle = item(43, &[STATE_SHOWING]);
+        assert_eq!(role_name_from_id(79), "entry");
+        assert_eq!(focus_editable_in([&button, &idle].into_iter()), Some(false));
+        assert_eq!(focus_editable_in([&button, &entry].into_iter()), Some(true));
+        assert_eq!(focus_editable_in([&idle].into_iter()), None);
+    }
+
+    #[test]
+    fn screen_origin_rejects_degenerate_extents() {
+        assert!(usable_screen_origin(Rect::new(0, 0, 300, 200)).is_none());
+        assert!(usable_screen_origin(Rect::new(10, 10, 0, 200)).is_none());
+        assert!(usable_screen_origin(Rect::new(623, 279, 654, 443)).is_some());
+    }
+
+    #[test]
+    fn toplevel_origins_match_by_title_within_same_pid() {
+        let mut main = test_window("Main", false);
+        main.rect = Rect::new(22, 22, 800, 600);
+        let mut dlg = test_window("Open files", true);
+        dlg.rect = Rect::new(100, 100, 300, 200);
+        let mut other = test_window("Open files", false);
+        other.pid = Some(999);
+        other.rect = Rect::new(5, 5, 5, 5);
+        let tops = toplevel_origins(Some(&main), &[main.clone(), dlg.clone(), other]);
+        assert_eq!(tops.len(), 2);
+        assert_eq!(origin_for(" OPEN files ", &tops, None), Some(dlg.rect));
+        assert_eq!(
+            origin_for("unknown", &tops, Some(main.rect)),
+            Some(main.rect)
+        );
+        assert!(toplevel_origins(None, &[main]).is_empty());
     }
 
     #[test]
@@ -3005,9 +3444,11 @@ mod tests {
             lenient_showing: false,
             in_document: false,
             clip: None,
+            origin: None,
         };
-        let (cands, _, visited) = cache_walk_candidates(&cache, &app_node, None, DEFAULT_MAX_DEPTH)
-            .expect("cycle must terminate cleanly");
+        let (cands, _, visited) =
+            cache_walk_candidates(&cache, &app_node, None, &[], DEFAULT_MAX_DEPTH)
+                .expect("cycle must terminate cleanly");
         assert_eq!(visited, 3);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].name, "OK");

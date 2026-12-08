@@ -32,14 +32,27 @@ All notable changes to this project are documented here. The format follows
 - Drags pause after the press and before the release (Swing/Logisim drag and drop).
 - Snapshot diffs reset to a full view when the modal scope changes; the status class shows the window class
   instead of an id; the CLI ignores broken pipes.
-- `desktop_press` tool description notes that GTK popups can swallow the first click.
+- `desktop_press` tool description notes that GTK popups can swallow the first click, and recommends
+  `expect {state:"focused"}` before typing in web content.
+- `desktop_type` adds `warning: no editable element has focus; text may have gone nowhere` when elements are
+  focused but none can take text (one AT-SPI2 cache read, no walk); it still types.
 
 ### Fixed
 - B7: elements scrolled out of a list or scroll pane (GTK4 keeps recycled rows in the tree, with extents under
   the header bar) are no longer reported; elements are clipped against the nearest scroll container and the
   window, and recycled rows left in the AT-SPI cache are discarded.
-- B8: selecting an item of a GTK3 combo-box popup by `element_id` now uses the keyboard (`Home`, `Down` x n,
-  `Return`); a pointer click landed outside the popup, because its item rects are relative to the popup surface.
+- B8: selecting an item of a GTK3 combo-box popup by `element_id` or name target no longer clicks (the popup's item
+  rects are relative to the popup surface). It runs the item's AT-SPI2 `click` action, falling back to keys
+  relative to the highlighted item, then re-reads the combo and fails if it does not show the requested item.
+  Popup items above the combo (negative coordinates) are no longer dropped from the tree.
+- Qt child dialogs: name targets and snapshots clicked at the wrong offset (main-window origin instead of the
+  dialog's) when the dialog was not yet the focused window; each toplevel of an app now uses its own origin (read
+  from its own screen extents when the compositor has not listed it yet), and a dialog's snapshot no longer
+  includes the main window's menu bar.
+- Modal scope no longer hides an open dropdown (menu / combo popup items) that the toolkit does not tag as part
+  of the dialog.
+- `desktop_focus` on the window that was just snapshotted keeps the screenshot transform (`coord_space:"screenshot"`).
+- `text_format:"verbose"` keeps values and state flags (`="value"`, `[checked]`, `[expanded]`, `[collapsed]`).
 - GTK4 table rows and cells (nautilus list view) are mapped and named from their child labels.
 - Gecko: pruned on `VISIBLE` only (it rarely sets `SHOWING`), skipping background tabs; entry and combo values
   are read with a character-count-clamped `GetText`.

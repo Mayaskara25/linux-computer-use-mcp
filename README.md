@@ -92,7 +92,7 @@ linux-desktop-mcp sets `org.a11y.Status.IsEnabled = true` on the session bus whe
 | `desktop_wait_for` | Poll until a `target` or `window` `appears`/`disappears`, is `enabled`/`focused` or has a `value` (`timeout_ms` default 5000, max 30000); read-only, also usable inside a batch |
 | `desktop_wait` | Settle delay for UI transitions |
 
-**Name targets.** Anywhere an `element_id` is accepted (including `from_target`/`to_target` for drag and inside `desktop_batch`) you can pass `target: {"name": "Save", "role": "btn", "nth": 0, "exact": false}`. It is resolved at execution time from a fresh walk of the focused window (an open modal dialog is searched first): role by abbreviation (`btn`, `in`, `cmb`, `mi`, `tab`, `chk`...) or full name, name as a case-insensitive substring unless `exact`, `nth` in document order. No match retries until `timeout_ms` (default 1500, max 10000), then fails listing up to 8 candidates; several matches without `nth` use the first and say so (`matched 3; used first`). Prefer one `desktop_batch` with name targets and `expect` over several turns, e.g. `[{press target{name:"Save As",role:"mi"}, expect{window{title:"Save As"}}}, {type "x.odt"}, {press target{name:"Save",role:"btn"}, expect{target{name:"Save As"},state:"disappears"}}]`.
+**Name targets.** Anywhere an `element_id` is accepted (including `from_target`/`to_target` for drag and inside `desktop_batch`) you can pass `target: {"name": "Save", "role": "btn", "nth": 0, "exact": false}`. It is resolved at execution time from a fresh walk of the focused window (an open modal dialog is searched first): role by abbreviation (`btn`, `in`, `cmb`, `mi`, `tab`, `chk`...) or full name, name as a case-insensitive substring unless `exact`, `nth` in document order. No match retries until `timeout_ms` (default 1500, max 10000), then fails listing up to 8 candidates; several matches without `nth` use the first and say so (`matched 3; used first`). In web content, put `expect {target, state:"focused"}` on the click that should focus a field before `desktop_type` (a banner can steal the click; `desktop_type` also warns when nothing editable has focus). Prefer one `desktop_batch` with name targets and `expect` over several turns, e.g. `[{press target{name:"Save As",role:"mi"}, expect{window{title:"Save As"}}}, {type "x.odt"}, {press target{name:"Save",role:"btn"}, expect{target{name:"Save As"},state:"disappears"}}]`.
 
 `desktop_batch` waits `step_delay_ms` (default 60, 0-2000) between actions, which helps slow toolkits (GTK dialogs, Electron) register one step before the next.
 
@@ -189,10 +189,12 @@ Agents: Claude Code and Antigravity (Gemini). Apps, on Hyprland:
 
 - GTK3 and GTK4 apps (nautilus, gnome-text-editor, GTK file dialogs): accessibility tree, element IDs.
 - Firefox: accessibility tree (web forms, values, static text).
+- Qt (VLC, Qt5 under XWayland): works with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` set for the app, including child dialogs.
+- Chromium and Chrome: work when started with `--force-renderer-accessibility`.
 - ONLYOFFICE Desktop Editors: canvas needs vision (screenshots and coordinates); its native GTK file dialogs expose a tree.
 - Logisim-evolution: vision only.
 
-Other compositors and toolkits (Sway, X11, GNOME, KDE, Qt, Electron) are implemented but not tested; see [docs/TESTING.md](docs/TESTING.md) for the test plan and known issues.
+Other compositors and toolkits (Sway, X11, GNOME, KDE, Electron) are implemented but not tested; see [docs/TESTING.md](docs/TESTING.md) for the test plan and known issues.
 
 ## Project Docs
 

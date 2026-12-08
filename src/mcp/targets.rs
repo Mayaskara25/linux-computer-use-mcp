@@ -249,7 +249,12 @@ impl McpServer {
             None => {
                 let a11y = self.ensure_a11y().await?;
                 let snap = match a11y
-                    .snapshot_window(target.as_ref(), WALK_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+                    .snapshot_window_in(
+                        target.as_ref(),
+                        &windows,
+                        WALK_MAX_ELEMENTS,
+                        DEFAULT_MAX_DEPTH,
+                    )
                     .await
                 {
                     Ok(s) => s,
@@ -257,7 +262,12 @@ impl McpServer {
                         self.a11y = None;
                         self.ensure_a11y()
                             .await?
-                            .snapshot_window(target.as_ref(), WALK_MAX_ELEMENTS, DEFAULT_MAX_DEPTH)
+                            .snapshot_window_in(
+                                target.as_ref(),
+                                &windows,
+                                WALK_MAX_ELEMENTS,
+                                DEFAULT_MAX_DEPTH,
+                            )
                             .await?
                     }
                 };

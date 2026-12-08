@@ -139,11 +139,22 @@ pub fn verbose_body(el: &UiElement) -> String {
         " ({},{} {}x{})",
         el.rect.x, el.rect.y, el.rect.width, el.rect.height
     );
+    if let Some(v) = &el.value {
+        let _ = write!(out, " ={v:?}");
+    }
     if el.focused {
         out.push_str(" *focused");
     }
     if !el.enabled {
         out.push_str(" [disabled]");
+    }
+    if el.checked {
+        out.push_str(" [checked]");
+    }
+    match el.expanded {
+        Some(true) => out.push_str(" [expanded]"),
+        Some(false) => out.push_str(" [collapsed]"),
+        None => {}
     }
     out
 }
@@ -763,7 +774,7 @@ impl ElementMap {
             idxs.retain(|&i| self.is_descendant(i, r));
             scope_note = Some(format!("descendants of {root}"));
         } else if let Some(m) = self.active_modal(opts.scope_window) {
-            idxs.retain(|&i| self.elements[i].modal == Some(m));
+            idxs.retain(|&i| self.elements[i].modal == Some(m) || self.is_open_popup_item(i));
             scope_note = Some(format!(
                 "scoped to modal dialog {:?}; pass scope:\"window\" for all",
                 self.modals[m]
@@ -847,6 +858,34 @@ impl ElementMap {
     }
 
     /// True if `root` is a strict ancestor of element `i` (via the nearest-element parent chain).
+    /// A menu / menu item of an open dropdown (it hangs under a `menu` or a `combo box`), as
+    /// opposed to a menu-bar entry. Popups are separate toplevels some toolkits do not tag as part
+    /// of the modal dialog that opened them, yet they are what the user is interacting with.
+    fn is_open_popup_item(&self, i: usize) -> bool {
+        let popup_role = |r: &str| {
+            matches!(
+                r,
+                "menu" | "menu item" | "check menu item" | "radio menu item"
+            )
+        };
+        if !popup_role(&self.elements[i].role) {
+            return false;
+        }
+        let mut cur = self.elements[i].parent;
+        let mut hops = 0;
+        while let Some(p) = cur {
+            if matches!(self.elements[p].role.as_str(), "menu" | "combo box") {
+                return true;
+            }
+            hops += 1;
+            if hops > self.elements.len() {
+                break;
+            }
+            cur = self.elements[p].parent;
+        }
+        false
+    }
+
     fn is_descendant(&self, i: usize, root: usize) -> bool {
         let mut cur = self.elements[i].parent;
         let mut hops = 0;
@@ -1283,6 +1322,58 @@ mod tests {
     fn with(mut e: UiElement, f: impl FnOnce(&mut UiElement)) -> UiElement {
         f(&mut e);
         e
+    }
+
+    #[test]
+    fn verbose_body_keeps_value_and_state_flags() {
+        let mut el = fx("e1", "check box", "Wrap");
+        el.value = Some("Grace Hopper".into());
+        el.checked = true;
+        el.focused = true;
+        el.enabled = false;
+        el.expanded = Some(false);
+        let v = verbose_body(&el);
+        for want in [
+            "=\"Grace Hopper\"",
+            "*focused",
+            "[disabled]",
+            "[checked]",
+            "[collapsed]",
+        ] {
+            assert!(v.contains(want), "{want} missing from {v}");
+        }
+        el.expanded = Some(true);
+        assert!(verbose_body(&el).contains("[expanded]"));
+        // A plain element stays terse.
+        assert_eq!(
+            verbose_body(&fx("e2", "push button", "OK")),
+            "push button \"OK\" (0,0 0x0)"
+        );
+    }
+
+    #[test]
+    fn modal_view_includes_open_popup_items() {
+        // A dialog (modal 0) with a combo whose popup is a separate toplevel (modal None), plus
+        // the main window's menu bar entry, which stays out of the dialog's view.
+        let els = vec![
+            fx("e1", "menu item", "File"),
+            with(fx("e2", "push button", "Save"), |e| e.modal = Some(0)),
+            with(fx("e3", "combo box", "Type"), |e| e.modal = Some(0)),
+            with(fx("e4", "menu", ""), |e| e.parent = Some(2)),
+            with(fx("e5", "menu item", "One"), |e| e.parent = Some(3)),
+            with(fx("e6", "menu item", "Two"), |e| e.parent = Some(2)),
+        ];
+        let map = ElementMap::from_elements(els).with_modals(vec!["Save As".into()]);
+        let v = map
+            .view(&ViewOpts {
+                filter_role: Some("mi".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let text = format!("{:?}", v.lines);
+        assert!(text.contains("One") && text.contains("Two"), "{text}");
+        assert!(!text.contains("File"), "{text}");
+        assert!(v.scope_note.is_some());
     }
 
     #[test]

@@ -109,7 +109,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_press",
-            "description": "Click element_id, name target or (x, y). GTK popups may eat the first click: repeat or Return.",
+            "description": "Click element_id, target or (x, y). GTK popups eat 1st click; before typing on web, expect focused.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
@@ -190,7 +190,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_type",
-            "description": "Type text (US keycodes; clipboard paste for Unicode or use_clipboard).",
+            "description": "Type text (US keycodes; clipboard for Unicode). Warns if no editable element has focus.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
