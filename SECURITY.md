@@ -16,7 +16,7 @@ Fixes ship as a new patch release on crates.io and GitHub, and in the PKGBUILD.
 ## Reporting a vulnerability
 
 **Please don't open a public issue.** Report privately through GitHub:
-**[Report a vulnerability](https://github.com/Mayaskara25/linux-desktop-mcp/security/advisories/new)**
+**[Report a vulnerability](https://github.com/Mayaskara25/linux-computer-use-mcp/security/advisories/new)**
 (repo → Security → Advisories → Report a vulnerability).
 
 Include the version (`linux-desktop-mcp --version`), your desktop/compositor, the steps to reproduce, and the

@@ -1,6 +1,8 @@
 # linux-desktop-mcp
 
-[![crates.io](https://img.shields.io/crates/v/linux-desktop-mcp.svg)](https://crates.io/crates/linux-desktop-mcp) [![CI](https://github.com/Mayaskara25/linux-desktop-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mayaskara25/linux-desktop-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/linux-desktop-mcp.svg)](https://crates.io/crates/linux-desktop-mcp) [![CI](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> The repository is **linux-computer-use-mcp**; the crate, binary and package are named **`linux-desktop-mcp`**.
 
 > Native Computer-Use **MCP server & warm UNIX-socket CLI daemon** for Linux & Wayland (Hyprland, Sway, GNOME, KDE, X11) written in **Rust** — using live **AT-SPI2** accessibility trees + direct **`/dev/uinput`** virtual input, built for **Claude Code**, **Codex**, and **Antigravity**.
 
@@ -22,17 +24,17 @@ cargo install --locked linux-desktop-mcp
 
 **Prebuilt binary (x86_64):**
 ```bash
-curl -L https://github.com/Mayaskara25/linux-desktop-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+curl -L https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz | tar -xz
 install -Dm755 linux-desktop-mcp ~/.local/bin/linux-desktop-mcp
 ```
 
 **Arch Linux:** the AUR package is coming soon (AUR sign-ups are currently paused). Until then, build the same package from this repo:
 ```bash
-git clone https://github.com/Mayaskara25/linux-desktop-mcp && cd linux-desktop-mcp/packaging/aur
+git clone https://github.com/Mayaskara25/linux-computer-use-mcp && cd linux-computer-use-mcp/packaging/aur
 makepkg -si
 ```
 
-**Latest from git:** `cargo install --locked --git https://github.com/Mayaskara25/linux-desktop-mcp`
+**Latest from git:** `cargo install --locked --git https://github.com/Mayaskara25/linux-computer-use-mcp`
 
 Then give your desktop session `/dev/uinput` access (one-time; the AUR package installs this rule for you):
 
