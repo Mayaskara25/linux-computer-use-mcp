@@ -21,7 +21,7 @@ optdepends=(
 )
 install=$pkgname.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP') # TODO: set after tagging v0.2.1
+sha256sums=('09998908698ea51d7d62c5e2cee91e515bc32873a478aeff7e33683dbc40a9f1')
 
 prepare() {
   cd "$_srcname-$pkgver"

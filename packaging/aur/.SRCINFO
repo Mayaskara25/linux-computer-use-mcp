@@ -19,6 +19,6 @@ pkgbase = linux-desktop-mcp
 	optdepends = scrot: X11 screenshots fallback
 	optdepends = libnotify: overlay fallback notifications via notify-send
 	source = linux-desktop-mcp-0.2.1.tar.gz::https://github.com/Mayaskara25/linux-computer-use-mcp/archive/refs/tags/v0.2.1.tar.gz
-	sha256sums = SKIP
+	sha256sums = 09998908698ea51d7d62c5e2cee91e515bc32873a478aeff7e33683dbc40a9f1
 
 pkgname = linux-desktop-mcp
