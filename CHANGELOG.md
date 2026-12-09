@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-09
 
 ### Added
 - `desktop_zoom` (read-only): full-resolution crop of a screen or screenshot region with optional `2x`/`3x` nearest-neighbour upscaling and `max_width` cap; preserves the stored `coord_space:"screenshot"` transform.
@@ -14,6 +14,13 @@ All notable changes to this project are documented here. The format follows
 - Lock-screen guard: all mutating input and focus tools (including each step of `desktop_batch`) are refused while the session is locked (detected via logind `LockedHint` with `/proc` screen-locker detection for `hyprlock`/`swaylock`/`gtklock`/`waylock`). Read-only tools stay allowed; `doctor` reports the session lock state.
 - `desktop_get_text` never reads the contents of password fields, even when a toolkit exposes them unmasked.
 - Added SECURITY.md with private vulnerability reporting.
+- Pixel captures of a window on a workspace that isn't on screen are no longer silently wrong:
+  `desktop_ocr` refuses with the reason, and `desktop_snapshot` keeps the tree but omits the
+  screenshot (previously both captured whatever was visible at that position, i.e. another app).
+
+### Changed
+- The GitHub repository is now `Mayaskara25/linux-computer-use-mcp` (old URLs redirect). The crate,
+  binary and package keep the name `linux-desktop-mcp`.
 
 ## [0.2.0] - 2026-12-09
 

@@ -1,6 +1,6 @@
 [package]
 name = "linux-desktop-mcp"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Native Computer-Use MCP server for Linux & Wayland using live AT-SPI2 accessibility trees and direct /dev/uinput virtual input"
 license = "MIT"
