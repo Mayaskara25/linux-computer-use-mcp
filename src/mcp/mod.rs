@@ -317,6 +317,25 @@ const DEFAULT_STEP_DELAY_MS: u64 = 60;
 /// Pause between `desktop_batch` actions so slow toolkits (Swing) can process each one.
 /// Window a `window_id` argument selects: `all` = none, a selector/id/class/title substring, or
 /// (absent) the focused window.
+/// Why pixels captured at `win`'s rect would not show `win` (its workspace isn't on screen), or
+/// `None` when it is visible or visibility is unknown.
+fn offscreen_reason(win: &WindowInfo, visible: Option<&[String]>) -> Option<String> {
+    let visible = visible?;
+    if visible.iter().any(|ws| ws == &win.workspace) {
+        return None;
+    }
+    Some(format!(
+        "window {} is on workspace {}, which isn't visible (visible: {}); desktop_focus it first",
+        win.class,
+        win.workspace,
+        if visible.is_empty() {
+            "none".to_string()
+        } else {
+            visible.join(", ")
+        }
+    ))
+}
+
 fn pick_window(windows: &[WindowInfo], window_arg: Option<&str>) -> Result<Option<WindowInfo>> {
     Ok(match window_arg {
         Some("all") => None,
@@ -1375,6 +1394,17 @@ impl McpServer {
         });
         let logical_region = capture_region.or(self.cached_bounds);
 
+        // A window on a hidden workspace isn't what the screen shows at its rect: keep the tree,
+        // omit the screenshot.
+        let shot_block = match (&target_window, include_screenshot) {
+            (Some(w), true) => {
+                let visible = self.backend.visible_workspaces().await.ok().flatten();
+                offscreen_reason(w, visible.as_deref())
+            }
+            _ => None,
+        };
+        let include_screenshot = include_screenshot && shot_block.is_none();
+
         // Overlap AT-SPI2 walk and native screen capture concurrently when `include_screenshot` is true.
         // Note: native `grim` (~48 ms) + fast in-process bilinear RGB downscale (~4 ms) is ~3x faster
         // than `grim -s <scale>` (~184 ms due to single-threaded pixman resampling inside grim).
@@ -1460,7 +1490,9 @@ impl McpServer {
             None => "all registered apps".to_string(),
         };
 
-        let mut screenshot_note = String::new();
+        let mut screenshot_note = shot_block
+            .map(|r| format!(" | screenshot omitted: {r}"))
+            .unwrap_or_default();
         let mut image_block = None;
 
         if let Some(img) = captured_img {
@@ -1770,6 +1802,12 @@ impl McpServer {
                 };
                 let window_arg = args.get("window_id").and_then(Value::as_str);
                 let target_window = pick_window(&windows, window_arg)?;
+                if let Some(w) = &target_window {
+                    let visible = self.backend.visible_workspaces().await.ok().flatten();
+                    if let Some(reason) = offscreen_reason(w, visible.as_deref()) {
+                        bail!("OCR refused: {reason}");
+                    }
+                }
                 match target_window {
                     Some(w) => {
                         let rect = w.rect.intersect(bounds).ok_or_else(|| {
@@ -3987,6 +4025,91 @@ mod tests {
             let r = call(&mut srv, "desktop_zoom", bad).await;
             assert_eq!(r["isError"], true, "{r}");
         }
+    }
+
+    #[tokio::test]
+    async fn pixel_captures_refuse_windows_on_hidden_workspaces() {
+        use std::sync::{Arc, Mutex};
+
+        struct VisBackend {
+            windows: Vec<WindowInfo>,
+            visible: Option<Vec<String>>,
+            captures: Arc<Mutex<u32>>,
+        }
+
+        #[async_trait]
+        impl CompositorBackend for VisBackend {
+            fn name(&self) -> &'static str {
+                "vis-fake"
+            }
+            async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+                Ok(self.windows.clone())
+            }
+            async fn focus_window(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage> {
+                *self.captures.lock().unwrap() += 1;
+                let r = region.unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
+                Ok(RgbImage::new(r.width, r.height))
+            }
+            async fn desktop_bounds(&self) -> Result<Rect> {
+                Ok(Rect::new(0, 0, 1920, 1080))
+            }
+            async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+                Ok(self.visible.clone())
+            }
+        }
+
+        let shown = win("0x1", "kitty", "3", true);
+        let mut hidden = win("0x9", "calc", "9", false);
+        hidden.rect = Rect::new(610, 232, 700, 616);
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t20\t10\t38\t16\t92.0\tFile\n";
+        let mk_srv = |visible: Option<Vec<String>>, captures: Arc<Mutex<u32>>| {
+            let mut srv = McpServer::with_backend(
+                Box::new(VisBackend {
+                    windows: vec![shown.clone(), hidden.clone()],
+                    visible,
+                    captures,
+                }),
+                true,
+            );
+            srv.fake_ocr_tsv = Some(tsv.to_string());
+            srv
+        };
+
+        // Hidden workspace: refused before any capture, with a useful reason.
+        let captures = Arc::new(Mutex::new(0));
+        let mut srv = mk_srv(Some(vec!["3".into()]), captures.clone());
+        let r = call(&mut srv, "desktop_ocr", json!({ "window_id": "0x9" })).await;
+        assert_eq!(r["isError"], true, "{r}");
+        let t = text_of(&r);
+        assert!(
+            t.contains("workspace 9") && t.contains("desktop_focus"),
+            "{t}"
+        );
+        assert_eq!(*captures.lock().unwrap(), 0);
+
+        // Visible workspace: works.
+        let r = call(&mut srv, "desktop_ocr", json!({ "window_id": "0x1" })).await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(*captures.lock().unwrap(), 1);
+
+        // Visibility unknown (backend can't tell): not blocked.
+        let captures = Arc::new(Mutex::new(0));
+        let mut srv = mk_srv(None, captures.clone());
+        let r = call(&mut srv, "desktop_ocr", json!({ "window_id": "0x9" })).await;
+        assert!(r["isError"].is_null(), "{r}");
+        assert_eq!(*captures.lock().unwrap(), 1);
+
+        // The shared decision helper.
+        let vis = vec!["2".to_string(), "special:scratch".to_string()];
+        assert!(offscreen_reason(&hidden, Some(&vis)).is_some());
+        assert!(offscreen_reason(&hidden, None).is_none());
+        let mut on2 = hidden.clone();
+        on2.workspace = "2".into();
+        assert!(offscreen_reason(&on2, Some(&vis)).is_none());
     }
 
     #[tokio::test]

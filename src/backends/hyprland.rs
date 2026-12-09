@@ -475,6 +475,36 @@ impl CompositorBackend for HyprlandBackend {
         let monitors_json = self.query_json_bytes("monitors").await?;
         parse_desktop_bounds(&monitors_json)
     }
+
+    async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+        let monitors_json = self.query_json_bytes("monitors").await?;
+        parse_visible_workspaces(&monitors_json).map(Some)
+    }
+}
+
+#[derive(Deserialize)]
+struct HyprMonitorWorkspaces {
+    #[serde(default)]
+    disabled: bool,
+    #[serde(rename = "activeWorkspace", default)]
+    active: Option<HyprWorkspaceRef>,
+    #[serde(rename = "specialWorkspace", default)]
+    special: Option<HyprWorkspaceRef>,
+}
+
+/// Active (and shown special) workspace names of every enabled monitor.
+fn parse_visible_workspaces(monitors_json: &[u8]) -> Result<Vec<String>> {
+    let monitors: Vec<HyprMonitorWorkspaces> =
+        serde_json::from_slice(monitors_json).context("Failed to parse Hyprland monitors JSON")?;
+    let mut names = Vec::new();
+    for m in monitors.into_iter().filter(|m| !m.disabled) {
+        for ws in [m.active, m.special].into_iter().flatten() {
+            if !ws.name.is_empty() && !names.contains(&ws.name) {
+                names.push(ws.name);
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Window selectors are restricted to characters that cannot escape a Hyprland
@@ -563,6 +593,24 @@ pub(crate) fn decode_ppm_p6_to_rgb(mut data: Vec<u8>) -> Result<RgbImage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_visible_workspaces_from_monitors() {
+        let json = br#"[
+            { "name": "eDP-1", "disabled": false,
+              "activeWorkspace": { "id": 3, "name": "3" },
+              "specialWorkspace": { "id": 0, "name": "" } },
+            { "name": "HDMI-A-1", "disabled": false,
+              "activeWorkspace": { "id": 9, "name": "9" },
+              "specialWorkspace": { "id": -98, "name": "special:scratch" } },
+            { "name": "DP-2", "disabled": true,
+              "activeWorkspace": { "id": 5, "name": "5" } }
+        ]"#;
+        assert_eq!(
+            parse_visible_workspaces(json).unwrap(),
+            vec!["3", "9", "special:scratch"]
+        );
+    }
+
     use super::*;
     use tokio::net::UnixListener;
 

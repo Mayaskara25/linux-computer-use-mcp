@@ -38,6 +38,12 @@ pub trait CompositorBackend: Send + Sync {
     /// Preserves `(x, y)` origin so multi-monitor layouts with negative coordinates
     /// map accurately to `/dev/uinput` `ABS_X`/`ABS_Y`.
     async fn desktop_bounds(&self) -> Result<Rect>;
+    /// Names of the workspaces currently shown on some monitor, or `None` if the backend can't
+    /// tell. Pixel captures "of a window" are only meaningful when its workspace is visible;
+    /// otherwise the screen shows something else at that position.
+    async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     async fn screen_size(&self) -> Result<(u32, u32)> {
         let bounds = self.desktop_bounds().await?;
         Ok((bounds.width, bounds.height))
