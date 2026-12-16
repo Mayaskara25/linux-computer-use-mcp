@@ -345,6 +345,65 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
         })
 }
 
+/// `pointer:false` on a tool that supports background (AT-SPI) input.
+fn is_background_call(tool: &str, args: &Value) -> bool {
+    matches!(tool, "desktop_press" | "desktop_focus" | "desktop_type")
+        && args.get("pointer").and_then(Value::as_bool) == Some(false)
+}
+
+/// Optional `pointer` argument (default `true`).
+fn parse_pointer(args: &Value) -> Result<bool> {
+    match args.get("pointer") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bail!("`pointer` must be a boolean"),
+    }
+}
+
+/// Why background input on an element is refused by `--allow-workspace`: the window that owns
+/// the element (`window_key`, the snapshot's window; else the window under `center`) must be on
+/// an allowed workspace. The focused window is irrelevant.
+fn target_window_block_reason(
+    allowed: &[String],
+    windows: &[WindowInfo],
+    window_key: Option<&str>,
+    center: (i32, i32),
+) -> Option<String> {
+    if allowed.is_empty() {
+        return None;
+    }
+    match window_key.filter(|k| *k != "all") {
+        Some(key) => match windows.iter().find(|w| w.id == key) {
+            Some(w) if allowed.contains(&w.workspace) => None,
+            Some(w) => Some(format!(
+                "Input blocked: target window {} is on workspace {} (allowed: {})",
+                w.class,
+                w.workspace,
+                allowed_list(allowed)
+            )),
+            None => Some(format!(
+                "Input blocked: target window {key} not found (allowed: {})",
+                allowed_list(allowed)
+            )),
+        },
+        None => {
+            if windows
+                .iter()
+                .any(|w| allowed.contains(&w.workspace) && w.rect.contains(center.0, center.1))
+            {
+                None
+            } else {
+                Some(format!(
+                    "Input blocked: target element at ({}, {}) is not inside a window on an allowed workspace (allowed: {})",
+                    center.0,
+                    center.1,
+                    allowed_list(allowed)
+                ))
+            }
+        }
+    }
+}
+
 /// Warning line `desktop_type` appends when no focused element can take text.
 const NO_EDITABLE_FOCUS: &str =
     "warning: no editable element has focus; text may have gone nowhere";
@@ -544,6 +603,11 @@ pub(super) struct FakeAtspiNode {
     pub actions: Vec<String>,
     pub action_succeeds: bool,
     pub parent_selection: bool,
+    /// Implements `Component` (GrabFocus works).
+    pub grab_focus: bool,
+    /// Implements `EditableText`.
+    pub editable: bool,
+    pub text: String,
 }
 
 #[cfg(test)]
@@ -807,6 +871,66 @@ impl SharedDaemon {
         }
     }
 
+    /// `Component.GrabFocus` on `(bus, path)`; `Err` is the refusal reason (no prefix).
+    pub(super) async fn try_grab_focus(
+        &self,
+        bus: &str,
+        path: &str,
+    ) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        {
+            let mut guard = self.fake_atspi.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fake) = guard.as_mut() {
+                let node = fake.nodes.get(path).cloned().unwrap_or_default();
+                if !node.grab_focus {
+                    return Err("element does not implement AT-SPI Component (GrabFocus)".into());
+                }
+                fake.log.push(format!("grab_focus:{path}"));
+                return Ok(());
+            }
+        }
+        match self.ensure_a11y().await {
+            Ok(a11y) => a11y.grab_focus(bus, path).await,
+            Err(err) => Err(format!("AT-SPI bus unavailable: {err:#}")),
+        }
+    }
+
+    /// `EditableText` write on `(bus, path)`; `Err` is the refusal reason (no prefix).
+    pub(super) async fn try_write_text(
+        &self,
+        bus: &str,
+        path: &str,
+        text: &str,
+        replace: bool,
+    ) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        {
+            let mut guard = self.fake_atspi.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fake) = guard.as_mut() {
+                let node = fake.nodes.get(path).cloned().unwrap_or_default();
+                if !node.editable {
+                    return Err("element does not implement AT-SPI EditableText".into());
+                }
+                if replace {
+                    fake.log.push(format!("set_text:{path}:{text}"));
+                    if let Some(n) = fake.nodes.get_mut(path) {
+                        n.text = text.to_string();
+                    }
+                } else {
+                    fake.log.push(format!("insert_text:{path}:{text}"));
+                    if let Some(n) = fake.nodes.get_mut(path) {
+                        n.text.push_str(text);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        match self.ensure_a11y().await {
+            Ok(a11y) => a11y.write_editable_text(bus, path, text, replace).await,
+            Err(err) => Err(format!("AT-SPI bus unavailable: {err:#}")),
+        }
+    }
+
     async fn cursor_query_available(&self) -> bool {
         self.backend.cursor_pos().await.ok().flatten().is_some()
     }
@@ -854,6 +978,11 @@ impl SharedDaemon {
         if allowed.is_empty() {
             return Ok(());
         }
+        // `pointer:false` calls are checked against the window that owns the target element
+        // (`ClientSession::check_target_window`), not against the focused window.
+        if is_background_call(tool, args) {
+            return Ok(());
+        }
         let owned;
         let windows = match prefetched {
             Some(ws) => ws,
@@ -862,7 +991,9 @@ impl SharedDaemon {
                 &owned
             }
         };
-        let reason = if tool == "desktop_focus" {
+        let element_focus = args.get("element_id").is_some_and(|v| !v.is_null())
+            || args.get("target").is_some_and(|v| !v.is_null());
+        let reason = if tool == "desktop_focus" && !element_focus {
             let spec = args.get("window_id").and_then(Value::as_str).unwrap_or("");
             focus_block_reason(&allowed, windows, spec)
         } else {
@@ -1390,7 +1521,11 @@ impl ClientSession {
             "desktop_ocr" => self.tool_ocr(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_wait" => self.tool_wait(args).await,
-            "desktop_focus" => self.tool_focus(args, prefetched_windows.as_deref()).await,
+            "desktop_focus" => {
+                let input = input.expect("input_lock acquired for desktop_focus");
+                self.tool_focus(args, prefetched_windows.as_deref(), input)
+                    .await
+            }
             "desktop_press" => {
                 let input = input.expect("input_lock acquired for desktop_press");
                 self.tool_press(args, prefetched_windows.as_deref(), input)
@@ -1650,15 +1785,89 @@ impl ClientSession {
         Ok(vec![json!({ "type": "text", "text": text })])
     }
 
+    fn element_for(&self, id: &str) -> Result<crate::a11y::element_map::UiElement> {
+        self.elements.get(id).cloned().ok_or_else(|| {
+            anyhow!(
+                "Unknown element: `{id}` is unknown or stale in this session (run `desktop_snapshot` first)"
+            )
+        })
+    }
+
+    /// `--allow-workspace` check for input aimed at `el`: the window owning the element must be
+    /// on an allowed workspace (used for `pointer:false` and element-targeted focus/type).
+    async fn check_target_window(
+        &self,
+        el: &crate::a11y::element_map::UiElement,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<()> {
+        let allowed = self.daemon.allowed_workspaces();
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        let owned;
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => {
+                owned = self.daemon.backend.list_windows().await?;
+                &owned
+            }
+        };
+        if let Some(reason) = target_window_block_reason(
+            &allowed,
+            windows,
+            self.window_key.as_deref(),
+            el.rect.center(),
+        ) {
+            bail!("{reason}");
+        }
+        Ok(())
+    }
+
     async fn tool_focus(
         &mut self,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
+        input: &mut InputState,
     ) -> Result<Vec<Value>> {
+        if let Some(id) = args.get("element_id").and_then(Value::as_str) {
+            if args.get("window_id").is_some_and(|v| !v.is_null()) {
+                bail!("Give either `window_id` or `element_id`/`target`, not both");
+            }
+            let pointer = parse_pointer(args)?;
+            let el = self.element_for(id)?;
+            self.check_target_window(&el, prefetched).await?;
+            if !pointer {
+                if el.bus.is_empty() {
+                    bail!("pointer:false refused: element has no AT-SPI identity");
+                }
+                self.daemon
+                    .try_grab_focus(&el.bus, &el.path)
+                    .await
+                    .map_err(|m| anyhow!("pointer:false refused: {m}"))?;
+                return Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Focused `{}` via AT-SPI GrabFocus", el.name)
+                })]);
+            }
+            let (x, y) = el.rect.center();
+            self.daemon.check_point_workspace(x, y, prefetched).await?;
+            input
+                .ensure_uinput(&self.daemon)
+                .await?
+                .press(x, y, MouseButton::Left)
+                .await?;
+            input.record_pointer(&self.daemon, x, y);
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!("Focused `{}` by clicking at ({x}, {y})", el.name)
+            })]);
+        }
         let window_id = args
             .get("window_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("Missing required string `window_id`"))?;
+            .ok_or_else(|| {
+                anyhow!("Missing required string `window_id` (or `element_id`/`target`)")
+            })?;
         let allowed = self.daemon.allowed_workspaces();
         // When `--allow-workspace` is active, resolve selector to a concrete matched window ID
         // so Hyprland regex characters (like `.`) cannot redirect focus to a disallowed workspace.
@@ -2344,6 +2553,40 @@ impl ClientSession {
             bail!("`action` requires `element_id` or `target`");
         }
 
+        if !parse_pointer(args)? {
+            let id =
+                el_id.ok_or_else(|| anyhow!("pointer:false requires `element_id` or `target`"))?;
+            if button != MouseButton::Left && explicit_action.is_none() {
+                bail!("pointer:false refused: only the left button maps to an AT-SPI action");
+            }
+            let el = self.element_for(id)?;
+            self.check_target_window(&el, prefetched).await?;
+            if el.bus.is_empty() {
+                bail!("pointer:false refused: element has no AT-SPI identity");
+            }
+            let allow_sel = is_selectable_item_role(&el.role);
+            return match self
+                .daemon
+                .try_press_atspi(&el.bus, &el.path, explicit_action.as_deref(), allow_sel)
+                .await
+            {
+                Ok(Some(PressViaAtspi::Action(act))) => Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Activated `{}` via AT-SPI action `{act}` (pointer:false)", el.name)
+                })]),
+                Ok(Some(PressViaAtspi::Selection)) => Ok(vec![json!({
+                    "type": "text",
+                    "text": format!("Selected `{}` via AT-SPI Selection.SelectChild (pointer:false)", el.name)
+                })]),
+                Ok(None) => bail!(
+                    "pointer:false refused: `{}` ({}) has no usable AT-SPI action or Selection parent; no input was sent",
+                    el.name,
+                    el.role
+                ),
+                Err(msg) => bail!("pointer:false refused: {msg}"),
+            };
+        }
+
         if let Some(id) = el_id {
             if button == MouseButton::Left
                 && explicit_action.is_none()
@@ -2627,6 +2870,67 @@ impl ClientSession {
                     .collect::<Result<Vec<_>>>()?,
             ),
         };
+
+        let pointer = parse_pointer(args)?;
+        let replace = match args.get("replace") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`replace` must be a boolean"),
+        };
+        let el_id = args.get("element_id").and_then(Value::as_str);
+        if !pointer {
+            let id =
+                el_id.ok_or_else(|| anyhow!("pointer:false requires `element_id` or `target`"))?;
+            let el = self.element_for(id)?;
+            if is_secret_role(&el.role) {
+                bail!(
+                    "pointer:false refused: `{}` is a password field; the write cannot be verified without reading it",
+                    el.name
+                );
+            }
+            self.check_target_window(&el, prefetched).await?;
+            if el.bus.is_empty() {
+                bail!("pointer:false refused: element has no AT-SPI identity");
+            }
+            self.daemon
+                .try_write_text(&el.bus, &el.path, text, replace)
+                .await
+                .map_err(|m| anyhow!("pointer:false refused: {m}"))?;
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!(
+                    "{} {} chars into `{}` via AT-SPI EditableText.{} (no keystrokes, no clipboard)",
+                    if replace { "Replaced contents with" } else { "Inserted" },
+                    text.chars().count(),
+                    el.name,
+                    if replace { "SetTextContents" } else { "InsertText" }
+                )
+            })]);
+        }
+        if let Some(id) = el_id {
+            // Focus the target first: AT-SPI GrabFocus, else a pointer click.
+            let el = self.element_for(id)?;
+            self.check_target_window(&el, prefetched).await?;
+            let grabbed =
+                !el.bus.is_empty() && self.daemon.try_grab_focus(&el.bus, &el.path).await.is_ok();
+            if !grabbed {
+                let (x, y) = el.rect.center();
+                self.daemon.check_point_workspace(x, y, prefetched).await?;
+                input
+                    .ensure_uinput(&self.daemon)
+                    .await?
+                    .press(x, y, MouseButton::Left)
+                    .await?;
+                input.record_pointer(&self.daemon, x, y);
+            }
+        }
+        if replace {
+            input
+                .ensure_uinput(&self.daemon)
+                .await?
+                .hotkey(&["ctrl".to_string(), "a".to_string()])
+                .await?;
+        }
 
         let use_clipboard = force_clipboard || !is_direct_typeable(text);
         let focused_win = match prefetched {
@@ -5256,6 +5560,7 @@ mod tests {
                 actions: vec![],
                 action_succeeds: false,
                 parent_selection: true,
+                ..Default::default()
             },
         );
         daemon.set_fake_atspi(fake);
@@ -5328,5 +5633,299 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- pointer:false (background input) ----
+
+    struct TwoWsBackend;
+
+    #[async_trait]
+    impl CompositorBackend for TwoWsBackend {
+        fn name(&self) -> &'static str {
+            "two-ws"
+        }
+        async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+            Ok(vec![
+                win("0x1", "allowed-app", "9", false),
+                win("0x2", "other-app", "1", true),
+            ])
+        }
+        async fn focus_window(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+            Ok(RgbImage::new(16, 16))
+        }
+        async fn desktop_bounds(&self) -> Result<Rect> {
+            Ok(Rect::new(0, 0, 1920, 1080))
+        }
+    }
+
+    fn bg_daemon(
+        tag: &str,
+        backend: Box<dyn CompositorBackend>,
+        read_only: bool,
+    ) -> (Arc<SharedDaemon>, PathBuf) {
+        let dir = temp_state_dir(tag);
+        let daemon = SharedDaemon::with_state_dir(backend, read_only, dir.clone());
+        let map = ElementMap::from_elements(vec![
+            mk("push button", "NoActions", "/plain"),
+            mk("entry", "Name", "/entry"),
+            mk("password text", "Secret", "/pw"),
+            mk("push button", "Go", "/go"),
+        ]);
+        daemon.set_fake_walks(vec![map]);
+        let mut fake = FakeAtspi::default();
+        fake.nodes.insert("/plain".into(), FakeAtspiNode::default());
+        fake.nodes.insert(
+            "/entry".into(),
+            FakeAtspiNode {
+                grab_focus: true,
+                editable: true,
+                ..Default::default()
+            },
+        );
+        fake.nodes.insert(
+            "/pw".into(),
+            FakeAtspiNode {
+                grab_focus: true,
+                editable: true,
+                ..Default::default()
+            },
+        );
+        fake.nodes.insert(
+            "/go".into(),
+            FakeAtspiNode {
+                actions: vec!["click".into()],
+                action_succeeds: true,
+                ..Default::default()
+            },
+        );
+        daemon.set_fake_atspi(fake);
+        (daemon, dir)
+    }
+
+    #[tokio::test]
+    async fn pointer_false_refuses_missing_interface_and_passwords_without_input() {
+        let (daemon, dir) = bg_daemon("bg-refuse", Box::new(DummyBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+
+        for (tool, args) in [
+            (
+                "desktop_press",
+                json!({ "element_id": "e1", "pointer": false }),
+            ),
+            (
+                "desktop_focus",
+                json!({ "element_id": "e1", "pointer": false }),
+            ),
+            (
+                "desktop_type",
+                json!({ "element_id": "e1", "pointer": false, "text": "x" }),
+            ),
+            (
+                "desktop_type",
+                json!({ "element_id": "e3", "pointer": false, "text": "hunter2", "replace": true }),
+            ),
+        ] {
+            let mut a = args.clone();
+            a["observe"] = json!("none");
+            let r = call_session(&mut sess, tool, a).await;
+            assert_eq!(r["isError"], true, "{tool}: {r}");
+            assert!(
+                text_of(&r).starts_with("pointer:false refused:"),
+                "{tool}: {}",
+                text_of(&r)
+            );
+        }
+        // Nothing was written, and no uinput device was ever created.
+        assert!(
+            daemon.fake_atspi_log().is_empty(),
+            "{:?}",
+            daemon.fake_atspi_log()
+        );
+        assert!(daemon.input_lock.lock().await.uinput.is_none());
+        let pw = call_session(
+            &mut sess,
+            "desktop_type",
+            json!({ "element_id": "e3", "pointer": false, "text": "x", "observe": "none" }),
+        )
+        .await;
+        assert!(text_of(&pw).contains("password"), "{}", text_of(&pw));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pointer_false_uses_atspi_press_focus_and_editable_text() {
+        let (daemon, dir) = bg_daemon("bg-ok", Box::new(DummyBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        for (tool, args) in [
+            (
+                "desktop_press",
+                json!({ "element_id": "e4", "pointer": false }),
+            ),
+            (
+                "desktop_focus",
+                json!({ "element_id": "e2", "pointer": false }),
+            ),
+            (
+                "desktop_type",
+                json!({ "element_id": "e2", "pointer": false, "text": "ab" }),
+            ),
+            (
+                "desktop_type",
+                json!({ "target": { "name": "Name", "role": "entry" }, "pointer": false, "text": "cd", "replace": true }),
+            ),
+        ] {
+            let mut a = args.clone();
+            a["observe"] = json!("none");
+            let r = call_session(&mut sess, tool, a).await;
+            assert!(r["isError"].is_null(), "{tool}: {}", text_of(&r));
+        }
+        assert_eq!(
+            daemon.fake_atspi_log(),
+            vec![
+                "action:/go:0:click",
+                "grab_focus:/entry",
+                "insert_text:/entry:ab",
+                "set_text:/entry:cd"
+            ]
+        );
+        assert!(daemon.input_lock.lock().await.uinput.is_none());
+        // Background input shows as controlling.
+        assert_eq!(
+            activity::classify_tool("desktop_press", &json!({ "pointer": false })),
+            Some(activity::Activity::Controlling)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pointer_false_is_refused_by_stop_lock_and_read_only() {
+        use crate::session_lock::{LOCKED_MESSAGE, LockState, StaticLockProbe};
+        let calls = [
+            (
+                "desktop_press",
+                json!({ "element_id": "e4", "pointer": false }),
+            ),
+            (
+                "desktop_focus",
+                json!({ "element_id": "e2", "pointer": false }),
+            ),
+            (
+                "desktop_type",
+                json!({ "element_id": "e2", "pointer": false, "text": "x" }),
+            ),
+        ];
+        // Panic stop.
+        let (daemon, dir) = bg_daemon("bg-stop", Box::new(DummyBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        activity::engage_stop(&dir).unwrap();
+        for (tool, args) in &calls {
+            let r = call_session(&mut sess, tool, args.clone()).await;
+            assert_eq!(r["isError"], true);
+            assert!(text_of(&r).contains("panic stop is active"), "{tool}");
+        }
+        // Session lock.
+        let (daemon, dir2) = bg_daemon("bg-lock", Box::new(DummyBackend), false);
+        daemon.set_lock_guard(SessionLockGuard::with_probe(
+            Arc::new(StaticLockProbe(LockState::Locked)),
+            Duration::ZERO,
+        ));
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        for (tool, args) in &calls {
+            let r = call_session(&mut sess, tool, args.clone()).await;
+            assert!(text_of(&r).contains(LOCKED_MESSAGE), "{tool}");
+        }
+        assert!(daemon.fake_atspi_log().is_empty());
+        // --read-only.
+        let (daemon, dir3) = bg_daemon("bg-ro", Box::new(DummyBackend), true);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        for (tool, args) in &calls {
+            let r = call_session(&mut sess, tool, args.clone()).await;
+            assert!(text_of(&r).contains("Read-only mode"), "{tool}");
+        }
+        assert!(daemon.fake_atspi_log().is_empty());
+        for d in [dir, dir2, dir3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_false_workspace_guard_checks_the_target_window_not_the_focus() {
+        let (daemon, dir) = bg_daemon("bg-ws", Box::new(TwoWsBackend), false);
+        daemon.set_allowed_workspaces(vec!["9".into()]);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+
+        // Element lives in 0x1 (workspace 9, allowed) while the focused window is on workspace 1.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        let ok = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert!(ok["isError"].is_null(), "{}", text_of(&ok));
+        // The same call with the pointer is still judged by the focused window.
+        let blocked = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(blocked["isError"], true);
+        assert!(
+            text_of(&blocked).starts_with("Input blocked: "),
+            "{}",
+            text_of(&blocked)
+        );
+
+        // Element lives in 0x2 (workspace 1, not allowed) even though that window has focus.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x2" })).await;
+        for (tool, args) in [
+            (
+                "desktop_press",
+                json!({ "element_id": "e4", "pointer": false }),
+            ),
+            (
+                "desktop_focus",
+                json!({ "element_id": "e2", "pointer": false }),
+            ),
+            (
+                "desktop_type",
+                json!({ "element_id": "e2", "pointer": false, "text": "x" }),
+            ),
+        ] {
+            let mut a = args.clone();
+            a["observe"] = json!("none");
+            let r = call_session(&mut sess, tool, a).await;
+            assert_eq!(r["isError"], true, "{tool}");
+            let t = text_of(&r);
+            assert!(
+                t.starts_with("Input blocked: ") && t.contains("allowed:"),
+                "{t}"
+            );
+        }
+        assert_eq!(daemon.fake_atspi_log(), vec!["action:/go:0:click"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_window_guard_decisions() {
+        let allowed = vec!["9".to_string()];
+        let wins = vec![win("0x1", "a", "9", false), win("0x2", "b", "1", true)];
+        let c = (10, 10);
+        assert!(target_window_block_reason(&[], &wins, Some("0x2"), c).is_none());
+        assert!(target_window_block_reason(&allowed, &wins, Some("0x1"), c).is_none());
+        assert!(target_window_block_reason(&allowed, &wins, Some("0x2"), c).is_some());
+        assert!(target_window_block_reason(&allowed, &wins, Some("gone"), c).is_some());
+        // No owning window known ("all" snapshot): the point must be inside an allowed window.
+        let r = target_window_block_reason(&allowed, &wins, Some("all"), (5000, 5000));
+        assert!(r.unwrap().contains("allowed: 9"));
     }
 }

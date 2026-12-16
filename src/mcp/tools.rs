@@ -100,11 +100,15 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_focus",
-            "description": "Focus a window by window_id.",
+            "description": "Focus a window (window_id) or an element (element_id/target; pointer:false = GrabFocus).",
             "inputSchema": {
                 "type": "object",
-                "properties": observed(json!({ "window_id": { "type": "string" } })),
-                "required": ["window_id"]
+                "properties": observed(json!({
+                    "window_id": { "type": "string" },
+                    "element_id": { "type": "string" },
+                    "target": target_ref(),
+                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." }
+                }))
             }
         },
         {
@@ -119,6 +123,7 @@ pub fn tool_definitions() -> &'static Value {
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
+                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
                     "coord_space": coord_space()
                 }))
             }
@@ -191,11 +196,15 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_type",
-            "description": "Type text (US keycodes; clipboard for Unicode). Warns if no editable element has focus.",
+            "description": "Type text (US keycodes; clipboard for Unicode); pointer:false writes via AT-SPI EditableText.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
                     "text": { "type": "string" },
+                    "element_id": { "type": "string", "description": "Focus this element first." },
+                    "target": target_ref(),
+                    "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
+                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
                     "use_clipboard": { "type": "boolean" },
                     "restore_clipboard": { "type": "boolean" },
                     "paste_keys": { "type": "array", "items": { "type": "string" }, "description": "Override paste chord." }
@@ -314,8 +323,8 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
-    /// Hard ceiling after the Phase 6 + 0.2.1 additions (name targets, wait_for, expect, zoom, ocr).
-    const BYTES_BUDGET: usize = 11400;
+    /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor).
+    const BYTES_BUDGET: usize = 12400;
 
     #[test]
     fn tool_list_is_small_and_complete() {

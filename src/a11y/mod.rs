@@ -1243,6 +1243,125 @@ impl A11yClient {
         Ok(None)
     }
 
+    /// Interface names (`org.a11y.atspi.*`) implemented by `(bus, path)`; empty on error.
+    pub async fn interfaces(&self, bus: &str, path: &str) -> Vec<String> {
+        let call = self.conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Accessible"),
+            "GetInterfaces",
+            &(),
+        );
+        match tokio::time::timeout(Duration::from_secs(2), call).await {
+            Ok(Ok(reply)) => reply
+                .body()
+                .deserialize::<Vec<String>>()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `org.a11y.atspi.Component.GrabFocus` (background focus, no pointer). `Err` carries the
+    /// reason without the `pointer:false refused:` prefix.
+    pub async fn grab_focus(&self, bus: &str, path: &str) -> std::result::Result<(), String> {
+        let ifaces = self.interfaces(bus, path).await;
+        if !ifaces.iter().any(|i| i.ends_with("Component")) {
+            return Err("element does not implement AT-SPI Component (GrabFocus)".to_string());
+        }
+        let call = self.conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Component"),
+            "GrabFocus",
+            &(),
+        );
+        match tokio::time::timeout(Duration::from_secs(2), call).await {
+            Ok(Ok(reply)) if reply.body().deserialize::<bool>().unwrap_or(false) => Ok(()),
+            Ok(Ok(_)) => Err("AT-SPI GrabFocus returned false".to_string()),
+            Ok(Err(e)) => Err(format!("AT-SPI GrabFocus failed: {e}")),
+            Err(_) => Err("AT-SPI GrabFocus timed out (2s)".to_string()),
+        }
+    }
+
+    /// Write `text` through `org.a11y.atspi.EditableText`: `SetTextContents` when `replace`, else
+    /// `InsertText` at the caret. `Err` carries the reason without the refusal prefix.
+    pub async fn write_editable_text(
+        &self,
+        bus: &str,
+        path: &str,
+        text: &str,
+        replace: bool,
+    ) -> std::result::Result<(), String> {
+        let ifaces = self.interfaces(bus, path).await;
+        if !ifaces.iter().any(|i| i.ends_with("EditableText")) {
+            return Err("element does not implement AT-SPI EditableText".to_string());
+        }
+        let fut = async {
+            if replace {
+                let reply = self
+                    .conn
+                    .call_method(
+                        Some(bus),
+                        path,
+                        Some("org.a11y.atspi.EditableText"),
+                        "SetTextContents",
+                        &(text,),
+                    )
+                    .await
+                    .map_err(|e| format!("AT-SPI SetTextContents failed: {e}"))?;
+                return if reply.body().deserialize::<bool>().unwrap_or(false) {
+                    Ok(())
+                } else {
+                    Err("AT-SPI SetTextContents returned false".to_string())
+                };
+            }
+            let pos = self.caret_offset(bus, path).await;
+            let len = i32::try_from(text.len()).map_err(|_| "text too long".to_string())?;
+            let reply = self
+                .conn
+                .call_method(
+                    Some(bus),
+                    path,
+                    Some("org.a11y.atspi.EditableText"),
+                    "InsertText",
+                    &(pos, text, len),
+                )
+                .await
+                .map_err(|e| format!("AT-SPI InsertText failed: {e}"))?;
+            if reply.body().deserialize::<bool>().unwrap_or(false) {
+                Ok(())
+            } else {
+                Err("AT-SPI InsertText returned false".to_string())
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap_or_else(|_| Err("AT-SPI EditableText write timed out (2s)".to_string()))
+    }
+
+    /// `Text.CaretOffset`, else `Text.CharacterCount` (append), else 0.
+    async fn caret_offset(&self, bus: &str, path: &str) -> i32 {
+        for prop in ["CaretOffset", "CharacterCount"] {
+            if let Ok(reply) = self
+                .conn
+                .call_method(
+                    Some(bus),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.a11y.atspi.Text", prop),
+                )
+                .await
+                && let Ok(v) = reply.body().deserialize::<OwnedValue>()
+                && let Ok(n) = i32::try_from(v)
+                && n >= 0
+            {
+                return n;
+            }
+        }
+        0
+    }
+
     /// Current accessible name of an object (empty on error).
     pub async fn object_name(&self, bus: &str, path: &str) -> String {
         get_name_timeout(&self.conn, bus, path, Duration::from_secs(2)).await

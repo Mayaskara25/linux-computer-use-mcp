@@ -220,6 +220,8 @@ fn target_keys(tool: &str) -> &'static [(&'static str, &'static str)] {
         | "desktop_double_click"
         | "desktop_long_press"
         | "desktop_scroll"
+        | "desktop_focus"
+        | "desktop_type"
         | "desktop_get_text" => &[("target", "element_id")],
         "desktop_drag" => &[("from_target", "from_id"), ("to_target", "to_id")],
         _ => &[],
