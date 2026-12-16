@@ -30,7 +30,7 @@ pub fn unit_file(exe: &Path) -> String {
     format!(
         "[Unit]\n\
          Description=linux-desktop-mcp daemon (local socket for saathi and CLI clients)\n\
-         Documentation=https://github.com/Mayaskara/linux-desktop-mcp\n\
+         Documentation=https://github.com/Mayaskara25/linux-computer-use-mcp\n\
          After=graphical-session.target\n\
          PartOf=graphical-session.target\n\
          \n\
