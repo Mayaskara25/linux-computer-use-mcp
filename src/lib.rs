@@ -6,5 +6,6 @@ pub mod input;
 pub mod mcp;
 pub mod overlay;
 pub mod session_lock;
+pub mod setup;
 pub mod types;
 pub mod vision;

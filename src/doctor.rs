@@ -74,6 +74,7 @@ pub async fn run_doctor() -> bool {
         ),
     };
 
+    let daemon_socket = check_daemon_socket().await;
     let mut checks = vec![
         compositor,
         check_uinput(),
@@ -83,6 +84,7 @@ pub async fn run_doctor() -> bool {
         check_overlay_running(),
         check_stop_state(),
         lock_state,
+        daemon_socket,
     ];
     checks.extend(tool_checks_for_compositor(&kind));
     checks.push(check_tool(
@@ -90,6 +92,13 @@ pub async fn run_doctor() -> bool {
         "tesseract",
         false,
         "Install `tesseract` with English data for `desktop_ocr` (e.g. `sudo pacman -S tesseract tesseract-data-eng` or `sudo apt install tesseract-ocr tesseract-ocr-eng`).",
+    ));
+
+    checks.push(check_tool(
+        "saathi (optional companion)",
+        "saathi",
+        false,
+        "Optional: install `saathi` for the voice/CLI assistant that talks to this daemon.",
     ));
 
     println!("linux-desktop-mcp doctor\n");
@@ -292,6 +301,80 @@ async fn check_lock_state() -> CheckResult {
     }
 }
 
+/// `desktopProtocol` from a JSON-RPC `initialize` reply line, if present.
+pub(crate) fn parse_handshake_protocol(line: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    v.pointer("/result/desktopProtocol")?.as_u64()
+}
+
+/// Is a `serve --socket` daemon answering on the default socket, and which `desktopProtocol`?
+async fn check_daemon_socket() -> CheckResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const NAME: &str = "Daemon socket";
+    let path = crate::mcp::default_socket_path();
+    let fix = "Run `linux-desktop-mcp setup` to install and start the systemd user service, or `linux-desktop-mcp serve --socket`.";
+    if !path.exists() {
+        return CheckResult {
+            name: NAME,
+            status: CheckStatus::Warn,
+            detail: format!("no daemon socket at {} (optional)", path.display()),
+            fix: Some(fix.to_string()),
+        };
+    }
+    let probe = async {
+        let stream = tokio::net::UnixStream::connect(&path).await?;
+        let (rd, mut wr) = stream.into_split();
+        wr.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"doctor\"}}}\n",
+        )
+        .await?;
+        let mut line = String::new();
+        BufReader::new(rd).read_line(&mut line).await?;
+        Ok::<_, std::io::Error>(line)
+    };
+    match tokio::time::timeout(OVERLAY_PROBE_TIMEOUT, probe).await {
+        Ok(Ok(line)) => match parse_handshake_protocol(&line) {
+            Some(v) if v == u64::from(crate::mcp::DESKTOP_PROTOCOL_VERSION) => CheckResult {
+                name: NAME,
+                status: CheckStatus::Ok,
+                detail: format!("{} answers, desktopProtocol {v}", path.display()),
+                fix: None,
+            },
+            Some(v) => CheckResult {
+                name: NAME,
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "{} answers desktopProtocol {v}, this binary speaks {}",
+                    path.display(),
+                    crate::mcp::DESKTOP_PROTOCOL_VERSION
+                ),
+                fix: Some("Restart the daemon so it runs this binary: `systemctl --user restart linux-desktop-mcp`.".to_string()),
+            },
+            None => CheckResult {
+                name: NAME,
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} answers but without desktopProtocol (pre-0.3 daemon?)",
+                    path.display()
+                ),
+                fix: Some("Restart the daemon with the current binary.".to_string()),
+            },
+        },
+        Ok(Err(err)) => CheckResult {
+            name: NAME,
+            status: CheckStatus::Warn,
+            detail: format!("{} exists but did not answer: {err} (stale socket?)", path.display()),
+            fix: Some(fix.to_string()),
+        },
+        Err(_) => CheckResult {
+            name: NAME,
+            status: CheckStatus::Warn,
+            detail: format!("{} did not answer within 2s", path.display()),
+            fix: Some(fix.to_string()),
+        },
+    }
+}
+
 fn compositor_fix_hint(kind: &CompositorKind) -> String {
     match kind {
         CompositorKind::Hyprland => {
@@ -393,7 +476,7 @@ async fn check_compositor(kind: &CompositorKind) -> CheckResult {
     }
 }
 
-fn check_uinput() -> CheckResult {
+pub(crate) fn check_uinput() -> CheckResult {
     let path = Path::new("/dev/uinput");
     if !path.exists() {
         return CheckResult {
@@ -724,6 +807,19 @@ mod tests {
                 "Clipboard helper (xclip)",
             ]
         );
+    }
+
+    #[test]
+    fn parses_desktop_protocol_from_initialize_reply() {
+        assert_eq!(
+            parse_handshake_protocol(r#"{"jsonrpc":"2.0","id":1,"result":{"desktopProtocol":1}}"#),
+            Some(1)
+        );
+        assert_eq!(
+            parse_handshake_protocol(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+            None
+        );
+        assert_eq!(parse_handshake_protocol("not json"), None);
     }
 
     #[test]

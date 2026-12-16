@@ -1,0 +1,284 @@
+//! `linux-desktop-mcp setup`: install and enable the systemd user unit that runs
+//! `serve --socket`, so local clients (`saathi`, CLI scripts) find a warm daemon.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::doctor::{CheckStatus, check_uinput};
+
+pub const UNIT_NAME: &str = "linux-desktop-mcp.service";
+
+/// Quote one `ExecStart=` word the way systemd expects (double quotes, `\` and `"` escaped,
+/// `%` doubled so specifiers aren't expanded).
+fn systemd_quote(word: &str) -> String {
+    let mut out = String::from("\"");
+    for c in word.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Contents of the user unit for the binary at `exe`.
+pub fn unit_file(exe: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=linux-desktop-mcp daemon (local socket for saathi and CLI clients)\n\
+         Documentation=https://github.com/Mayaskara/linux-desktop-mcp\n\
+         After=graphical-session.target\n\
+         PartOf=graphical-session.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={} serve --socket\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         \n\
+         [Install]\n\
+         WantedBy=graphical-session.target\n",
+        systemd_quote(&exe.to_string_lossy())
+    )
+}
+
+/// `<config_home>/systemd/user/linux-desktop-mcp.service`, where `config_home` is
+/// `$XDG_CONFIG_HOME` (if absolute) else `$HOME/.config`.
+pub fn unit_path_in(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+    let base = match xdg_config_home.filter(|p| p.is_absolute()) {
+        Some(p) => p.to_path_buf(),
+        None => home
+            .context("neither XDG_CONFIG_HOME nor HOME is set")?
+            .join(".config"),
+    };
+    Ok(base.join("systemd/user").join(UNIT_NAME))
+}
+
+fn unit_path_from_env() -> Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    unit_path_in(xdg.as_deref(), home.as_deref())
+}
+
+/// Write `content` to `path` (creating parent directories), mode 0644.
+pub fn write_unit(path: &Path, content: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = path.parent().context("unit path has no parent directory")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+/// Options of `linux-desktop-mcp setup`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetupOptions {
+    /// Only print the unit to stdout; write nothing.
+    pub print: bool,
+    /// Write the unit but do not call `systemctl`.
+    pub no_enable: bool,
+}
+
+/// Run `setup`. `systemctl` runs `systemctl --user <args…>` (injected so tests never call it).
+/// Returns `Ok(true)` when everything succeeded and the uinput check passed.
+pub fn run_setup_with(
+    opts: SetupOptions,
+    exe: &Path,
+    unit_path: &Path,
+    systemctl: &dyn Fn(&[&str]) -> Result<()>,
+    out: &mut dyn FnMut(&str),
+) -> Result<bool> {
+    let unit = unit_file(exe);
+    if opts.print {
+        out(unit.trim_end());
+        return Ok(true);
+    }
+    write_unit(unit_path, &unit)?;
+    out(&format!("Wrote {}", unit_path.display()));
+
+    let mut ok = true;
+    let uinput = check_uinput();
+    let badge = match uinput.status {
+        CheckStatus::Ok => "[OK]  ",
+        CheckStatus::Warn => "[WARN]",
+        CheckStatus::Fail => {
+            ok = false;
+            "[FAIL]"
+        }
+    };
+    out(&format!("{badge} {}: {}", uinput.name, uinput.detail));
+    if let Some(fix) = &uinput.fix {
+        for line in fix.lines() {
+            out(&format!("       -> {line}"));
+        }
+    }
+
+    if opts.no_enable {
+        out(&format!(
+            "Not enabling (--no-enable). Run: systemctl --user daemon-reload && systemctl --user enable --now {UNIT_NAME}"
+        ));
+        return Ok(ok);
+    }
+    systemctl(&["daemon-reload"]).context("systemctl --user daemon-reload failed")?;
+    systemctl(&["enable", "--now", UNIT_NAME])
+        .with_context(|| format!("systemctl --user enable --now {UNIT_NAME} failed"))?;
+    out(&format!("Enabled and started {UNIT_NAME}."));
+    out(
+        "The daemon needs your compositor's environment (WAYLAND_DISPLAY, HYPRLAND_INSTANCE_SIGNATURE, \
+         DBUS_SESSION_BUS_ADDRESS). If it fails to start, import it from your compositor config, e.g. \
+         `dbus-update-activation-environment --systemd --all`, and make sure graphical-session.target is reached.",
+    );
+    out("Check it with: linux-desktop-mcp doctor");
+    Ok(ok)
+}
+
+fn real_systemctl(args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .status()
+        .context("failed to run `systemctl` (is systemd available?)")?;
+    if !status.success() {
+        bail!("exited with {status}");
+    }
+    Ok(())
+}
+
+/// CLI entry point for `linux-desktop-mcp setup`.
+pub fn run_setup(opts: SetupOptions) -> Result<bool> {
+    let exe = std::env::current_exe().context("cannot determine the current executable path")?;
+    let unit_path = if opts.print {
+        PathBuf::new()
+    } else {
+        unit_path_from_env()?
+    };
+    run_setup_with(opts, &exe, &unit_path, &real_systemctl, &mut |l| {
+        println!("{l}");
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ldm-setup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn unit_file_runs_serve_socket_with_the_given_binary() {
+        let u = unit_file(Path::new("/home/me/.cargo/bin/linux-desktop-mcp"));
+        assert!(u.contains("ExecStart=\"/home/me/.cargo/bin/linux-desktop-mcp\" serve --socket\n"));
+        assert!(u.contains("[Install]\nWantedBy=graphical-session.target"));
+        assert!(u.contains("Restart=on-failure"));
+        // Odd paths are quoted/escaped, never split into extra words or specifiers.
+        let u = unit_file(Path::new("/opt/my apps/100%/ldm\"x"));
+        assert!(u.contains("ExecStart=\"/opt/my apps/100%%/ldm\\\"x\" serve --socket"));
+    }
+
+    #[test]
+    fn unit_path_prefers_xdg_config_home_then_home() {
+        let p = unit_path_in(Some(Path::new("/cfg")), Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(p, Path::new("/cfg/systemd/user/linux-desktop-mcp.service"));
+        let p = unit_path_in(None, Some(Path::new("/home/u"))).unwrap();
+        assert_eq!(
+            p,
+            Path::new("/home/u/.config/systemd/user/linux-desktop-mcp.service")
+        );
+        // A relative XDG_CONFIG_HOME is ignored, per the XDG spec.
+        let p = unit_path_in(Some(Path::new("rel")), Some(Path::new("/home/u"))).unwrap();
+        assert!(p.starts_with("/home/u/.config"));
+        assert!(unit_path_in(None, None).is_err());
+    }
+
+    #[test]
+    fn setup_writes_unit_and_drives_systemctl_through_the_injected_runner() {
+        let dir = tmp("write");
+        let path = unit_path_in(Some(&dir), None).unwrap();
+        let calls = RefCell::new(Vec::<String>::new());
+        let mut lines = Vec::<String>::new();
+        let runner = |args: &[&str]| -> Result<()> {
+            calls.borrow_mut().push(args.join(" "));
+            Ok(())
+        };
+        run_setup_with(
+            SetupOptions::default(),
+            Path::new("/bin/ldm"),
+            &path,
+            &runner,
+            &mut |l| lines.push(l.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            unit_file(Path::new("/bin/ldm"))
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                "daemon-reload".to_string(),
+                format!("enable --now {UNIT_NAME}")
+            ]
+        );
+        assert!(lines.iter().any(|l| l.starts_with("Wrote ")));
+
+        // --no-enable writes but never calls systemctl.
+        let dir2 = tmp("noenable");
+        let path2 = unit_path_in(Some(&dir2), None).unwrap();
+        let never = |_: &[&str]| -> Result<()> { panic!("systemctl must not run") };
+        run_setup_with(
+            SetupOptions {
+                print: false,
+                no_enable: true,
+            },
+            Path::new("/bin/ldm"),
+            &path2,
+            &never,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(path2.exists());
+
+        // --print only prints the unit: no file, no systemctl.
+        let dir3 = tmp("print");
+        let path3 = unit_path_in(Some(&dir3), None).unwrap();
+        let mut printed = Vec::<String>::new();
+        run_setup_with(
+            SetupOptions {
+                print: true,
+                no_enable: false,
+            },
+            Path::new("/bin/ldm"),
+            &path3,
+            &never,
+            &mut |l| printed.push(l.to_string()),
+        )
+        .unwrap();
+        assert!(!path3.exists());
+        assert_eq!(printed.join("\n") + "\n", unit_file(Path::new("/bin/ldm")));
+
+        // A failing systemctl surfaces as an error.
+        let dir4 = tmp("fail");
+        let path4 = unit_path_in(Some(&dir4), None).unwrap();
+        let failing = |_: &[&str]| -> Result<()> { bail!("boom") };
+        let err = run_setup_with(
+            SetupOptions::default(),
+            Path::new("/bin/ldm"),
+            &path4,
+            &failing,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("daemon-reload"));
+        for d in [dir, dir2, dir3, dir4] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}

@@ -47,6 +47,17 @@ enum Commands {
     /// Check /dev/uinput, AT-SPI2 D-Bus, compositor IPC, and helper tools
     Doctor,
 
+    /// Install and enable the systemd user unit that runs `serve --socket`
+    Setup {
+        /// Only print the unit file; write nothing and do not touch systemd
+        #[arg(long)]
+        print: bool,
+
+        /// Write the unit file but do not run `systemctl --user daemon-reload` / `enable --now`
+        #[arg(long)]
+        no_enable: bool,
+    },
+
     /// List open windows from the active compositor backend
     Windows {
         /// Output raw JSON
@@ -211,6 +222,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Commands::Doctor => {
             let ok = run_doctor().await;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Commands::Setup { print, no_enable } => {
+            let ok = linux_desktop_mcp::setup::run_setup(linux_desktop_mcp::setup::SetupOptions {
+                print,
+                no_enable,
+            })?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
