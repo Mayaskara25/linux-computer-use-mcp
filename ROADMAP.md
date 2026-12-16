@@ -23,6 +23,8 @@ What makes this project worth using, and where effort should go:
 - **Safety:** the screen-in-use border, the panic stop (`linux-desktop-mcp stop`) and the workspace guard.
 - **Token efficiency**, measured and published.
 - **Proof:** a repeatable live test suite with objective checkers, run for every release.
+- **A stable local API** (`docs/PROTOCOL.md`, `desktopProtocol: 1`) that other local programs, first of all
+  [`saathi`](../saathi), can build on, while this binary stays zero-network.
 
 ## Support model
 
@@ -38,20 +40,25 @@ Two independent layers must work for a desktop to be "supported":
 | Screenshots | ✅ grim | ✅ grim | ⚠️ portal → ⏳ KWin ScreenShot2 | ⚠️ portal → ⏳ extension | ✅ |
 | Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify) | ⏳ extension | ⏳ |
 | Workspace guard | ✅ | ⏳ | ⏳ virtual desktops | ⏳ workspaces | ⏳ |
+| Cursor query (`desktop_cursor`) | ⏳ 0.3 | ⏳ 0.3 (`supported:false` until a query exists) | ⏳ KWin scripting | ⏳ extension | ⏳ 0.3 xdotool |
+| Background input (`pointer:false`) | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 |
+| Companion canvas (`overlay_*`) | ⏳ 0.4 layer-shell | ⏳ 0.4 layer-shell | ⏳ 0.4 layer-shell (verify) | ⏳ extension | ⏳ |
+| Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
 
 Why window geometry matters: on Wayland, AT-SPI reports element positions relative to their window. Without
 the window's position on screen, element clicks can't be mapped to screen coordinates. Window listing is
-therefore a prerequisite for reliable element clicks, not a nice-to-have.
+therefore a prerequisite for reliable *pointer* clicks, not a nice-to-have. Background input (`pointer:false`)
+and the virtual screen don't depend on it, which is what makes them useful on GNOME/KDE before 0.6.
 
 - **KDE:** KWin accepts scripts via `org.kde.KWin /Scripting` (the `kdotool` approach). This gives window list,
   geometry and activation with no extra install. KWin supports wlr-layer-shell, so the existing overlay should
   work. Screenshots: `org.kde.KWin.ScreenShot2` (needs the desktop-file authorization) or the portal.
 - **GNOME:** Mutter deliberately blocks window enumeration for outside clients, and has no layer-shell. Ship
   a small GNOME Shell extension (`linux-desktop-mcp@…`) exposing a D-Bus API: list windows with geometry, focus,
-  screenshot (no portal prompt), and the border overlay. Package it with the AUR package and document manual
-  install.
+  screenshot (no portal prompt), cursor position, the border, and the companion canvas (same `overlay.sock`
+  requests as the layer-shell renderer). Package it with the AUR package and document manual install.
 
 ### Layer B: app toolkits (accessibility tree quality)
 
@@ -67,21 +74,113 @@ Notes:
 - Quirks in Tier 1 toolkits are reported upstream (GTK, Mozilla, Qt) when they are bugs there, and worked
   around here with a test.
 
+## Safety invariants for the new modes
+
+0.3–0.5 add ways to act that don't move the visible pointer, or that act off-screen. These rules hold for all of
+them and are enforced in this binary, never left to clients such as `saathi`:
+
+1. **Background input is input.** `pointer:false` actions (AT-SPI `DoAction`, `GrabFocus`, `EditableText`,
+   `Selection`) are mutating tools: they take the `input_lock`, and are refused by the panic stop, the
+   session-lock guard and `--read-only`, exactly like uinput input.
+2. **The workspace guard checks the target, not just the focus.** For `pointer:false` actions the window that
+   owns the target element must be on an allowed workspace; the focused window is irrelevant. Otherwise
+   background mode would bypass `--allow-workspace`.
+3. **Always a visible indication.** The border shows *controlling* (orange) for background input on the host
+   session, even though the pointer doesn't move. While a virtual screen session is acting, the host shows a
+   status indicator (border or canvas badge naming the virtual screen); the PiP preview is optional, the
+   indicator is not.
+4. **One panic stop for everything.** `linux-desktop-mcp stop` (and the canvas `[Stop]` button, which calls the
+   same code path) halts host input, background input and virtual-screen input.
+5. **Host lock means stop.** While the host session is locked, the virtual screen also refuses input and canvas
+   items are hidden, so nothing runs or renders unattended behind the lock screen.
+6. **Zero network still holds.** `screen view` must not open a TCP listener: wayvnc (or any viewer bridge) is
+   bound to a Unix socket or `127.0.0.1` only, and `doctor` warns otherwise.
+7. **Launching programs is opt-in.** `desktop_launch` works inside the virtual screen, or on the host only for
+   commands named with `--allow-launch <name>`. It takes an argv array, never a shell string.
+
 ## Releases
 
-### 0.2.0: reliability (in progress)
-- Done: human-like pointer (glide + hover, notch scrolling), Gecko/GTK4 tree fixes, field values, static
-  text, the workspace guard, `step_delay_ms`, `call --image-out`.
-- In progress: B7 (off-viewport rows), B8/B9 (GTK3 popup and Save-dialog clicks), name targets in actions and
-  batches, `desktop_wait_for`, `expect` checks in batches.
-- Before tagging: test one Qt app and one Electron app; add the support tables above to the README; a third live
-  round (Antigravity) to confirm the turn savings.
+### 0.2.x: reliability (released)
+- **0.2.0** (2026-12-09): human-like pointer (glide + hover, notch scrolling), Gecko/GTK4 tree fixes, field
+  values, static text, the workspace guard, `step_delay_ms`, `call --image-out`, B7 (off-viewport rows),
+  B8/B9 (GTK3 popup and Save-dialog clicks), name targets in actions and batches, `desktop_wait_for`, `expect`
+  checks in batches, the border, `status`, `stop`/`resume`.
+- **0.2.1** (2026-12-09): `desktop_zoom`, `desktop_ocr`, session-lock guard, password fields never read,
+  pixel captures of hidden-workspace windows refused.
+- **Carried over (not yet done):** test one Qt app and one Electron app; add the support tables above to the
+  README; a third live round (Antigravity) to confirm the turn savings. These gate the 0.3.0 tag.
 
-### 0.3.0: GNOME and KDE as first-class desktops
-- KDE backend via KWin scripting: windows, geometry, focus, virtual-desktop guard; verify the overlay.
-- GNOME Shell extension: windows, geometry, focus, screenshot, border; the workspace guard.
+### 0.3.0: protocol v1 and background primitives (unblocks `saathi`)
+Stack plan Milestone 1. Everything `saathi` needs to start; also useful to any MCP agent on its own.
+See [`docs/SAATHI_STACK_PLAN.md`](docs/SAATHI_STACK_PLAN.md) §2–3 and [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+- **Concurrent socket sessions (`desktopProtocol: 1`):** split `McpServer` into `SharedDaemon` +
+  per-connection `ClientSession` (`eNN` IDs, diff baseline, `ShotTransform`); read-only tools run in parallel,
+  mutating tools serialize on one `input_lock` (pointer, keys and clipboard restore never interleave).
+- **Connection rules:** no idle disconnect between requests (warm connections), a timeout only once part of a
+  line has arrived, the 16 MiB line cap, at most 32 sessions, `ping`.
+- **Handshake:** `desktopProtocol: 1` and the `capabilities.desktop` block; error prefixes in PROTOCOL §3
+  frozen for protocol v1.
+- **Client identity:** `client` field in the state file; `status` / `--waybar` show who is observing or
+  controlling.
+- **Smart `desktop_press`:** AT-SPI action chosen by name (`action` argument, else click/press/activate/…)
+  instead of `DoAction(0)`.
+- **`pointer:false` on `desktop_press` / `desktop_focus` / `desktop_type`:** `Action`, `Selection.SelectChild`,
+  `GrabFocus`, `EditableText`; `desktop_type` gains `element_id` / `target` and `replace`. Refuses with
+  `pointer:false refused:` when the element lacks the interface, without touching uinput.
+- **`desktop_cursor`:** `cursor_pos` on the `CompositorBackend` trait (Hyprland, X11 via xdotool;
+  `supported:false` elsewhere) and the agent's last pointer position, so clients detect a human takeover.
+- **Safety invariants 1–3 above** (background input guarded, workspace guard on the target window, border
+  shows background control).
+- **`setup` and `doctor`:** `linux-desktop-mcp setup` writes and enables the systemd user unit (`serve
+  --socket`) and checks the uinput udev rule; `doctor` reports the socket, the protocol version and whether
+  `saathi` is installed.
+- **Executable spec:** `tests/protocol_doc.rs` runs the tagged examples in `docs/PROTOCOL.md`.
+- **Backend-neutral seams (so GNOME/KDE can land later without API changes):** no tool or protocol field names
+  a compositor; capabilities are reported, not assumed; the canvas protocol (0.4) is defined on
+  `overlay.sock`, independent of the layer-shell renderer.
+
+### 0.4.0: companion canvas
+Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
+- `overlay.sock` (`0600`, `SO_PEERCRED`) for 20–60 Hz updates; `inotify` on the state file stays for the border.
+- Renderer: `smithay-client-toolkit` layer-shell + `cosmic-text` + `tiny-skia`, HiDPI, click-through by default.
+- Tools: `overlay_bubble` (streaming text, status, `choices`, `show_stop`), `overlay_text`, `overlay_image`
+  (PNG/JPEG, regular files only, size cap), `overlay_draw` (point, box, circle, arrow), `overlay_clear`.
+- **Clickable controls and the way back to the client:** input region only over buttons; choice clicks
+  reach the owning session as `desktop/event` notifications, or synchronously with `wait: true` for
+  plain MCP clients (PROTOCOL §5). `[Stop]` engages the panic stop directly.
+- Rules: items belong to the session that drew them and are cleared when it disconnects; unpinned items need
+  a TTL; allowed under `--read-only` (no input reaches apps); hidden while locked; `{ "supported": false }`
+  where there is no layer-shell.
+- Events framework (`desktop/subscribe`, `capabilities.desktop.events: true`) ships here, with the `overlay`
+  topic and the `window` topic (Hyprland `.socket2.sock`, Sway IPC events; KWin/extension signals in 0.6), so
+  clients react to dialogs instead of polling.
+- **Event-driven settling (`settle: "auto"`):** after an action, return as soon as AT-SPI change events and
+  window events have been quiet for ~50 ms (capped by `settle_ms`), instead of always sleeping 150 ms. The
+  result reports `settled_ms`. Cuts the fixed wait from every step of every agent, not only `saathi`.
+
+### 0.5.0: isolated virtual screen
+Stack plan Milestone 4 (`saathi --screen virtual`).
+- `linux-desktop-mcp screen start|stop|view|launch` and `serve --virtual-screen`: an unprivileged headless
+  wlroots compositor (`sway` or Hyprland with `WLR_BACKENDS=headless`, `WAYLAND_DISPLAY=wayland-saathi`).
+  Runs under any host desktop, GNOME and KDE included.
+- `WlrootsVirtualInput` (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`, `--seat`-ready): no uinput
+  collision; separate pointer, focus and clipboard. The virtual keyboard uploads its own keymap, which is also
+  the path to non-US layouts (see Later).
+- `desktop_launch` (safety invariant 7); corner PiP preview via `overlay_image`; `screen view` handoff
+  (invariant 6); invariants 4–5 extended to the virtual screen.
+- **Tier B (Hyprland):** `hyprctl output create headless SAATHI-1` bound to a workspace, so windows already open
+  on the host can be driven in `pointer:false` mode and captured with `grim -o SAATHI-1`.
+- `doctor`: headless compositor, wayvnc and their listen addresses.
+
+### 0.6.0: GNOME and KDE as first-class desktops
+- KDE backend via KWin scripting: windows, geometry, focus, cursor position, virtual-desktop guard; verify the
+  border and canvas on layer-shell.
+- GNOME Shell extension: windows, geometry, focus, screenshot, cursor position, border, canvas renderer for
+  `overlay.sock`; the workspace guard.
 - `doctor` checks per desktop (extension installed? Qt a11y on? portal permission?).
 - Live test rounds on a Plasma session and a GNOME session, using the same suite.
+- KDE is the cheaper half (no extension, layer-shell already works); if it's ready early, ship it in a 0.3.x
+  or 0.4.x point release instead of waiting.
 
 #### Test setup for GNOME/KDE (native sessions, separate user)
 Native sessions are preferred over VMs: ~1 GB total vs ~25–40 GB for two guest disks, and uinput/AT-SPI/GPU
@@ -100,7 +199,7 @@ Install the server for that user (`cargo install` or the package), add the agent
 directory, and copy the `mcp-test` fixtures and checkers there. Only one desktop can be tested at a time
 (log out to switch).
 
-### 0.4.0: vision fallback and scale
+### 0.7.0: vision fallback and scale
 - Automatic fallback: an empty or useless tree returns a marked screenshot with a hint.
 - ~~OCR text layer (tesseract, optional dependency)~~ — done in 0.2.1 (`desktop_ocr`).
 - ~~Zoom tool: a full-resolution crop of a region~~ — done in 0.2.1 (`desktop_zoom`).
@@ -109,19 +208,49 @@ directory, and copy the `mcp-test` fixtures and checkers there. Only one desktop
 - Walker performance only where a real app needs it: stop at the token budget, bulk fetch via
   `org.a11y.atspi.Cache.GetItems`, incremental updates from AT-SPI change events.
 
+### Release engineering (parallel track, not tied to one version)
+- Release CI: crates.io publish; GitHub Releases with `x86_64` and `aarch64` tarballs and `SHA256SUMS`, wired to
+  `[package.metadata.binstall]`.
+- Self-hosted Arch `pacman` repository on GitHub Pages (`pacman -Syu linux-desktop-mcp saathi`); keep
+  `packaging/aur/PKGBUILD` for `makepkg -si`.
+- Checked `install.sh`; optional `flake.nix`.
+- Launch material: 30 s Hyprland demo GIF; READMEs of both repos linking each other.
+
 ### Later
+- Tier C: a secondary `wl_seat` in the main session (`--seat seat-saathi`): works on Sway today; on Hyprland via
+  a `hyprpm` plugin and an upstream PR. Gives same-session windows full pointer/focus/clipboard isolation.
 - Sway/wlroots workspace guard, X11 overlay.
-- Non-US keyboard layouts for direct typing.
-- Signed releases; distro packages beyond the AUR.
+- Non-US keyboard layouts for direct typing on the host (uinput). On wlroots and the virtual screen, the
+  virtual keyboard's keymap upload (0.5) may cover this first.
+- Signed releases; distro packages beyond the AUR and the pacman repo.
 
 ## Non-goals
 - Per-app tree hacks for apps outside Tier 1.
 - Replacing direct APIs. If an agent has a shell, editing a `.docx` with a script beats clicking through an
   office suite. This tool is for what has no API, or for when the GUI itself is the thing being tested.
 - Unattended control of the user's main session without visible indication. The border and panic stop stay
-  mandatory features.
+  mandatory features, including for background input and the virtual screen (see the safety invariants).
+- Network access, API keys or agent loops in this binary. Those live in `saathi` or other clients.
 
 ## How progress is measured
 Each release reruns the live suite (`docs/TESTING.md`, round handoffs in `~/mcp-test` style) with objective
 checkers. It records success, tool calls, model turns, screenshots, tokens and wall time per task, and compares
 them with the previous release.
+
+Latency is tracked per task as well: time to first action, per-step time (action → settled → next action) and
+the `settled_ms` saved by `settle: "auto"`.
+
+From 0.4 on, `BENCHMARKS.md` also compares a frontier model driving this server directly over MCP with `saathi`
+driving it on a small model (Claude Haiku 5.5) and a local model, on the same tasks.
+
+### Mapping to the stack plan
+| Stack plan milestone | Release |
+|---|---|
+| M1 protocol v1 & primitives | 0.3.0 |
+| M2 `saathi` v0.1 (exit: 5 `docs/TESTING.md` tasks end-to-end) | `saathi` only, on top of 0.3.0 |
+| M3 companion canvas, events, `settle: "auto"` | 0.4.0 |
+| M3b push-to-talk voice | `saathi` only, on top of 0.4.0 |
+| M4 virtual screen & headless output | 0.5.0 |
+| M5 vision polish, streaming STT, benchmarks | 0.7.0 + benchmarks from 0.4 |
+| M7 optional live mode | `saathi` only (post-launch) |
+| M6 packaging & launch | release engineering track |

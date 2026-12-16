@@ -1,0 +1,239 @@
+# `linux-desktop-mcp` Local Socket & MCP Wire Protocol (`desktopProtocol: 1`)
+
+This document specifies the local JSON-RPC 2.0 wire contract served by `linux-desktop-mcp serve` (over `stdin`/`stdout`) and `linux-desktop-mcp serve --socket` (over a local Unix domain socket). Once a second package (`saathi`, CLI scripts, or custom clients) connects to the daemon socket, this specification is the public local API contract.
+
+> Status markers used below (releases as in [`ROADMAP.md`](../ROADMAP.md)):
+> - **`[0.2.1 live]`** — implemented in the current binary today.
+> - **`[0.3]`** — protocol v1 core and background primitives (stack plan Milestone 1).
+> - **`[0.4]`** — companion canvas, events and event-driven settling (Milestone 3).
+> - **`[0.5]`** — isolated virtual screen and launch (Milestone 4).
+>
+> Everything marked `[0.3]` or later is part of `desktopProtocol: 1`. Later releases only *add* tools, optional
+> arguments, capability fields and event types; clients detect them through `capabilities.desktop`, never by
+> version number.
+
+---
+
+## 1. Transport & Authentication
+
+### 1.1 Socket Path Resolution `[0.2.1 live]`
+1. Explicit `--socket <PATH>` argument if passed (and not `"default"`).
+2. `$XDG_RUNTIME_DIR/linux-desktop-mcp.sock` when `XDG_RUNTIME_DIR` is set and non-empty.
+3. `/tmp/linux-desktop-mcp-<uid>/linux-desktop-mcp.sock` inside a directory owned by `<uid>` with strict mode `0700` (symlinks and non-`0700` directories are refused).
+
+### 1.2 Framing & Peer Verification `[0.2.1 live]`
+- **Permissions:** Socket file mode is `0600`.
+- **Peer credential check:** Every accepted connection is checked with `SO_PEERCRED`; connections whose `cred.uid()` does not equal the daemon's real UID (`getuid()`) are closed before reading a single byte.
+- **Framing:** Newline-delimited UTF-8 JSON-RPC 2.0 (`\n` per message, no embedded newlines). Maximum line length is **16 MiB** (`16_777_216` bytes); oversized lines return an error / close the stream to prevent OOM DoS.
+- **Notifications:** JSON-RPC messages without an `"id"` field (e.g. `notifications/initialized`) produce no response line.
+
+### 1.3 Multi-Client Concurrency & Session Isolation `[0.3]`
+- Each accepted Unix socket connection (and the single stdio connection) gets its own isolated **`ClientSession`** holding:
+  - `client_name` (from `initialize`; default `"socket-client"` / `"stdio"`),
+  - `elements` & `ids` (`e1`, `e2`, … element registry),
+  - `prev_view` (baseline for `mode: "auto" | "diff"` snapshots),
+  - `last_shot` (`ShotTransform` mapping `coord_space: "screenshot"` pixels to logical screen coordinates),
+  - the canvas items it created and its event subscriptions (`[0.4]`).
+  Element IDs are only valid in the session that issued them.
+- **Concurrency:** Read-only tools (`desktop_list_windows`, `desktop_snapshot`, `desktop_get_text`, `desktop_zoom`, `desktop_ocr`, `desktop_wait_for`, `desktop_cursor`) execute concurrently across sessions. Mutating tools (`desktop_focus`, `desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_batch`, `desktop_launch`) serialize on a single daemon-wide `input_lock`, **including `pointer: false` calls** (§3.1). A `desktop_batch` holds the lock for the whole batch.
+- **Limits:** at most **32** concurrent sessions; further connections receive one error line (`Too many sessions`) and are closed.
+- **Keepalive:** There is no idle disconnect between requests, so persistent clients (`saathi serve`) may hold a warm connection indefinitely. Once the first byte of a line has arrived, the rest of the line must arrive within **10 s** or the connection is closed. `{"jsonrpc":"2.0","id":1,"method":"ping"}` → `{"jsonrpc":"2.0","id":1,"result":{}}` is accepted at any time (`[0.2.1 live]`).
+
+---
+
+## 2. Handshake & Version Negotiation
+
+### Request
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"saathi","version":"0.1.0"}}}
+```
+
+### Response `[0.3]`
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": "2024-11-05",
+    "desktopProtocol": 1,
+    "capabilities": {
+      "tools": {},
+      "desktop": {
+        "backend": "hyprland",
+        "readOnly": false,
+        "allowedWorkspaces": ["9"],
+        "virtualScreen": false,
+        "backgroundInput": true,
+        "cursorQuery": true,
+        "overlayCanvas": false,
+        "events": false,
+        "eventSettle": false,
+        "launch": false
+      }
+    },
+    "serverInfo": {
+      "name": "linux-desktop-mcp",
+      "version": "0.3.0"
+    }
+  }
+}
+```
+
+- **Client rule:** Clients depending on `linux-desktop-mcp.sock` MUST verify `result.desktopProtocol == 1` and fail fast with an upgrade message on a mismatch. A new `desktopProtocol` number is only issued for a breaking change (removed/renamed tool or field, changed error prefix, changed semantics).
+- **Capability rule:** Clients MUST ignore unknown fields in `capabilities.desktop`, and MUST check the relevant flag before using a feature: `backgroundInput` (`pointer:false`), `cursorQuery` (`desktop_cursor` returns real positions), `overlayCanvas` (`overlay_*`, `[0.4]`), `events` (`desktop/subscribe`, `[0.4]`), `eventSettle` (`settle: "auto"`, `[0.4]`), `launch` (`desktop_launch`, `[0.5]`), `virtualScreen` (`[0.5]`). A flag is `true` only when the feature works on the current desktop, not merely when it is compiled in.
+- **`backend`** is informational (logs, `status`). Clients MUST NOT branch on its value; they use the capability flags.
+- **Activity attribution:** `params.clientInfo.name` is recorded on the session and published to `$XDG_RUNTIME_DIR/linux-desktop-mcp/state-<pid>.json` (`client` field) when that session is the active observer/controller, so `status` / `--waybar` show e.g. `saathi controlling (thunar)`.
+
+---
+
+## 3. Guard & Error Semantics
+
+JSON-RPC protocol errors use standard negative codes (`-32700` parse error, `-32600` invalid request, `-32601` unknown method, `-32602` invalid params).
+
+Tool execution or safety-guard rejections return a normal MCP tool result with `"isError": true` and a deterministic human-readable prefix in `content[0].text` so callers (`saathi`'s gate and loop runner) can classify them reliably. **These prefixes are frozen for `desktopProtocol: 1`**; text after the prefix may change.
+
+| Condition | Prefix / Exact Substring | Status |
+|---|---|---|
+| Panic stop engaged (`linux-desktop-mcp stop` or canvas `[Stop]`) | `Input blocked: panic stop is active` | `[0.2.1 live]` |
+| Session screen locked (`logind` / `hyprlock` / `swaylock` / …) | `Input blocked: session is locked` | `[0.2.1 live]` |
+| Focused or target window outside `--allow-workspace` | `Input blocked: ` … `allowed:` | `[0.2.1 live]`; target-window check for `pointer:false` in `[0.3]` |
+| Server started with `--read-only` | `Read-only mode` | `[0.2.1 live]` |
+| `pointer: false` requested on element lacking the needed AT-SPI interface | `pointer:false refused:` | `[0.3]` |
+| Session limit reached (sent as a JSON-RPC error before closing) | `Too many sessions` | `[0.3]` |
+| `element_id` from another session or an old snapshot | `Unknown element:` | `[0.3]` |
+| Canvas unavailable on this desktop | result `{ "supported": false }` (not an error) | `[0.4]` |
+| `desktop_launch` command not allowed | `Launch blocked:` | `[0.5]` |
+
+### 3.1 Which guards apply to what `[0.3]`
+| Tool class | Panic stop | Session lock | `--read-only` | Workspace guard |
+|---|---|---|---|---|
+| Read-only tools | allowed | allowed | allowed | n/a |
+| Pointer/keyboard input (uinput or virtual input) | refused | refused | refused | focused window (and target window when an element is named) |
+| `pointer: false` input (AT-SPI `Action` / `Selection` / `GrabFocus` / `EditableText`) | refused | refused | refused | **window owning the target element** |
+| `desktop_launch` `[0.5]` | refused | refused | refused | n/a (allowlist, §4.2) |
+| `overlay_*` `[0.4]` | allowed (so a client can show why it stopped) | refused, and existing items are hidden | allowed (no input reaches apps) | n/a |
+
+On a virtual screen `[0.5]` the same rows apply. The host's panic stop and the host's session lock also block virtual-screen input.
+
+---
+
+## 4. Tool Surface Summary
+
+All tools are invoked via `"method": "tools/call"` with `"params": { "name": "<tool>", "arguments": { ... } }`.
+
+### 4.1 Observation & Targeting Tools
+| Tool | Purpose | Status |
+|---|---|---|
+| `desktop_list_windows` | List open windows (`id`, `class`, `title`, `workspace`, `rect`, `focused`, `pid`). | `[0.2.1 live]` |
+| `desktop_snapshot` | Walk AT-SPI2 tree (assigning stable `eNN` IDs; returns `full` or `diff`), with optional Set-of-Mark JPEG/PNG screenshot. | `[0.2.1 live]` |
+| `desktop_get_text` | Read full accessible name, text, and value of an `element_id` or `target` (never password field contents). | `[0.2.1 live]` |
+| `desktop_zoom` | Crop & upscale a screen/screenshot region while preserving `last_shot` coordinate mapping. | `[0.2.1 live]` |
+| `desktop_ocr` | Run Tesseract OCR over the screen, window, or region returning word/line boxes. | `[0.2.1 live]` |
+| `desktop_wait_for` | Poll until a `target` or `window` `appears`, `disappears`, becomes `enabled`/`focused`, or matches `value`. | `[0.2.1 live]` |
+| `desktop_cursor` | Compositor cursor position vs. the last position this daemon placed the pointer. | `[0.3]` |
+
+`desktop_cursor` result:
+```json
+{"supported": true, "x": 812, "y": 440, "last_agent_x": 640, "last_agent_y": 360, "user_moved": true}
+```
+`supported: false` (with the other fields `null`) where the backend has no cursor query. `user_moved` is `true` when the current position differs from the last agent-placed position by more than a few pixels; it is `false` when the agent hasn't moved the pointer yet.
+
+### 4.2 Input & Action Tools
+Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"diff"`) and `"settle_ms": 0..5000` (default `150`).
+
+**`"settle": "fixed" | "auto"` `[0.4]`** (default `"fixed"`, so existing clients see no change): with `"auto"`, the daemon waits after the action until no AT-SPI change events (`children-changed`, `state-changed`, `text-changed`, `bounds-changed`) and no window events have arrived for 50 ms, up to `settle_ms` (default `1000` in auto mode), then observes. The result includes `"settled_ms"`. Where events aren't available (`eventSettle: false`) `"auto"` behaves as `"fixed"`.
+
+| Tool | Key Arguments | Status |
+|---|---|---|
+| `desktop_focus` | `window_id`, or `element_id`/`target` with `pointer?: bool` (`GrabFocus` when `false`). | `[0.2.1 live]` + `pointer:false` in `[0.3]` |
+| `desktop_press` | `element_id` \| `target` \| `(x, y, coord_space)`, `button?`, `action?`, `pointer?: bool`. | `[0.2.1 live]` + `action`/`pointer` in `[0.3]` |
+| `desktop_double_click` | `element_id` \| `target` \| `(x, y, coord_space)`, `button?`. | `[0.2.1 live]` |
+| `desktop_long_press` | `element_id` \| `target` \| `(x, y, coord_space)`, `duration_ms?`. | `[0.2.1 live]` |
+| `desktop_drag` | `from_id`/`from_target`/`(x1,y1)` → `to_id`/`to_target`/`(x2,y2)`, `steps?`. | `[0.2.1 live]` |
+| `desktop_scroll` | `dx`, `dy`, optional `element_id` \| `target` \| `(x, y)`. | `[0.2.1 live]` |
+| `desktop_type` | `text`, `use_clipboard?`, `restore_clipboard?`, `paste_keys?`; `[0.3]` adds `element_id`/`target`, `replace?: bool`, `pointer?: bool`. | `[0.2.1 live]` + additions in `[0.3]` |
+| `desktop_hotkey` | `keys: ["ctrl", "s"]`. | `[0.2.1 live]` |
+| `desktop_batch` | Up to 20 ordered `{ tool, args, expect? }` steps with `step_delay_ms` and single trailing observation. | `[0.2.1 live]` |
+| `desktop_launch` | `argv: ["firefox", "--new-window"]`, `wait_window?: bool`, `timeout_ms?`. | `[0.5]` |
+
+**`desktop_press` action selection `[0.3]`:** with `action` given, the AT-SPI action whose name matches it (case-insensitive) is run, else the call fails listing the available names. Without `action`, the first of `click`, `press`, `activate`, `jump`, `open`, `toggle` is run; list items with no action but a parent implementing `Selection` use `SelectChild`. If none applies: with `pointer: true` (default) the element is clicked with the pointer; with `pointer: false` the call fails with `pointer:false refused:` and no input is sent.
+
+**`desktop_type` with a target `[0.3]`:** `element_id`/`target` focuses the element first. With `pointer: false` the text is written through `EditableText` (`SetTextContents` when `replace: true`, else `InsertText` at the caret): no keystrokes, no clipboard use. Elements with role `password text` are refused for `pointer: false` writes, since the result can't be verified without reading the field.
+
+**`desktop_launch` `[0.5]`:** only available when `capabilities.desktop.launch` is `true`: always inside `--virtual-screen`, and on the host only for programs named with `serve --allow-launch <name>` (matched against `argv[0]`). `argv` is executed directly, never through a shell. Otherwise: `Launch blocked:`.
+
+### 4.3 On-Screen Companion Canvas Tools (Non-Input) `[0.4]`
+Forwarded over `$XDG_RUNTIME_DIR/linux-desktop-mcp/overlay.sock` (`0600`, `SO_PEERCRED`) to the single `linux-desktop-mcp overlay` renderer (layer-shell today; the GNOME Shell extension implements the same requests in 0.6). They never post keyboard/pointer input to client apps and return `{ "supported": false }` where no renderer is available.
+
+| Tool | Key Arguments |
+|---|---|
+| `overlay_bubble` | `id?`, `text`, `streaming?: bool`, `status?: "thinking"\|"speaking"\|"acting"\|"asking"`, `anchor?: "corner"\|element_id\|{x,y}`, `choices?: [string]`, `show_stop?: bool`, `wait?: bool`, `timeout_ms?`, `ttl_ms?` |
+| `overlay_text` | `id?`, `text` (markdown spans), `x?`, `y?`, `coord_space?`, `near_id?`, `side?: "above"\|"below"\|"left"\|"right"`, `max_width?`, `pinned?: bool`, `ttl_ms?` |
+| `overlay_image` | `id?`, `path`, `x`, `y`, `coord_space?`, `max_width?`, `max_height?`, `caption?`, `pinned?: bool`, `ttl_ms?` |
+| `overlay_draw` | `id?`, `kind: "point"\|"box"\|"circle"\|"arrow"`, `element_id?` / coordinates, `label?`, `color?`, `ttl_ms?` |
+| `overlay_clear` | `id?` (omit to clear all of this session's items) |
+
+Rules:
+- **Ownership:** items belong to the session that created them. A session can update or clear only its own `id`s; all of a session's items are removed when it disconnects.
+- **Lifetime:** unpinned items require `ttl_ms` (default 8000, max 600000). Pinned items stay until cleared or the session ends.
+- **Streaming:** repeated `overlay_bubble` calls with the same `id` and `streaming: true` replace the text in place; the renderer coalesces to at most 60 frames/s.
+- **`overlay_image`:** `path` must be a regular file (no FIFOs or devices) of at most 20 MiB, PNG or JPEG, readable by the daemon's user.
+- **Input region:** surfaces are click-through except the `[Stop]`, `[×]` and choice buttons.
+- **`[Stop]`** engages the panic stop in the daemon itself (same code path as `linux-desktop-mcp stop`), then emits `overlay.stop`. It does not depend on the client reacting.
+- **Lock:** while the session is locked, canvas calls are refused and existing items are hidden; they reappear after unlock if their TTL hasn't expired.
+
+**Getting a choice back.** A bubble with `choices` (or `show_stop`) reports clicks in one of two ways:
+1. **Synchronous (`wait: true`)** — for plain MCP clients that can't receive notifications. The call returns when a choice is clicked, the bubble is dismissed, or `timeout_ms` (default 15000, max 120000) passes:
+   ```json
+   {"id": "c1", "choice": "Approve", "timed_out": false}
+   ```
+   On timeout or dismissal `choice` is `null`. Clients MUST treat `null` as *deny*. A waiting call does not hold the `input_lock`.
+2. **Asynchronous (`wait: false`, default)** — the call returns immediately; the click arrives as an `overlay.choice` event (§5) to the owning session, if it subscribed to the `overlay` topic.
+
+---
+
+## 5. Events `[0.4]`
+
+Available when `capabilities.desktop.events` is `true`. A session opts in per topic; nothing is sent unasked, so plain MCP clients are unaffected.
+
+### Subscribe
+```json
+{"jsonrpc":"2.0","id":7,"method":"desktop/subscribe","params":{"topics":["overlay"]}}
+```
+```json
+{"jsonrpc":"2.0","id":7,"result":{"topics":["overlay"]}}
+```
+Unknown topics are left out of `result.topics`. `desktop/unsubscribe` takes the same params.
+
+### Notifications
+Server-to-client JSON-RPC notifications (no `id`), interleaved with responses on the same connection:
+```json
+{"jsonrpc":"2.0","method":"notifications/desktop/event","params":{"topic":"overlay","type":"overlay.choice","id":"c1","choice":"Approve"}}
+```
+
+| Topic | Type | Fields | Delivered to | Status |
+|---|---|---|---|---|
+| `overlay` | `overlay.choice` | `id`, `choice` | owning session | `[0.4]` |
+| `overlay` | `overlay.stop` | `id` (panic stop is already engaged) | **all** subscribed sessions | `[0.4]` |
+| `overlay` | `overlay.dismissed` | `id` (user clicked `[×]`) | owning session | `[0.4]` |
+| `overlay` | `overlay.expired` | `id` (TTL ran out) | owning session | `[0.4]` |
+| `window` | `window.opened` / `window.closed` / `window.focused` | `window_id`, `class`, `title`, `workspace` | all subscribed sessions | `[0.4]` (Hyprland, Sway; KDE/GNOME in 0.6) |
+
+Events are best-effort: a slow client whose send buffer is full loses events rather than blocking the daemon, and receives `{"type":"events.dropped","count":N}` once it catches up.
+
+---
+
+## 6. Virtual Screen `[0.5]`
+
+`serve --virtual-screen` (or `linux-desktop-mcp screen start`) runs an unprivileged headless wlroots compositor as `WAYLAND_DISPLAY=wayland-saathi`. Sessions on that daemon see `capabilities.desktop.virtualScreen: true` and:
+- all input goes through `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` on that display (never `/dev/uinput`), so the host pointer, focus and clipboard are untouched;
+- screenshots, OCR and zoom capture the virtual display only;
+- `desktop_launch` is enabled, starting programs on the virtual display;
+- the host shows an indicator while the virtual screen is being controlled (ROADMAP safety invariant 3);
+- `screen view` exposes the display through a viewer bridge bound to a Unix socket or `127.0.0.1` only, never another interface.
+
+---
+
+## 7. Executable Spec `[0.3]`
+
+`tests/protocol_doc.rs` extracts examples from this file and runs them against a test daemon in `cargo test`, so the spec can't drift from the implementation. Fenced blocks tagged `json request` are sent in order; the next `json response` block is compared with the reply (fields with value `"*"` match anything). Untagged `json` blocks are illustrative only.
