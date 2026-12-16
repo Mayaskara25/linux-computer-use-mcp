@@ -389,13 +389,12 @@ fn parse_pointer(args: &Value) -> Result<bool> {
 }
 
 /// Why background input on an element is refused by `--allow-workspace`: the window that owns
-/// the element (`window_key`, the snapshot's window; else the window under `center`) must be on
-/// an allowed workspace. The focused window is irrelevant.
+/// the element (`window_key`, the snapshot's window) must be on an allowed workspace. The focused
+/// window is irrelevant. Without a window-scoped snapshot the call is refused (fail closed).
 fn target_window_block_reason(
     allowed: &[String],
     windows: &[WindowInfo],
     window_key: Option<&str>,
-    center: (i32, i32),
 ) -> Option<String> {
     if allowed.is_empty() {
         return None;
@@ -414,24 +413,15 @@ fn target_window_block_reason(
                 allowed_list(allowed)
             )),
         },
-        None => {
-            if windows
-                .iter()
-                .any(|w| allowed.contains(&w.workspace) && w.rect.contains(center.0, center.1))
-            {
-                None
-            } else {
-                Some(format!(
-                    "Input blocked: target element at ({}, {}) is not inside a window on an allowed workspace (allowed: {})",
-                    center.0,
-                    center.1,
-                    allowed_list(allowed)
-                ))
-            }
-        }
+        // The owning window is unknown (an "all" snapshot). Element positions can't identify it:
+        // windows on different workspaces share screen coordinates, and on Wayland AT-SPI
+        // positions are window-relative. Fail closed instead of guessing.
+        None => Some(format!(
+            "Input blocked: the window owning this element is unknown; take a snapshot of one window (window: \"<id>\") before element-targeted input (allowed: {})",
+            allowed_list(allowed)
+        )),
     }
 }
-
 /// Warning line `desktop_type` appends when no focused element can take text.
 const NO_EDITABLE_FOCUS: &str =
     "warning: no editable element has focus; text may have gone nowhere";
@@ -1822,13 +1812,10 @@ impl ClientSession {
         })
     }
 
-    /// `--allow-workspace` check for input aimed at `el`: the window owning the element must be
-    /// on an allowed workspace (used for `pointer:false` and element-targeted focus/type).
-    async fn check_target_window(
-        &self,
-        el: &crate::a11y::element_map::UiElement,
-        prefetched: Option<&[WindowInfo]>,
-    ) -> Result<()> {
+    /// `--allow-workspace` check for input aimed at an element: the window owning the session's
+    /// snapshot must be on an allowed workspace (used for `pointer:false` and element-targeted
+    /// focus/type). Elements from an all-windows snapshot are refused.
+    async fn check_target_window(&self, prefetched: Option<&[WindowInfo]>) -> Result<()> {
         let allowed = self.daemon.allowed_workspaces();
         if allowed.is_empty() {
             return Ok(());
@@ -1841,12 +1828,9 @@ impl ClientSession {
                 &owned
             }
         };
-        if let Some(reason) = target_window_block_reason(
-            &allowed,
-            windows,
-            self.window_key.as_deref(),
-            el.rect.center(),
-        ) {
+        if let Some(reason) =
+            target_window_block_reason(&allowed, windows, self.window_key.as_deref())
+        {
             bail!("{reason}");
         }
         Ok(())
@@ -1864,7 +1848,7 @@ impl ClientSession {
             }
             let pointer = parse_pointer(args)?;
             let el = self.element_for(id)?;
-            self.check_target_window(&el, prefetched).await?;
+            self.check_target_window(prefetched).await?;
             if !pointer {
                 if el.bus.is_empty() {
                     bail!("pointer:false refused: element has no AT-SPI identity");
@@ -2589,7 +2573,7 @@ impl ClientSession {
                 bail!("pointer:false refused: only the left button maps to an AT-SPI action");
             }
             let el = self.element_for(id)?;
-            self.check_target_window(&el, prefetched).await?;
+            self.check_target_window(prefetched).await?;
             if el.bus.is_empty() {
                 bail!("pointer:false refused: element has no AT-SPI identity");
             }
@@ -2917,7 +2901,7 @@ impl ClientSession {
                     el.name
                 );
             }
-            self.check_target_window(&el, prefetched).await?;
+            self.check_target_window(prefetched).await?;
             if el.bus.is_empty() {
                 bail!("pointer:false refused: element has no AT-SPI identity");
             }
@@ -2939,7 +2923,7 @@ impl ClientSession {
         if let Some(id) = el_id {
             // Focus the target first: AT-SPI GrabFocus, else a pointer click.
             let el = self.element_for(id)?;
-            self.check_target_window(&el, prefetched).await?;
+            self.check_target_window(prefetched).await?;
             let grabbed =
                 !el.bus.is_empty() && self.daemon.try_grab_focus(&el.bus, &el.path).await.is_ok();
             if !grabbed {
@@ -5956,14 +5940,19 @@ mod tests {
     fn target_window_guard_decisions() {
         let allowed = vec!["9".to_string()];
         let wins = vec![win("0x1", "a", "9", false), win("0x2", "b", "1", true)];
-        let c = (10, 10);
-        assert!(target_window_block_reason(&[], &wins, Some("0x2"), c).is_none());
-        assert!(target_window_block_reason(&allowed, &wins, Some("0x1"), c).is_none());
-        assert!(target_window_block_reason(&allowed, &wins, Some("0x2"), c).is_some());
-        assert!(target_window_block_reason(&allowed, &wins, Some("gone"), c).is_some());
-        // No owning window known ("all" snapshot): the point must be inside an allowed window.
-        let r = target_window_block_reason(&allowed, &wins, Some("all"), (5000, 5000));
-        assert!(r.unwrap().contains("allowed: 9"));
+        assert!(target_window_block_reason(&[], &wins, Some("0x2")).is_none());
+        assert!(target_window_block_reason(&allowed, &wins, Some("0x1")).is_none());
+        assert!(target_window_block_reason(&allowed, &wins, Some("0x2")).is_some());
+        assert!(target_window_block_reason(&allowed, &wins, Some("gone")).is_some());
+        // No owning window known ("all" snapshot): refused even when the point lies inside an
+        // allowed window, since another workspace's window can occupy the same coordinates.
+        assert!(target_window_block_reason(&allowed, &wins, Some("all")).is_some());
+        assert!(
+            target_window_block_reason(&allowed, &wins, None)
+                .unwrap()
+                .contains("allowed: 9")
+        );
+        assert!(target_window_block_reason(&[], &wins, Some("all")).is_none());
     }
 
     // ---- desktop_cursor ----

@@ -126,7 +126,7 @@ Example: an element id this session never received (ids are per session, §1.3):
 |---|---|---|---|---|
 | Read-only tools | allowed | allowed | allowed | n/a |
 | Pointer/keyboard input (uinput or virtual input) | refused | refused | refused | focused window (and target window when an element is named) |
-| `pointer: false` input (AT-SPI `Action` / `Selection` / `GrabFocus` / `EditableText`) | refused | refused | refused | **window owning the target element** |
+| `pointer: false` input (AT-SPI `Action` / `Selection` / `GrabFocus` / `EditableText`) | refused | refused | refused | **window owning the target element** (the window of the snapshot it came from; elements from an all-windows snapshot are refused) |
 | `desktop_launch` `[0.5]` | refused | refused | refused | n/a (allowlist, §4.2) |
 | `overlay_*` `[0.4]` | allowed (so a client can show why it stopped) | refused, and existing items are hidden | allowed (no input reaches apps) | n/a |
 
