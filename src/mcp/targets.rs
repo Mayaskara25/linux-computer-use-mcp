@@ -1,5 +1,5 @@
 //! Name targets (`{"name","role","nth","exact"}`), the shared wait/expect condition engine and
-//! `desktop_wait_for`. All of it reuses one fresh AT-SPI2 walk ([`McpServer::fresh_map`]) and the
+//! `desktop_wait_for`. All of it reuses one fresh AT-SPI2 walk ([`ClientSession::fresh_map`]) and the
 //! matching helpers in [`crate::a11y::element_map`]; there is no second walker.
 
 use std::fmt::Write as _;
@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{McpServer, parse_observe_mode, pick_window};
+use super::{ClientSession, parse_observe_mode, pick_window};
 use crate::a11y::DEFAULT_MAX_DEPTH;
 use crate::a11y::element_map::{IdRegistry, NameQuery};
 use crate::types::WindowInfo;
@@ -187,7 +187,7 @@ impl Condition {
     }
 }
 
-/// Outcome of [`McpServer::wait_condition`].
+/// Outcome of [`ClientSession::wait_condition`].
 #[derive(Debug)]
 pub(super) struct WaitOutcome {
     pub(super) met: bool,
@@ -226,28 +226,24 @@ fn target_keys(tool: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-impl McpServer {
+impl ClientSession {
     /// One FRESH walk of the scope (`window_spec`, else the focused window), committed to
     /// `self.elements` / `self.ids` so ids stay stable for the same bus+path, exactly as a
     /// `desktop_snapshot` would. The matcher then applies modal scoping via [`ElementMap::find`].
     pub(super) async fn fresh_map(&mut self, window_spec: Option<&str>) -> Result<()> {
-        let windows = self.backend.list_windows().await?;
+        let windows = self.daemon.backend.list_windows().await?;
         let target = pick_window(&windows, window_spec)?;
         if window_spec.is_none() && target.is_none() {
             bail!("No focused window to search");
         }
         #[cfg(test)]
-        let faked = self.fake_walks.pop_front().inspect(|m| {
-            if self.fake_walks.is_empty() {
-                self.fake_walks.push_back(m.clone());
-            }
-        });
+        let faked = self.daemon.pop_fake_walk();
         #[cfg(not(test))]
         let faked: Option<crate::a11y::element_map::ElementMap> = None;
         let mut elements = match faked {
             Some(m) => m,
             None => {
-                let a11y = self.ensure_a11y().await?;
+                let a11y = self.daemon.ensure_a11y().await?;
                 let snap = match a11y
                     .snapshot_window_in(
                         target.as_ref(),
@@ -259,8 +255,9 @@ impl McpServer {
                 {
                     Ok(s) => s,
                     Err(_) => {
-                        self.a11y = None;
-                        self.ensure_a11y()
+                        self.daemon.invalidate_a11y().await;
+                        self.daemon
+                            .ensure_a11y()
                             .await?
                             .snapshot_window_in(
                                 target.as_ref(),
@@ -399,7 +396,7 @@ impl McpServer {
     pub(super) async fn check_condition(&mut self, c: &Condition) -> (bool, String) {
         match &c.subject {
             Subject::Window { class, title } => {
-                let windows = match self.backend.list_windows().await {
+                let windows = match self.daemon.backend.list_windows().await {
                     Ok(w) => w,
                     Err(e) => return (false, format!("window list failed: {e:#}")),
                 };

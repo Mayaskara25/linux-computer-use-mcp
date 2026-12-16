@@ -44,6 +44,10 @@ pub trait CompositorBackend: Send + Sync {
     async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
         Ok(None)
     }
+    /// Current logical cursor coordinates `(x, y)`, or `None` if the backend cannot query it.
+    async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
+        Ok(None)
+    }
     async fn screen_size(&self) -> Result<(u32, u32)> {
         let bounds = self.desktop_bounds().await?;
         Ok((bounds.width, bounds.height))

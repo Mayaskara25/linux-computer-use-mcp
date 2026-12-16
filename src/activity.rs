@@ -56,6 +56,8 @@ pub struct StateFile {
     #[serde(default)]
     pub target: String,
     #[serde(default)]
+    pub client: String,
+    #[serde(default)]
     pub read_only: bool,
     /// Process start time in clock ticks since boot (`/proc/<pid>/stat` field 22),
     /// used to defeat PID reuse when checking liveness. `0` means unspecified (legacy files).
@@ -68,6 +70,7 @@ pub struct StateFile {
 pub struct Aggregate {
     pub state: State,
     pub target: String,
+    pub client: String,
     pub stopped: bool,
     /// Number of live server processes that have a state file.
     pub live: usize,
@@ -78,6 +81,7 @@ impl Aggregate {
         Self {
             state: State::Idle,
             target: String::new(),
+            client: String::new(),
             stopped: false,
             live: 0,
         }
@@ -108,6 +112,7 @@ fn aggregate_files_by(
         agg.state = b.state;
         if b.state != State::Idle {
             agg.target = b.target.clone();
+            agg.client = b.client.clone();
         }
     }
     agg
@@ -411,7 +416,8 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_get_text"
         | "desktop_wait_for"
         | "desktop_zoom"
-        | "desktop_ocr" => Some(Activity::Observing),
+        | "desktop_ocr"
+        | "desktop_cursor" => Some(Activity::Observing),
         "desktop_batch" => {
             let mut result = None;
             for a in args
@@ -434,6 +440,18 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
     }
 }
 
+/// Normalize a client name (from MCP `initialize` `clientInfo.name`) so status output stays
+/// single-line and bounded.
+pub fn sanitize_client_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    cleaned.trim().to_string()
+}
+
 struct Data {
     state: State,
     since_ms: u64,
@@ -441,6 +459,7 @@ struct Data {
     last_activity: tokio::time::Instant,
     last_written: tokio::time::Instant,
     target: String,
+    client: String,
     busy: u32,
     last_overlay_spawn: Option<tokio::time::Instant>,
     linger_task_started: bool,
@@ -472,6 +491,7 @@ impl Inner {
             since_ms: d.since_ms,
             last_activity_ms: d.last_activity_ms,
             target: d.target.clone(),
+            client: d.client.clone(),
             read_only: self.read_only,
             start_time_ticks: self.start_time_ticks,
         };
@@ -540,6 +560,7 @@ async fn linger_loop(weak: Weak<Inner>, notify: Arc<Notify>) {
                     d.since_ms = now_ms();
                     d.last_written = now;
                     d.target.clear();
+                    d.client.clear();
                     inner.write(&d);
                     None
                 } else {
@@ -608,6 +629,7 @@ impl ActivityTracker {
                 last_activity: now,
                 last_written: now,
                 target: String::new(),
+                client: String::new(),
                 busy: 0,
                 last_overlay_spawn: None,
                 linger_task_started: false,
@@ -661,7 +683,13 @@ impl ActivityTracker {
     /// A tool call starts. Raises the state (never lowers it), marks the tracker busy, and
     /// returns an [`ActivityGuard`] that automatically ends the activity on drop.
     pub fn begin(&self, activity: Activity, target: &str) -> ActivityGuard {
+        self.begin_for(activity, target, "")
+    }
+
+    /// Like [`Self::begin`], attributing the activity to `client` (e.g. `saathi`, `claude-code`).
+    pub fn begin_for(&self, activity: Activity, target: &str, client: &str) -> ActivityGuard {
         let inner = &self.inner;
+        let client = sanitize_client_name(client);
         let (should_spawn_overlay, cancel_linger) = {
             let mut d = inner.lock();
             d.busy += 1;
@@ -672,8 +700,9 @@ impl ActivityTracker {
             let was_idle = d.state == State::Idle;
             let new_state = d.state.max(want);
             let state_changed = new_state != d.state;
-            // Never overwrite a Controlling target with a nested/lingering Observing target.
+            // Never overwrite a Controlling target/client with a nested/lingering Observing one.
             let target_changed = !target.is_empty() && want >= d.state && d.target != target;
+            let client_changed = !client.is_empty() && want >= d.state && d.client != client;
             let now_inst = tokio::time::Instant::now();
             let now = now_ms();
             let stale_write = d.last_written.elapsed() > PERSIST_REFRESH;
@@ -686,7 +715,10 @@ impl ActivityTracker {
             if target_changed {
                 d.target = target.to_string();
             }
-            if state_changed || target_changed || stale_write {
+            if client_changed {
+                d.client = client;
+            }
+            if state_changed || target_changed || client_changed || stale_write {
                 d.last_written = now_inst;
                 inner.write(&d);
             }
@@ -762,8 +794,18 @@ pub fn status_line(agg: &Aggregate) -> String {
     }
     match agg.state {
         State::Idle => "idle".to_string(),
-        s if agg.target.is_empty() => s.as_str().to_string(),
-        s => format!("{} ({})", s.as_str(), agg.target),
+        s => {
+            let head = if agg.client.is_empty() {
+                s.as_str().to_string()
+            } else {
+                format!("{} {}", agg.client, s.as_str())
+            };
+            if agg.target.is_empty() {
+                head
+            } else {
+                format!("{head} ({})", agg.target)
+            }
+        }
     }
 }
 
@@ -776,11 +818,16 @@ pub fn waybar_json(agg: &Aggregate) -> String {
             "stopped",
         )
     } else {
+        let actor = if agg.client.is_empty() {
+            "Agent"
+        } else {
+            agg.client.as_str()
+        };
         let with_target = |verb: &str| {
             if agg.target.is_empty() {
-                format!("Agent {verb}")
+                format!("{actor} {verb}")
             } else {
-                format!("Agent {verb}: {}", agg.target)
+                format!("{actor} {verb}: {}", agg.target)
             }
         };
         match agg.state {
@@ -804,6 +851,7 @@ mod tests {
             since_ms: 1,
             last_activity_ms: last,
             target: target.into(),
+            client: String::new(),
             read_only: false,
             start_time_ticks: 0,
         }
@@ -915,6 +963,7 @@ mod tests {
             since_ms: 1,
             last_activity_ms: 1,
             target: "kitty".into(),
+            client: String::new(),
             read_only: false,
             start_time_ticks: my_start,
         };
@@ -927,6 +976,7 @@ mod tests {
             since_ms: 1,
             last_activity_ms: 10,
             target: "kitty".into(),
+            client: "saathi".into(),
             read_only: false,
             start_time_ticks: my_start,
         };
@@ -1041,8 +1091,17 @@ mod tests {
         assert_eq!(v["class"], "controlling");
         assert_eq!(status_line(&agg), "controlling (kitty)");
 
+        agg.client = "saathi".into();
+        agg.state = State::Controlling;
+        agg.target = "thunar".into();
+        assert_eq!(status_line(&agg), "saathi controlling (thunar)");
+        let v: Value = serde_json::from_str(&waybar_json(&agg)).unwrap();
+        assert_eq!(v["tooltip"], "saathi controlling: thunar");
+
         agg.state = State::Observing;
         agg.target.clear();
+        assert_eq!(status_line(&agg), "saathi observing");
+        agg.client.clear();
         assert_eq!(status_line(&agg), "observing");
 
         agg.stopped = true;

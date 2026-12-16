@@ -769,7 +769,9 @@ impl ElementMap {
 
         if let Some(root) = &opts.root {
             let r = *self.index.get(root).ok_or_else(|| {
-                anyhow!("Unknown or stale root `{root}` (run `desktop_snapshot` first)")
+                anyhow!(
+                    "Unknown element: unknown or stale root `{root}` (run `desktop_snapshot` first)"
+                )
             })?;
             idxs.retain(|&i| self.is_descendant(i, r));
             scope_note = Some(format!("descendants of {root}"));

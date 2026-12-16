@@ -480,6 +480,10 @@ impl CompositorBackend for HyprlandBackend {
         let monitors_json = self.query_json_bytes("monitors").await?;
         parse_visible_workspaces(&monitors_json).map(Some)
     }
+
+    async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
+        HyprlandBackend::cursor_pos(self).await.map(Some)
+    }
 }
 
 #[derive(Deserialize)]

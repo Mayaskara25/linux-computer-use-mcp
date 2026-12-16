@@ -22,7 +22,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use crate::activity::{current_uid, pid_alive};
 
 pub const LOCKED_MESSAGE: &str =
-    "Input blocked: the session is locked (screen locker active). Unlock the screen first.";
+    "Input blocked: session is locked (screen locker active). Unlock the screen first.";
 
 /// Maximum age of a cached lock probe result so batches do not hit D-Bus / `/proc` per step.
 pub const LOCK_CACHE_TTL: Duration = Duration::from_millis(750);

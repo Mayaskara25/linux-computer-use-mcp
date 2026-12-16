@@ -1258,6 +1258,7 @@ mod tests {
         Aggregate {
             state,
             target: String::new(),
+            client: String::new(),
             stopped,
             live: 1,
         }
