@@ -351,6 +351,34 @@ fn is_background_call(tool: &str, args: &Value) -> bool {
         && args.get("pointer").and_then(Value::as_bool) == Some(false)
 }
 
+/// Pointer distance (px) beyond which the user is considered to have moved the pointer.
+const USER_MOVED_THRESHOLD_PX: i64 = 4;
+
+/// Build the `desktop_cursor` result. `user_moved` is `false` until the agent has placed the
+/// pointer, and `true` when the current position is more than a few pixels from the last
+/// agent-placed one. All coordinates are `null` when the backend has no cursor query.
+fn cursor_report(current: Option<(i32, i32)>, last_agent: Option<(i32, i32)>) -> Value {
+    let Some((x, y)) = current else {
+        return json!({
+            "supported": false,
+            "x": null, "y": null,
+            "last_agent_x": null, "last_agent_y": null,
+            "user_moved": false
+        });
+    };
+    let user_moved = last_agent.is_some_and(|(lx, ly)| {
+        let (dx, dy) = ((x - lx) as i64, (y - ly) as i64);
+        dx * dx + dy * dy > USER_MOVED_THRESHOLD_PX * USER_MOVED_THRESHOLD_PX
+    });
+    json!({
+        "supported": true,
+        "x": x, "y": y,
+        "last_agent_x": last_agent.map(|p| p.0),
+        "last_agent_y": last_agent.map(|p| p.1),
+        "user_moved": user_moved
+    })
+}
+
 /// Optional `pointer` argument (default `true`).
 fn parse_pointer(args: &Value) -> Result<bool> {
     match args.get("pointer") {
@@ -1521,6 +1549,7 @@ impl ClientSession {
             "desktop_ocr" => self.tool_ocr(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_wait" => self.tool_wait(args).await,
+            "desktop_cursor" => self.tool_cursor().await,
             "desktop_focus" => {
                 let input = input.expect("input_lock acquired for desktop_focus");
                 self.tool_focus(args, prefetched_windows.as_deref(), input)
@@ -3066,6 +3095,14 @@ impl ClientSession {
         ])
     }
 
+    /// `desktop_cursor`: compositor cursor position vs. the last position the agent placed the
+    /// pointer (PROTOCOL.md §4.1). Read-only: never takes `input_lock`.
+    async fn tool_cursor(&self) -> Result<Vec<Value>> {
+        let current = self.daemon.backend.cursor_pos().await.ok().flatten();
+        let report = cursor_report(current, self.daemon.last_agent_pointer());
+        Ok(vec![json!({ "type": "text", "text": report.to_string() })])
+    }
+
     async fn tool_wait(&self, args: &Value) -> Result<Vec<Value>> {
         let ms = args
             .get("ms")
@@ -3699,7 +3736,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
 
         let wins = srv
             .handle_request(json!({
@@ -5927,5 +5964,109 @@ mod tests {
         // No owning window known ("all" snapshot): the point must be inside an allowed window.
         let r = target_window_block_reason(&allowed, &wins, Some("all"), (5000, 5000));
         assert!(r.unwrap().contains("allowed: 9"));
+    }
+
+    // ---- desktop_cursor ----
+
+    struct CursorBackend(std::sync::Mutex<(i32, i32)>);
+
+    #[async_trait]
+    impl CompositorBackend for CursorBackend {
+        fn name(&self) -> &'static str {
+            "cursor"
+        }
+        async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+            Ok(vec![])
+        }
+        async fn focus_window(&self, _id: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+            Ok(RgbImage::new(16, 16))
+        }
+        async fn desktop_bounds(&self) -> Result<Rect> {
+            Ok(Rect::new(0, 0, 1920, 1080))
+        }
+        async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
+            Ok(Some(*self.0.lock().unwrap()))
+        }
+    }
+
+    #[test]
+    fn cursor_report_shape_and_user_moved_logic() {
+        let r = cursor_report(Some((812, 440)), Some((640, 360)));
+        assert_eq!(
+            r,
+            json!({"supported": true, "x": 812, "y": 440, "last_agent_x": 640, "last_agent_y": 360, "user_moved": true})
+        );
+        // Within a few pixels: not moved.
+        assert_eq!(
+            cursor_report(Some((642, 361)), Some((640, 360)))["user_moved"],
+            false
+        );
+        assert_eq!(
+            cursor_report(Some((640, 360)), Some((640, 360)))["user_moved"],
+            false
+        );
+        assert_eq!(
+            cursor_report(Some((650, 360)), Some((640, 360)))["user_moved"],
+            true
+        );
+        // The agent never moved the pointer: false, with null last_agent_*.
+        let never = cursor_report(Some((5, 6)), None);
+        assert_eq!(never["user_moved"], false);
+        assert!(never["last_agent_x"].is_null() && never["last_agent_y"].is_null());
+        // Unsupported backend: every coordinate is null.
+        assert_eq!(
+            cursor_report(None, Some((1, 2))),
+            json!({"supported": false, "x": null, "y": null, "last_agent_x": null, "last_agent_y": null, "user_moved": false})
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_cursor_reports_position_is_read_only_and_updates_capability() {
+        let dir = temp_state_dir("cursor");
+        let backend = CursorBackend(std::sync::Mutex::new((100, 100)));
+        // read_only + panic stop: still allowed.
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), true, dir.clone());
+        activity::engage_stop(&dir).unwrap();
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let r = call_session(&mut sess, "desktop_cursor", json!({})).await;
+        assert!(r["isError"].is_null(), "{r}");
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(v["supported"], true);
+        assert_eq!((v["x"].as_i64(), v["y"].as_i64()), (Some(100), Some(100)));
+        assert!(v["last_agent_x"].is_null());
+        assert_eq!(v["user_moved"], false);
+
+        daemon.set_last_agent_pointer(100, 100);
+        let r = call_session(&mut sess, "desktop_cursor", json!({})).await;
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(v["last_agent_x"], 100);
+        assert_eq!(v["user_moved"], false);
+        daemon.set_last_agent_pointer(10, 10);
+        let r = call_session(&mut sess, "desktop_cursor", json!({})).await;
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(v["user_moved"], true);
+
+        let init = sess
+            .handle_request(json!({"jsonrpc":"2.0","id":1,"method":"initialize"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["desktop"]["cursorQuery"],
+            true
+        );
+
+        // A backend without a cursor query reports supported:false and cursorQuery:false.
+        let mut plain = ClientSession::new(
+            SharedDaemon::with_state_dir(Box::new(DummyBackend), false, dir.clone()),
+            "t",
+        );
+        let r = call_session(&mut plain, "desktop_cursor", json!({})).await;
+        let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(v["supported"], false);
+        assert!(v["x"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

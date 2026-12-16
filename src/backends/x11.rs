@@ -276,6 +276,30 @@ impl CompositorBackend for X11Backend {
             .context("Invalid X11 height")?;
         Ok(Rect::new(0, 0, w, h))
     }
+
+    async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
+        let mut cmd = Command::new("xdotool");
+        cmd.args(["getmouselocation", "--shell"]);
+        let output = run_cmd_with_timeout(&mut cmd, "xdotool getmouselocation").await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("`xdotool getmouselocation` failed: {}", stderr.trim());
+        }
+        parse_mouse_location(&String::from_utf8_lossy(&output.stdout)).map(Some)
+    }
+}
+
+/// Parse `xdotool getmouselocation --shell` output (`X=…\nY=…\nSCREEN=…\nWINDOW=…`).
+fn parse_mouse_location(text: &str) -> Result<(i32, i32)> {
+    let field = |key: &str| -> Result<i32> {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .with_context(|| format!("Missing {key} in xdotool getmouselocation output"))?
+            .trim()
+            .parse()
+            .with_context(|| format!("Invalid {key} in xdotool getmouselocation output"))
+    };
+    Ok((field("X")?, field("Y")?))
 }
 
 #[cfg(test)]
@@ -299,6 +323,16 @@ mod tests {
         assert_eq!(wins[1].class, "xterm.XTerm");
         assert_eq!(wins[1].title, "");
         assert!(!wins[1].focused);
+    }
+
+    #[test]
+    fn parses_xdotool_mouse_location() {
+        assert_eq!(
+            parse_mouse_location("X=812\nY=440\nSCREEN=0\nWINDOW=123\n").unwrap(),
+            (812, 440)
+        );
+        assert!(parse_mouse_location("Y=1\n").is_err());
+        assert!(parse_mouse_location("X=a\nY=1\n").is_err());
     }
 
     #[test]

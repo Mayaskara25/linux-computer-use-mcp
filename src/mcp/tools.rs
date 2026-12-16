@@ -51,7 +51,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 16 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 17 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -92,6 +92,11 @@ pub fn tool_definitions() -> &'static Value {
                     "max_chars": { "type": "integer" }
                 }
             }
+        },
+        {
+            "name": "desktop_cursor",
+            "description": "Cursor position vs. where the agent last put it (user_moved = human took over).",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "desktop_list_windows",
@@ -335,7 +340,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -353,6 +358,7 @@ mod tests {
             "desktop_wait_for",
             "desktop_zoom",
             "desktop_ocr",
+            "desktop_cursor",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }
