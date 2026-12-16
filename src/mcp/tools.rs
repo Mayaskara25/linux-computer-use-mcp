@@ -118,6 +118,7 @@ pub fn tool_definitions() -> &'static Value {
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
                     "coord_space": coord_space()
                 }))
             }

@@ -241,6 +241,83 @@ fn focus_editable_in<'a>(items: impl Iterator<Item = &'a CachedItem>) -> Option<
     any_focused.then_some(false)
 }
 
+/// Priority order of AT-SPI action names tried by `desktop_press` when no `action` arg is given.
+pub const PREFERRED_PRESS_ACTIONS: &[&str] =
+    &["click", "press", "activate", "jump", "open", "toggle"];
+
+/// Mechanism used when an AT-SPI background/named press succeeds without pointer input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PressViaAtspi {
+    Action(String),
+    Selection,
+}
+
+/// Roles that represent selectable items inside a `Selection` container (`list`, `tree`, `table`,
+/// `page tab list`, `menu`, `combo box`).
+pub fn is_selectable_item_role(role: &str) -> bool {
+    matches!(
+        role,
+        "list item"
+            | "tree item"
+            | "table row"
+            | "table cell"
+            | "page tab"
+            | "menu item"
+            | "check menu item"
+            | "radio menu item"
+    )
+}
+
+/// Choose an AT-SPI action `(index, matched_name)` from `actions` (indexed `0..actions.len()`).
+///
+/// - With `explicit`: case-insensitive match on trimmed action name; returns `Err` listing the
+///   available action names when no action matches.
+/// - Without `explicit`: picks the highest-priority name from [`PREFERRED_PRESS_ACTIONS`] present
+///   in `actions` (case-insensitive), or `Ok(None)` if none matches.
+pub fn choose_press_action(
+    actions: &[String],
+    explicit: Option<&str>,
+) -> std::result::Result<Option<(i32, String)>, String> {
+    if let Some(want_raw) = explicit {
+        let want = want_raw.trim();
+        if want.is_empty() {
+            return Err("`action` must not be empty".to_string());
+        }
+        if let Some((idx, found)) = actions
+            .iter()
+            .enumerate()
+            .find(|(_, name)| name.trim().eq_ignore_ascii_case(want))
+        {
+            return Ok(Some((idx as i32, found.trim().to_string())));
+        }
+        let non_empty: Vec<&str> = actions
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Err(format!(
+                "AT-SPI action `{want}` not found (element exposes no AT-SPI actions)"
+            ));
+        }
+        return Err(format!(
+            "AT-SPI action `{want}` not found (available actions: {})",
+            non_empty.join(", ")
+        ));
+    }
+
+    for &pref in PREFERRED_PRESS_ACTIONS {
+        if let Some((idx, found)) = actions
+            .iter()
+            .enumerate()
+            .find(|(_, name)| name.trim().eq_ignore_ascii_case(pref))
+        {
+            return Ok(Some((idx as i32, found.trim().to_string())));
+        }
+    }
+    Ok(None)
+}
+
 /// A GTK combo box's open popup, as read by [`A11yClient::combo_popup_info`].
 #[derive(Debug, Clone)]
 pub struct ComboPopup {
@@ -1012,20 +1089,158 @@ impl A11yClient {
             .ok()?
     }
 
-    /// Run the object's first AT-SPI2 action (`org.a11y.atspi.Action.DoAction(0)`; "click" on GTK3
-    /// popup menu items). `false` if it has no such action or the call fails.
-    pub async fn do_default_action(&self, bus: &str, path: &str) -> bool {
+    /// Query all action names exposed on `org.a11y.atspi.Action` for `(bus, path)`.
+    /// Prefers `GetActions` (`a(sss)`), falling back to `NActions` + `GetName(i)`.
+    /// Returns an empty `Vec` when the object does not implement `org.a11y.atspi.Action`.
+    pub async fn list_actions(&self, bus: &str, path: &str) -> Vec<String> {
+        let fut = async {
+            if let Ok(reply) = self
+                .conn
+                .call_method(
+                    Some(bus),
+                    path,
+                    Some("org.a11y.atspi.Action"),
+                    "GetActions",
+                    &(),
+                )
+                .await
+                && let Ok(tuples) = reply.body().deserialize::<Vec<(String, String, String)>>()
+            {
+                return tuples.into_iter().map(|(name, _, _)| name).collect();
+            }
+
+            let Ok(prop_reply) = self
+                .conn
+                .call_method(
+                    Some(bus),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.a11y.atspi.Action", "NActions"),
+                )
+                .await
+            else {
+                return Vec::new();
+            };
+            let n = prop_reply
+                .body()
+                .deserialize::<OwnedValue>()
+                .ok()
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0)
+                .clamp(0, 64);
+            let mut names = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let name = match self
+                    .conn
+                    .call_method(
+                        Some(bus),
+                        path,
+                        Some("org.a11y.atspi.Action"),
+                        "GetName",
+                        &(i,),
+                    )
+                    .await
+                {
+                    Ok(r) => r.body().deserialize::<String>().unwrap_or_default(),
+                    Err(_) => String::new(),
+                };
+                names.push(name);
+            }
+            names
+        };
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Execute AT-SPI2 `org.a11y.atspi.Action.DoAction(index)`.
+    pub async fn do_action_index(&self, bus: &str, path: &str, index: i32) -> bool {
+        let body = (index,);
         let call = self.conn.call_method(
             Some(bus),
             path,
             Some("org.a11y.atspi.Action"),
             "DoAction",
-            &(0i32,),
+            &body,
         );
         match tokio::time::timeout(Duration::from_secs(2), call).await {
             Ok(Ok(reply)) => reply.body().deserialize::<bool>().unwrap_or(false),
             _ => false,
         }
+    }
+
+    /// Select `(bus, path)` via `org.a11y.atspi.Selection.SelectChild(index)` on its parent.
+    pub async fn select_child_in_parent(&self, bus: &str, path: &str) -> bool {
+        let fut = async {
+            let (parent_bus, parent_path) = get_parent(&self.conn, bus, path).await?;
+            let idx = match get_index_in_parent(&self.conn, bus, path).await {
+                Some(i) if i >= 0 => i,
+                _ => {
+                    let siblings = get_children(&self.conn, &parent_bus, parent_path.as_str())
+                        .await
+                        .ok()?;
+                    siblings
+                        .iter()
+                        .position(|(sb, sp)| {
+                            let sb = if sb.is_empty() {
+                                parent_bus.as_str()
+                            } else {
+                                sb.as_str()
+                            };
+                            sb == bus && sp.as_str() == path
+                        })
+                        .and_then(|i| i32::try_from(i).ok())?
+                }
+            };
+            let reply = self
+                .conn
+                .call_method(
+                    Some(parent_bus.as_str()),
+                    parent_path.as_str(),
+                    Some("org.a11y.atspi.Selection"),
+                    "SelectChild",
+                    &(idx,),
+                )
+                .await
+                .ok()?;
+            reply.body().deserialize::<bool>().ok()
+        };
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    /// Smart AT-SPI press: choose action by `explicit_action` (or [`PREFERRED_PRESS_ACTIONS`]),
+    /// falling back to `Selection.SelectChild` on the parent when no action matches and
+    /// `allow_selection` is true.
+    pub async fn do_named_or_press_action(
+        &self,
+        bus: &str,
+        path: &str,
+        explicit_action: Option<&str>,
+        allow_selection: bool,
+    ) -> std::result::Result<Option<PressViaAtspi>, String> {
+        let actions = self.list_actions(bus, path).await;
+        if let Some((idx, chosen_name)) = choose_press_action(&actions, explicit_action)? {
+            if self.do_action_index(bus, path, idx).await {
+                return Ok(Some(PressViaAtspi::Action(chosen_name)));
+            }
+            if explicit_action.is_some() {
+                return Err(format!(
+                    "AT-SPI action `{chosen_name}` (index {idx}) returned false"
+                ));
+            }
+        }
+        if explicit_action.is_none()
+            && allow_selection
+            && self.select_child_in_parent(bus, path).await
+        {
+            return Ok(Some(PressViaAtspi::Selection));
+        }
+        Ok(None)
     }
 
     /// Current accessible name of an object (empty on error).
@@ -2194,6 +2409,20 @@ async fn get_parent(conn: &zbus::Connection, bus_name: &str, path: &str) -> Opti
     let val = reply.body().deserialize::<OwnedValue>().ok()?;
     let parent = ObjRef::try_from(val).ok()?;
     (parent.1.as_str() != ATSPI_NULL_PATH && !parent.0.is_empty()).then_some(parent)
+}
+
+async fn get_index_in_parent(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<i32> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.a11y.atspi.Accessible"),
+            "GetIndexInParent",
+            &(),
+        )
+        .await
+        .ok()?;
+    reply.body().deserialize::<i32>().ok()
 }
 
 async fn get_state(conn: &zbus::Connection, bus_name: &str, path: &str) -> Vec<u32> {
@@ -3531,5 +3760,50 @@ mod tests {
             "name: x"
         );
         assert_eq!(MAX_NAME_CHARS, 40);
+    }
+
+    #[test]
+    fn choose_press_action_respects_explicit_and_priority_order() {
+        // Priority order prefers `click` over earlier non-preferred or lower-priority actions.
+        let actions = vec![
+            "showMenu".to_string(),
+            "Toggle".to_string(),
+            "Click".to_string(),
+        ];
+        assert_eq!(
+            choose_press_action(&actions, None).unwrap(),
+            Some((2, "Click".to_string()))
+        );
+
+        // Explicit action matches case-insensitively regardless of priority.
+        assert_eq!(
+            choose_press_action(&actions, Some("SHOWMENU")).unwrap(),
+            Some((0, "showMenu".to_string()))
+        );
+        assert_eq!(
+            choose_press_action(&actions, Some(" toggle ")).unwrap(),
+            Some((1, "Toggle".to_string()))
+        );
+
+        // Explicit miss fails and lists available actions.
+        let err = choose_press_action(&actions, Some("expand")).unwrap_err();
+        assert!(
+            err.contains("expand") && err.contains("showMenu, Toggle, Click"),
+            "{err}"
+        );
+
+        // Empty actions: explicit fails, default returns Ok(None) so SelectChild / pointer can run.
+        let empty: Vec<String> = Vec::new();
+        assert!(choose_press_action(&empty, Some("click")).is_err());
+        assert_eq!(choose_press_action(&empty, None).unwrap(), None);
+
+        // Check full priority chain: click > press > activate > jump > open > toggle.
+        let chain = ["toggle", "open", "jump", "activate", "press", "click"];
+        for start in 0..chain.len() {
+            let sub: Vec<String> = chain[..=start].iter().map(|s| (*s).to_string()).collect();
+            let expected = chain[start];
+            let (_, got) = choose_press_action(&sub, None).unwrap().unwrap();
+            assert_eq!(got, expected);
+        }
     }
 }

@@ -26,7 +26,8 @@ use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
 use crate::a11y::{
-    A11yClient, ComboPopup, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS, SnapshotResult,
+    A11yClient, ComboPopup, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS, PressViaAtspi, SnapshotResult,
+    is_selectable_item_role,
 };
 use crate::activity::{self, ActivityTracker};
 use crate::backends::{CompositorBackend, detect_backend};
@@ -532,6 +533,24 @@ pub struct SharedDaemon {
     /// Test seam: raw tesseract TSV returned instead of spawning `tesseract`.
     #[cfg(test)]
     fake_ocr_tsv: std::sync::Mutex<Option<String>>,
+    /// Test seam: deterministic in-memory AT-SPI Action / Selection / GrabFocus / EditableText mock.
+    #[cfg(test)]
+    fake_atspi: std::sync::Mutex<Option<FakeAtspi>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(super) struct FakeAtspiNode {
+    pub actions: Vec<String>,
+    pub action_succeeds: bool,
+    pub parent_selection: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct FakeAtspi {
+    pub nodes: std::collections::HashMap<String, FakeAtspiNode>,
+    pub log: Vec<String>,
 }
 
 impl SharedDaemon {
@@ -574,6 +593,8 @@ impl SharedDaemon {
             fake_walks: Default::default(),
             #[cfg(test)]
             fake_ocr_tsv: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fake_atspi: std::sync::Mutex::new(None),
         })
     }
 
@@ -634,6 +655,21 @@ impl SharedDaemon {
     #[cfg(test)]
     pub(super) fn set_fake_ocr_tsv(&self, tsv: Option<String>) {
         *self.fake_ocr_tsv.lock().unwrap_or_else(|e| e.into_inner()) = tsv;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_fake_atspi(&self, fake: FakeAtspi) {
+        *self.fake_atspi.lock().unwrap_or_else(|e| e.into_inner()) = Some(fake);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fake_atspi_log(&self) -> Vec<String> {
+        self.fake_atspi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.log.clone())
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -709,7 +745,66 @@ impl SharedDaemon {
         {
             return true;
         }
+        #[cfg(test)]
+        if self
+            .fake_atspi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return true;
+        }
         self.ensure_a11y().await.is_ok()
+    }
+
+    pub(super) async fn try_press_atspi(
+        &self,
+        bus: &str,
+        path: &str,
+        explicit_action: Option<&str>,
+        allow_selection: bool,
+    ) -> std::result::Result<Option<PressViaAtspi>, String> {
+        #[cfg(test)]
+        {
+            let mut guard = self.fake_atspi.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fake) = guard.as_mut() {
+                let node = fake.nodes.get(path).cloned().unwrap_or_default();
+                if let Some((idx, chosen)) =
+                    crate::a11y::choose_press_action(&node.actions, explicit_action)?
+                {
+                    if node.action_succeeds {
+                        fake.log.push(format!("action:{path}:{idx}:{chosen}"));
+                        return Ok(Some(PressViaAtspi::Action(chosen)));
+                    }
+                    if explicit_action.is_some() {
+                        return Err(format!(
+                            "AT-SPI action `{chosen}` (index {idx}) returned false"
+                        ));
+                    }
+                }
+                if explicit_action.is_none() && allow_selection && node.parent_selection {
+                    fake.log.push(format!("select_child:{path}"));
+                    return Ok(Some(PressViaAtspi::Selection));
+                }
+                return Ok(None);
+            }
+        }
+
+        match self.ensure_a11y().await {
+            Ok(a11y) => {
+                a11y.do_named_or_press_action(bus, path, explicit_action, allow_selection)
+                    .await
+            }
+            Err(err) => {
+                if let Some(act) = explicit_action {
+                    Err(format!(
+                        "AT-SPI bus unavailable for action `{act}`: {err:#}"
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
     }
 
     async fn cursor_query_available(&self) -> bool {
@@ -2232,18 +2327,86 @@ impl ClientSession {
         input: &mut InputState,
     ) -> Result<Vec<Value>> {
         let button = parse_button(args)?;
-        if button == MouseButton::Left
-            && let Some(id) = args.get("element_id").and_then(Value::as_str)
-            && let Some(plan) = menu_item_target(&self.elements, id)
-        {
-            let (name, bus, path) = plan?;
-            let a11y = self.daemon.ensure_a11y().await?;
-            if let Some(popup) = a11y.combo_popup_info(&bus, &path).await {
-                return self
-                    .select_combo_item(&popup, &name, &bus, &path, input)
-                    .await;
+        let explicit_action: Option<String> = match args.get("action") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    bail!("`action` must not be empty");
+                }
+                Some(trimmed.to_string())
             }
+            Some(_) => bail!("`action` must be a string"),
+        };
+
+        let el_id = args.get("element_id").and_then(Value::as_str);
+        if explicit_action.is_some() && el_id.is_none() {
+            bail!("`action` requires `element_id` or `target`");
         }
+
+        if let Some(id) = el_id {
+            if button == MouseButton::Left
+                && explicit_action.is_none()
+                && let Some(plan) = menu_item_target(&self.elements, id)
+            {
+                let (name, bus, path) = plan?;
+                if let Ok(a11y) = self.daemon.ensure_a11y().await
+                    && let Some(popup) = a11y.combo_popup_info(&bus, &path).await
+                {
+                    return self
+                        .select_combo_item(&popup, &name, &bus, &path, input)
+                        .await;
+                }
+            }
+
+            let el = self
+                .elements
+                .get(id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Unknown element: `{id}` is unknown or stale in this session (run `desktop_snapshot` first)"
+                    )
+                })?
+                .clone();
+            let (x, y) = el.rect.center();
+            self.daemon.check_point_workspace(x, y, prefetched).await?;
+
+            if (button == MouseButton::Left || explicit_action.is_some()) && !el.bus.is_empty() {
+                let allow_sel = is_selectable_item_role(&el.role);
+                match self
+                    .daemon
+                    .try_press_atspi(&el.bus, &el.path, explicit_action.as_deref(), allow_sel)
+                    .await
+                {
+                    Ok(Some(PressViaAtspi::Action(act_name))) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!("Activated `{}` via AT-SPI action `{act_name}`", el.name)
+                        })]);
+                    }
+                    Ok(Some(PressViaAtspi::Selection)) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!("Selected `{}` via AT-SPI Selection.SelectChild", el.name)
+                        })]);
+                    }
+                    Ok(None) => {}
+                    Err(msg) => bail!("{msg}"),
+                }
+            }
+
+            input
+                .ensure_uinput(&self.daemon)
+                .await?
+                .press(x, y, button)
+                .await?;
+            input.record_pointer(&self.daemon, x, y);
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!("Clicked {:?} at ({x}, {y})", button)
+            })]);
+        }
+
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         input
@@ -2279,19 +2442,21 @@ impl ClientSession {
             );
         }
         let current = a11y.object_name(&popup.combo_bus, &popup.combo_path).await;
-        let how = if a11y.do_default_action(bus, path).await {
-            "AT-SPI action".to_string()
-        } else {
-            let keys = combo_key_plan(&popup.names, &current, popup.target);
-            for key in &keys {
-                input
-                    .ensure_uinput(&self.daemon)
-                    .await?
-                    .hotkey(&[(*key).to_string()])
-                    .await?;
-                tokio::time::sleep(Duration::from_millis(40)).await;
+        let how = match a11y.do_named_or_press_action(bus, path, None, true).await {
+            Ok(Some(PressViaAtspi::Action(act))) => format!("AT-SPI action `{act}`"),
+            Ok(Some(PressViaAtspi::Selection)) => "AT-SPI Selection.SelectChild".to_string(),
+            _ => {
+                let keys = combo_key_plan(&popup.names, &current, popup.target);
+                for key in &keys {
+                    input
+                        .ensure_uinput(&self.daemon)
+                        .await?
+                        .hotkey(&[(*key).to_string()])
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                format!("keyboard ({})", keys.join(", "))
             }
-            format!("keyboard ({})", keys.join(", "))
         };
         // The combo's name follows its active item; give the toolkit a moment to update.
         let a11y = self.daemon.ensure_a11y().await?;
@@ -5062,5 +5227,106 @@ mod tests {
         tokio::time::advance(Duration::from_secs(6)).await;
         let res = read_task.await.unwrap();
         assert!(res.is_err(), "expected partial-line timeout after 10s");
+    }
+
+    #[tokio::test]
+    async fn desktop_press_chooses_action_by_name_and_uses_selection_fallback() {
+        let dir = temp_state_dir("press-actions");
+        let daemon = SharedDaemon::with_state_dir(Box::new(DummyBackend), false, dir.clone());
+        let map = ElementMap::from_elements(vec![
+            mk("push button", "Save", "/btn"),
+            mk("list item", "Row 2", "/row2"),
+        ]);
+        daemon.set_fake_walks(vec![map]);
+
+        let mut fake = FakeAtspi::default();
+        // Action 0 is `showMenu`, action 1 is `toggle`, action 2 is `click` -> must NOT run DoAction(0)!
+        fake.nodes.insert(
+            "/btn".into(),
+            FakeAtspiNode {
+                actions: vec!["showMenu".into(), "toggle".into(), "Click".into()],
+                action_succeeds: true,
+                ..Default::default()
+            },
+        );
+        // List item has no actions, but its parent implements `Selection`.
+        fake.nodes.insert(
+            "/row2".into(),
+            FakeAtspiNode {
+                actions: vec![],
+                action_succeeds: false,
+                parent_selection: true,
+            },
+        );
+        daemon.set_fake_atspi(fake);
+
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "saathi");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+
+        // 1. Default `desktop_press` picks `Click` (index 2) over `showMenu` (index 0) and `toggle` (index 1).
+        let r1 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e1", "observe": "none" }),
+        )
+        .await;
+        assert!(r1["isError"].is_null(), "{r1}");
+        assert!(
+            text_of(&r1).contains("AT-SPI action `Click`"),
+            "{}",
+            text_of(&r1)
+        );
+
+        // 2. Explicit `action` matches case-insensitively (`showmenu` -> index 0).
+        let r2 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e1", "action": "SHOWMENU", "observe": "none" }),
+        )
+        .await;
+        assert!(r2["isError"].is_null(), "{r2}");
+        assert!(
+            text_of(&r2).contains("AT-SPI action `showMenu`"),
+            "{}",
+            text_of(&r2)
+        );
+
+        // 3. Explicit unknown `action` fails listing available action names.
+        let r3 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e1", "action": "bogus", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r3["isError"], true);
+        assert!(
+            text_of(&r3).contains("showMenu, toggle, Click"),
+            "{}",
+            text_of(&r3)
+        );
+
+        // 4. List item with no actions falls back to `Selection.SelectChild`.
+        let r4 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e2", "observe": "none" }),
+        )
+        .await;
+        assert!(r4["isError"].is_null(), "{r4}");
+        assert!(
+            text_of(&r4).contains("Selection.SelectChild"),
+            "{}",
+            text_of(&r4)
+        );
+
+        assert_eq!(
+            daemon.fake_atspi_log(),
+            vec![
+                "action:/btn:2:Click",
+                "action:/btn:0:showMenu",
+                "select_child:/row2"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
