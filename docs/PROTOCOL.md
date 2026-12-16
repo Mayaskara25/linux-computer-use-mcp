@@ -39,17 +39,26 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
 - **Limits:** at most **32** concurrent sessions; further connections receive one error line (`Too many sessions`) and are closed.
 - **Keepalive:** There is no idle disconnect between requests, so persistent clients (`saathi serve`) may hold a warm connection indefinitely. Once the first byte of a line has arrived, the rest of the line must arrive within **10 s** or the connection is closed. `{"jsonrpc":"2.0","id":1,"method":"ping"}` → `{"jsonrpc":"2.0","id":1,"result":{}}` is accepted at any time (`[0.2.1 live]`).
 
+```json request
+{"jsonrpc":"2.0","id":2,"method":"ping"}
+```
+```json response
+{"jsonrpc":"2.0","id":2,"result":{}}
+```
+
 ---
 
 ## 2. Handshake & Version Negotiation
 
 ### Request
-```json
+```json request
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"saathi","version":"0.1.0"}}}
 ```
 
 ### Response `[0.3]`
-```json
+Fields that depend on the machine are `"*"` here (it matches anything, see §7). Typical values: `backend` `"hyprland"`,
+`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` `true`, `version` `"0.3.0"`.
+```json response
 {
   "jsonrpc": "2.0",
   "id": 1,
@@ -59,12 +68,12 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
     "capabilities": {
       "tools": {},
       "desktop": {
-        "backend": "hyprland",
+        "backend": "*",
         "readOnly": false,
-        "allowedWorkspaces": ["9"],
+        "allowedWorkspaces": "*",
         "virtualScreen": false,
-        "backgroundInput": true,
-        "cursorQuery": true,
+        "backgroundInput": "*",
+        "cursorQuery": "*",
         "overlayCanvas": false,
         "events": false,
         "eventSettle": false,
@@ -73,7 +82,7 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
     },
     "serverInfo": {
       "name": "linux-desktop-mcp",
-      "version": "0.3.0"
+      "version": "*"
     }
   }
 }
@@ -103,6 +112,14 @@ Tool execution or safety-guard rejections return a normal MCP tool result with `
 | `element_id` from another session or an old snapshot | `Unknown element:` | `[0.3]` |
 | Canvas unavailable on this desktop | result `{ "supported": false }` (not an error) | `[0.4]` |
 | `desktop_launch` command not allowed | `Launch blocked:` | `[0.5]` |
+
+Example: an element id this session never received (ids are per session, §1.3):
+```json request
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_get_text","arguments":{"element_id":"e99"}}}
+```
+```json response
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Unknown element:*"}],"isError":true}}
+```
 
 ### 3.1 Which guards apply to what `[0.3]`
 | Tool class | Panic stop | Session lock | `--read-only` | Workspace guard |
@@ -135,6 +152,14 @@ All tools are invoked via `"method": "tools/call"` with `"params": { "name": "<t
 `desktop_cursor` result:
 ```json
 {"supported": true, "x": 812, "y": 440, "last_agent_x": 640, "last_agent_y": 360, "user_moved": true}
+```
+Before the agent has moved the pointer, `last_agent_x` / `last_agent_y` are `null` and `user_moved` is `false`
+(here on a backend that can query the cursor; the text content carries the result as JSON):
+```json request
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_cursor","arguments":{}}}
+```
+```json response
+{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"supported\":true,\"x\":812,\"y\":440,\"last_agent_x\":null,\"last_agent_y\":null,\"user_moved\":false}"}]}}
 ```
 `supported: false` (with the other fields `null`) where the backend has no cursor query. `user_moved` is `true` when the current position differs from the last agent-placed position by more than a few pixels; it is `false` when the agent hasn't moved the pointer yet.
 
@@ -236,4 +261,4 @@ Events are best-effort: a slow client whose send buffer is full loses events rat
 
 ## 7. Executable Spec `[0.3]`
 
-`tests/protocol_doc.rs` extracts examples from this file and runs them against a test daemon in `cargo test`, so the spec can't drift from the implementation. Fenced blocks tagged `json request` are sent in order; the next `json response` block is compared with the reply (fields with value `"*"` match anything). Untagged `json` blocks are illustrative only.
+`tests/protocol_doc.rs` extracts examples from this file and runs them against a test daemon in `cargo test`, so the spec can't drift from the implementation. Fenced blocks tagged `json request` are sent in order; the next `json response` block is compared with the reply (fields with value `"*"` match anything; a string containing `*` is a glob; a string that holds JSON on both sides is compared as JSON). Untagged `json` blocks are illustrative only.

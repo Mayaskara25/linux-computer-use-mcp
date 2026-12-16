@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
+
+### Added
+- Protocol v1: `initialize` returns `desktopProtocol: 1` and a `capabilities.desktop` block (`backend`,
+  `readOnly`, `allowedWorkspaces`, `backgroundInput`, `cursorQuery`, and the not-yet-available flags as
+  `false`). Error prefixes in PROTOCOL.md §3 are frozen, including the new `Unknown element:` and
+  `pointer:false refused:`.
+- Concurrent socket sessions: one isolated `ClientSession` per connection (own `eNN` ids, diff baseline and
+  screenshot transform), at most 32 (`Too many sessions`), no idle disconnect, a 10 s timeout only once part of a
+  line has arrived. `ping` is accepted at any time. Mutating tools and whole batches serialize on one `input_lock`;
+  read-only tools run in parallel.
+- `pointer:false` on `desktop_press`, `desktop_focus` (`Component.GrabFocus`) and `desktop_type`
+  (`EditableText.SetTextContents` with `replace:true`, else `InsertText`): background input through AT-SPI with no
+  uinput events, keystrokes or clipboard. `desktop_focus` and `desktop_type` gain `element_id` / `target`;
+  `desktop_type` gains `replace`.
+- `desktop_press` takes an optional `action` and chooses the AT-SPI action by name (`click`, `press`, `activate`,
+  `jump`, `open`, `toggle`, with `Selection.SelectChild` for list items) instead of `DoAction(0)`.
+- `desktop_cursor` (read-only): compositor cursor position next to the last position the agent placed the
+  pointer, with `user_moved` so a client can detect a human takeover. Hyprland and X11 (`xdotool`); other
+  backends answer `supported:false`.
+- `linux-desktop-mcp setup [--print] [--no-enable]`: writes the systemd user unit for `serve --socket`, enables
+  it, and checks `/dev/uinput` access. `doctor` also reports whether a daemon answers on the socket (and its
+  `desktopProtocol`) and whether `saathi` is on `PATH`.
+- `tests/protocol_doc.rs` runs the `json request` / `json response` examples in `docs/PROTOCOL.md` against an
+  in-process daemon, so the spec cannot drift from the implementation.
+- The state file and `status` / `--waybar` show which client is observing or controlling (`saathi controlling
+  (thunar)`).
+
+### Changed
+- `McpServer` is now a `SharedDaemon` (backend, AT-SPI connection, `input_lock`, activity, guards) plus a
+  per-connection `ClientSession`. Element ids from another session or an old snapshot fail with `Unknown element:`.
+- `tools/list` grew to 17 tools; `desktop_focus` no longer requires `window_id`.
+
+### Security
+- `pointer:false` input is still input: it takes the `input_lock` and is refused by the panic stop, the session
+  lock and `--read-only`, and it shows as *controlling* in the border and `status`.
+- With `--allow-workspace`, `pointer:false` actions are checked against the window that owns the target
+  element, not the focused window, so background mode cannot bypass the allow-list.
+- `pointer:false` refuses (with no input sent) when the element lacks the needed AT-SPI interface, and never
+  writes to `password text` elements.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
