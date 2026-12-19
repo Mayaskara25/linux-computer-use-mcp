@@ -8,6 +8,28 @@ All notable changes to this project are documented here. The format follows
 
 Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
 
+### Fixed (round 4 live testing)
+- **Security:** closed two `--allow-workspace` bypasses: `desktop_focus` with `window_id` and `pointer:false`
+  now enforces `focus_block_reason` (only element-targeted focus is a background call), and element-targeted
+  `pointer:true` input (`desktop_press` before combo/AT-SPI `DoAction`, plus `double_click`/`long_press`/`drag`/
+  `scroll`) now checks `check_target_window` so disallowed-workspace elements cannot be activated while an
+  allowed workspace has focus.
+- **Border / status:** blocked `desktop_batch` calls (`--read-only`, panic `STOP`, session lock, disallowed
+  workspace) and blocked `pointer:false` calls no longer flash the border orange (`controlling`); active
+  `pointer:false` calls now attribute the target window's class instead of the focused window's class.
+- **Firefox & Chrome `pointer:false`:** `list_actions` falls back from `Action.GetActions()` to `NActions` +
+  `GetName(i)` when `GetActions()` returns empty or keybinding-clobbered tuples (`at-spi2-atk` static-buffer
+  bug affecting both Firefox and Chromium), and `PREFERRED_PRESS_ACTIONS` now includes `check` and `uncheck`.
+- **Qt5/Qt6 Unicode `EditableText.InsertText`:** passes UTF-16 code unit count when the app's AT-SPI
+  `ToolkitName` is `Qt` (fixing adjacent-memory over-read garbage on multi-byte Unicode) while keeping UTF-8
+  byte length for GTK3/GTK4.
+- **Background session continuity:** post-action `observe`, `expect` after a `pointer:false` batch step, and
+  read-only `desktop_get_text` / `desktop_wait_for` on a pinned `window_id` now stay on the background window
+  instead of jumping to and clobbering `window_key` with the focused window.
+- **Diff & latency:** toggling `coords` (`desktop_snapshot(include_screenshot:true)` followed by
+  `observe("diff")`) no longer reports every unchanged element as modified (`~`), and post-action `observe`
+  subtracts `action_settle_ms` from `settle_ms` so the waits do not stack.
+
 ### Fixed (review of protocol v1)
 - `pointer:false` name targets without `window` now search the session's snapshot window (they searched the
   focused window, so background input by name only worked with an explicit `window`).

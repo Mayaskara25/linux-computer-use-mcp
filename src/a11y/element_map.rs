@@ -221,6 +221,37 @@ pub fn format_lines(lines: &[Line], verbose: bool) -> String {
     out
 }
 
+/// Strip the trailing ` @x,y,wxh` suffix appended by `compact_body(..., coords: true)`.
+fn strip_trailing_coords(body: &str) -> &str {
+    if let Some((prefix, rest)) = body.rsplit_once(" @") {
+        let mut parts = rest.split(',');
+        if let (Some(x), Some(y), Some(wh), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && let Some((w, h)) = wh.split_once('x')
+            && x.parse::<i32>().is_ok()
+            && y.parse::<i32>().is_ok()
+            && w.parse::<u32>().is_ok()
+            && h.parse::<u32>().is_ok()
+        {
+            return prefix;
+        }
+    }
+    body
+}
+
+/// Compare two line bodies for diffing: when both carry coords (or neither does), require exact
+/// equality so moved elements show up under `coords:true`; when only one side carries `@x,y,wxh`
+/// (e.g. `desktop_snapshot(include_screenshot:true)` followed by `observe("diff")`), ignore the
+/// coords toggle so unchanged elements aren't all reported as `~`.
+fn diff_bodies_equal(old: &str, cur: &str) -> bool {
+    if old == cur {
+        return true;
+    }
+    let old_s = strip_trailing_coords(old);
+    let cur_s = strip_trailing_coords(cur);
+    (old_s.len() != old.len()) != (cur_s.len() != cur.len()) && old_s == cur_s
+}
+
 /// Diff of two printed views, keyed by ID: `+ e52 btn OK` (new), `- e17` (gone),
 /// `~ e18 in Search =new text *` (name/flags/value changed; rect only when coords are in the body).
 pub fn render_diff(prev: &[Line], cur: &[Line], verbose: bool) -> String {
@@ -235,7 +266,7 @@ pub fn render_diff(prev: &[Line], cur: &[Line], verbose: bool) -> String {
                 added += 1;
                 let _ = writeln!(body, "+ {}", format_line(id, b, verbose));
             }
-            Some(old) if *old != b.as_str() => {
+            Some(old) if !diff_bodies_equal(old, b.as_str()) => {
                 changed += 1;
                 let _ = writeln!(body, "~ {}", format_line(id, b, verbose));
             }
@@ -1281,6 +1312,22 @@ mod tests {
             render_diff(&ma.lines(false, true), &mb.lines(false, true), false)
                 .contains("~ e1 btn Go @5,5,10x10")
         );
+        // Toggling `coords` (e.g. include_screenshot=true followed by observe=diff) must NOT
+        // report unchanged elements as modified.
+        let with_coords = vec![
+            ("e1".into(), "btn Backspace @10,20,34x34".into()),
+            ("e2".into(), "in @10,60,200x30".into()),
+        ];
+        let without_coords = vec![
+            ("e1".into(), "btn Backspace".into()),
+            ("e2".into(), "in =7".into()),
+        ];
+        let d_toggle = render_diff(&with_coords, &without_coords, false);
+        assert!(
+            d_toggle.starts_with("Δ since last: +0 -0 ~1 (=1 unchanged)"),
+            "{d_toggle}"
+        );
+        assert!(d_toggle.contains("~ e2 in =7") && !d_toggle.contains("Backspace"));
     }
 
     #[test]

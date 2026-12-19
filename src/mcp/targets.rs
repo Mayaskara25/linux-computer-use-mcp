@@ -166,6 +166,18 @@ impl Condition {
         })
     }
 
+    /// Default an element condition's `window` to `window` when none was explicitly given
+    /// (used so `expect` after a `pointer:false` step or `desktop_wait_for` on a pinned window
+    /// inspects that window rather than jumping to the focused window).
+    pub(super) fn with_default_window(mut self, window: Option<&str>) -> Self {
+        if let Subject::Element(ref mut t) = self.subject
+            && t.window.is_none()
+        {
+            t.window = window.map(str::to_string);
+        }
+        self
+    }
+
     pub(super) fn describe(&self) -> String {
         let what = match &self.subject {
             Subject::Element(t) => t.describe(),
@@ -384,10 +396,15 @@ impl ClientSession {
         let mut out: Option<(Value, Vec<String>)> = None;
         // Background input acts on the window of the session's snapshot (PROTOCOL §3), so a name
         // target without `window` searches that window, not whatever happens to be focused.
-        let default_window = (args.get("pointer").and_then(Value::as_bool) == Some(false))
-            .then(|| self.window_key.clone())
-            .flatten()
-            .filter(|k| k != "all");
+        // Likewise, read-only `desktop_get_text` stays on an explicitly pinned snapshot window
+        // (`last_window_arg`) instead of jumping to the focused window and clobbering `window_key`.
+        let default_window = if args.get("pointer").and_then(Value::as_bool) == Some(false) {
+            self.window_key.clone().filter(|k| k != "all")
+        } else if tool == "desktop_get_text" {
+            self.last_window_arg.clone().filter(|k| k != "all")
+        } else {
+            None
+        };
         for (tkey, idkey) in target_keys(tool) {
             let Some(spec) = args.get(*tkey).filter(|v| !v.is_null()) else {
                 continue;
@@ -513,7 +530,9 @@ impl ClientSession {
     }
 
     pub(super) async fn tool_wait_for(&mut self, args: &Value) -> Result<Vec<Value>> {
-        let c = Condition::parse(args, WAIT_DEFAULT_TIMEOUT_MS)?;
+        let pinned = self.last_window_arg.clone().filter(|w| w != "all");
+        let c =
+            Condition::parse(args, WAIT_DEFAULT_TIMEOUT_MS)?.with_default_window(pinned.as_deref());
         // Validate `observe` up front so a bad value fails before waiting.
         parse_observe_mode(args)?;
         let out = self.wait_condition(&c, c.timeout_ms).await;

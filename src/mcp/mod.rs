@@ -1177,6 +1177,9 @@ pub struct ClientSession {
     pub(super) last_frame_hash: Option<(String, u64)>,
     /// Set to `true` when `tool_type` via clipboard already waited for paste+restore settle.
     recent_paste_settled: bool,
+    /// Milliseconds already waited by `pointer:false` `action_settle_ms` on the last step, so
+    /// post-action `observe` does not stack another `settle_ms` on top of it.
+    recent_action_settled_ms: u64,
 }
 
 impl ClientSession {
@@ -1199,6 +1202,7 @@ impl ClientSession {
             last_shot: None,
             last_frame_hash: None,
             recent_paste_settled: false,
+            recent_action_settled_ms: 0,
         }
     }
 
@@ -1574,6 +1578,8 @@ impl ClientSession {
             return self.tool_batch(args, input_state).await;
         }
         self.recent_paste_settled = false;
+        self.recent_action_settled_ms = 0;
+        let bg_call = is_background_call(name, args);
         let mut content = self
             .exec_tool(name, args, prefetched_windows, input, None)
             .await?;
@@ -1593,7 +1599,11 @@ impl ClientSession {
                 if self.recent_paste_settled {
                     wait_ms = wait_ms.saturating_sub(150);
                 }
-                let extra = match self.observe(mode, wait_ms).await {
+                // `pointer:false` already waited `action_settle_ms`; avoid stacking `settle_ms`.
+                if self.recent_action_settled_ms > 0 {
+                    wait_ms = wait_ms.saturating_sub(self.recent_action_settled_ms);
+                }
+                let extra = match self.observe(mode, wait_ms, bg_call).await {
                     Ok(text) => text,
                     Err(err) => format!("observe failed: {err:#}"),
                 };
@@ -1662,8 +1672,7 @@ impl ClientSession {
         prefetched_windows: Option<Vec<WindowInfo>>,
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
-        let background = matches!(name, "desktop_focus" | "desktop_press" | "desktop_type")
-            && args.get("pointer").and_then(Value::as_bool) == Some(false);
+        let background = is_background_call(name, args);
         let result = self
             .exec_resolved_inner(name, args, prefetched_windows, input)
             .await;
@@ -1672,6 +1681,7 @@ impl ClientSession {
             let ms = background_settle_ms(args);
             if ms > 0 {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
+                self.recent_action_settled_ms = ms;
             }
         }
         result
@@ -1740,7 +1750,14 @@ impl ClientSession {
     /// Sleep `settle_ms`, then snapshot the last-used target window (no screenshot) in `mode`
     /// (`diff` or `full`) and return the text. Preserves the previous snapshot's structural
     /// `ViewOpts` so `desktop_snapshot(include_screenshot=true)` + `observe("diff")` stays in diff mode.
-    async fn observe(&mut self, mode: &str, settle: u64) -> Result<String> {
+    /// When `prefer_window_key` is true (`pointer:false` background calls), falls back to
+    /// `self.window_key` if `last_window_arg` is unset so observing doesn't jump to the focused window.
+    async fn observe(
+        &mut self,
+        mode: &str,
+        settle: u64,
+        prefer_window_key: bool,
+    ) -> Result<String> {
         if settle > 0 {
             tokio::time::sleep(Duration::from_millis(settle)).await;
         }
@@ -1772,7 +1789,16 @@ impl ClientSession {
                 args["filter"] = Value::Object(f);
             }
         }
-        if let Some(w) = self.last_window_arg.as_deref().filter(|w| *w != "all") {
+        let win_arg = self
+            .last_window_arg
+            .as_deref()
+            .filter(|w| *w != "all")
+            .or_else(|| {
+                prefer_window_key
+                    .then(|| self.window_key.as_deref().filter(|k| *k != "all"))
+                    .flatten()
+            });
+        if let Some(w) = win_arg {
             args["window_id"] = json!(w);
         }
         let content = match self.tool_snapshot(&args, None).await {
@@ -1813,7 +1839,9 @@ impl ClientSession {
         let mut failed = 0usize;
         let mut executed = 0usize;
         let mut prev_was_wait = false;
+        let mut last_was_bg = false;
         let mut batch_activity: Option<activity::ActivityGuard> = None;
+        self.recent_action_settled_ms = 0;
 
         for (i, action) in actions.iter().enumerate() {
             let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -1845,6 +1873,8 @@ impl ClientSession {
                         })?,
                     ),
                 };
+                self.recent_action_settled_ms = 0;
+                let step_is_bg = is_background_call(tool, a);
                 let content = self
                     .exec_tool(tool, a, None, Some(&mut *input), Some(&mut batch_activity))
                     .await
@@ -1856,6 +1886,7 @@ impl ClientSession {
                     })?;
                 executed += 1;
                 prev_was_wait = matches!(tool, "desktop_wait" | "desktop_wait_for");
+                last_was_bg = step_is_bg;
                 let line = content
                     .first()
                     .and_then(|c| c.get("text"))
@@ -1866,6 +1897,13 @@ impl ClientSession {
                 let Some(c) = expect else {
                     report.push('\n');
                     return Ok(());
+                };
+                // For a `pointer:false` step, default an unqualified `expect.target` to the
+                // background window we just acted on rather than jumping to the focused window.
+                let c = if step_is_bg {
+                    c.with_default_window(self.window_key.as_deref().filter(|k| *k != "all"))
+                } else {
+                    c
                 };
                 let out = self.wait_condition(&c, c.timeout_ms).await;
                 if out.met {
@@ -1893,7 +1931,8 @@ impl ClientSession {
             }
         }
         if mode != "none" && executed > 0 {
-            let extra = match self.observe(&mode, settle_ms(args)).await {
+            let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
+            let extra = match self.observe(&mode, wait_ms, last_was_bg).await {
                 Ok(text) => text,
                 Err(err) => format!("observe failed: {err:#}"),
             };
@@ -6457,5 +6496,88 @@ mod tests {
         for d in [dir_ro, dir_ws] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[tokio::test]
+    async fn background_observe_expect_and_pinned_get_text_stay_on_background_window() {
+        let backend = WsBackend(vec![
+            win("0x9", "calc", "9", false),
+            win("0x1", "kitty", "1", true),
+        ]);
+        let (daemon, dir) = bg_daemon("bg-stay", Box::new(backend), false);
+        daemon.set_allowed_workspaces(vec!["9".into()]);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+
+        // 1. Snapshot without `window_id` when 0x9 was focused (simulated by setting window_key
+        //    directly with last_window_arg=None), then user switches focus to 0x1.
+        //    A `pointer:false` press with `observe:"diff"` must observe 0x9, NOT jump to 0x1.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x9" })).await;
+        sess.last_window_arg = None;
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "action_settle_ms": 0, "settle_ms": 0, "observe": "diff" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        assert!(text_of(&r).contains("[calc]"), "{}", text_of(&r));
+        assert_eq!(sess.window_key.as_deref(), Some("0x9"));
+
+        // 2. Pinned snapshot (`window_id: "0x9"`) + `desktop_get_text` with unqualified `target`
+        //    stays on `0x9` instead of jumping to focused `0x1`.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x9" })).await;
+        let _ = sess
+            .resolve_args_targets(
+                "desktop_get_text",
+                &json!({ "target": { "name": "Go", "role": "btn" } }),
+            )
+            .await
+            .unwrap()
+            .expect("target resolved");
+        assert_eq!(sess.window_key.as_deref(), Some("0x9"));
+        assert_eq!(sess.last_window_arg.as_deref(), Some("0x9"));
+
+        // 3. `desktop_batch` with `pointer:false` + unqualified `expect.target` stays on `0x9`.
+        let b = call_session(
+            &mut sess,
+            "desktop_batch",
+            json!({
+                "observe": "diff",
+                "settle_ms": 0,
+                "actions": [{
+                    "tool": "desktop_press",
+                    "args": { "target": { "name": "Go", "role": "btn" }, "pointer": false, "action_settle_ms": 0 },
+                    "expect": { "target": { "name": "Go", "role": "btn" }, "state": "appears", "timeout_ms": 200 }
+                }]
+            }),
+        )
+        .await;
+        assert!(b["isError"].is_null(), "{}", text_of(&b));
+        assert!(text_of(&b).contains("[calc]"), "{}", text_of(&b));
+        assert_eq!(sess.window_key.as_deref(), Some("0x9"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pointer_false_observe_does_not_stack_settle_ms_on_action_settle_ms() {
+        let (daemon, dir) = bg_daemon("bg-nostack", Box::new(DummyBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        let t = Instant::now();
+        // action_settle_ms=120 already covers settle_ms=150 (only 30ms left, not 270ms).
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "action_settle_ms": 120, "settle_ms": 150, "observe": "diff" }),
+        )
+        .await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "expected action_settle_ms + observe settle_ms not to stack; took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
