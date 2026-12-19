@@ -161,6 +161,11 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
   app's events; this extends it to every action's observation) after an action, return as soon as AT-SPI change events and
   window events have been quiet for ~50 ms (capped by `settle_ms`), instead of always sleeping 150 ms. The
   result reports `settled_ms`. Cuts the fixed wait from every step of every agent, not only `saathi`.
+- **Learned app profiles:** a small local file (`~/.local/state/linux-desktop-mcp/`, keyed by window class,
+  plus the site's domain for browsers, entries expiring after a few weeks) remembers what the daemon measured:
+  apps that send no AT-SPI events (skip the 1.5 s event wait for a short fixed one), pixels per scroll notch,
+  elements whose action only works on a child or parent, how long a page takes to build after launch, popups
+  that open on the wrong workspace. Measurements only, no page text, titles or history; can be turned off.
 
 ### 0.5.0: isolated virtual screen
 Stack plan Milestone 4 (`saathi --screen virtual`).
