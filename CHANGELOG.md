@@ -6,7 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- A snapshot of a window with no usable accessibility tree (Zed, games, canvases, Electron apps without
+  `--force-renderer-accessibility`) on a visible workspace attaches a screenshot in the same call, unless
+  `include_screenshot` was given. Saves the agent a second call (~60 ms on the server instead of a model turn).
+
 ### Fixed
+- `desktop_focus` accepts a class or title substring for `window_id`, like `desktop_snapshot`.
+- A pointer press on a text field (entry, editable combo box) clicks it instead of running its AT-SPI action,
+  so the caret and keyboard focus land there for typing (Antigravity's message box ignored the action).
+- Press accepts elements whose only action is `select` (Antigravity's model menu items).
 - `desktop_type` `submit` with `pointer:false` only presses a button named exactly Search, Submit, Go, Send, OK
   or Find: a prefix match pressed Firefox's "Search and manage tabs" when submitting the address bar, which has
   no submit button (it needs a real Enter).

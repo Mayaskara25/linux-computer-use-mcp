@@ -263,7 +263,7 @@ fn focus_editable_in<'a>(items: impl Iterator<Item = &'a CachedItem>) -> Option<
 
 /// Priority order of AT-SPI action names tried by `desktop_press` when no `action` arg is given.
 pub const PREFERRED_PRESS_ACTIONS: &[&str] = &[
-    "click", "press", "activate", "jump", "open", "toggle", "check", "uncheck",
+    "click", "press", "activate", "jump", "open", "toggle", "check", "uncheck", "select",
 ];
 
 /// Extract action names from `org.a11y.atspi.Action.GetActions` (`a(sss)` = `(name, desc, key)`),

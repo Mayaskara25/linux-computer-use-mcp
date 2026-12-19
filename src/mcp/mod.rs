@@ -569,6 +569,32 @@ fn offscreen_reason(win: &WindowInfo, visible: Option<&[String]>) -> Option<Stri
     ))
 }
 
+/// Roles a pointer press clicks instead of running their AT-SPI action.
+fn is_text_field_role(role: &str) -> bool {
+    matches!(
+        role,
+        "entry" | "text" | "password text" | "combo box" | "terminal"
+    )
+}
+
+/// Windows matching a selector: exact selector matches first, else ID / class / title substring
+/// (case-insensitive), as `desktop_snapshot` accepts.
+fn windows_matching<'a>(windows: &'a [WindowInfo], spec: &str) -> Vec<&'a WindowInfo> {
+    let exact = windows_for_selector(windows, spec);
+    if !exact.is_empty() {
+        return exact;
+    }
+    let lower = spec.to_ascii_lowercase();
+    windows
+        .iter()
+        .filter(|w| {
+            w.id == spec
+                || w.class.to_ascii_lowercase().contains(&lower)
+                || w.title.to_ascii_lowercase().contains(&lower)
+        })
+        .collect()
+}
+
 fn pick_window(windows: &[WindowInfo], window_arg: Option<&str>) -> Result<Option<WindowInfo>> {
     Ok(match window_arg {
         Some("all") => None,
@@ -2295,7 +2321,7 @@ impl ClientSession {
             if let Some(reason) = focus_block_reason(&allowed, windows, window_id) {
                 bail!("{reason}");
             }
-            windows_for_selector(windows, window_id)
+            windows_matching(windows, window_id)
                 .into_iter()
                 .find(|w| allowed.contains(&w.workspace))
                 .map(|w| w.id.clone())
@@ -2306,7 +2332,19 @@ impl ClientSession {
                     )
                 })?
         } else {
-            window_id.to_string()
+            // Same selectors as desktop_snapshot: an ID, or a class/title substring.
+            let owned;
+            let windows = match prefetched {
+                Some(ws) => ws,
+                None => {
+                    owned = self.daemon.backend.list_windows().await?;
+                    &owned
+                }
+            };
+            windows_matching(windows, window_id)
+                .first()
+                .map(|w| w.id.clone())
+                .ok_or_else(|| anyhow!("No mapped window matched `{window_id}`"))?
         };
 
         // Focusing the window that was just snapshotted changes nothing about its elements or its
@@ -2532,6 +2570,33 @@ impl ClientSession {
         };
         let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // No usable tree (Zed, games, canvases, Electron without the flag): attach a screenshot in
+        // this same call instead of making the agent ask again, unless it chose
+        // `include_screenshot` itself. Only for a window on a visible workspace (~60 ms).
+        let mut captured_img = captured_img;
+        let mut auto_shot = false;
+        if !cfg!(test)
+            && captured_img.is_none()
+            && args.get("include_screenshot").is_none()
+            && snap.elements.len() <= 2
+            && snap.visited_nodes < 50
+            && let Some(w) = target_window.as_ref()
+        {
+            let visible = self
+                .daemon
+                .backend
+                .visible_workspaces()
+                .await
+                .ok()
+                .flatten();
+            if offscreen_reason(w, visible.as_deref()).is_none()
+                && let Ok(img) = self.daemon.backend.capture_screen(capture_region).await
+            {
+                captured_img = Some(img);
+                auto_shot = true;
+            }
+        }
+
         // Build candidate IDs & view BEFORE committing session state so errors never corrupt cache.
         let key = target_window
             .as_ref()
@@ -2636,8 +2701,13 @@ impl ClientSession {
             };
             self.last_frame_hash = Some((key.clone(), frame_hash));
             screenshot_note = format!(
-                " | screenshot={orig_w}x{orig_h}->{out_w}x{out_h} ({mime}, {:.1} KB b64{visual_note})",
-                (b64.len() as f64) / 1024.0
+                " | screenshot={orig_w}x{orig_h}->{out_w}x{out_h} ({mime}, {:.1} KB b64{visual_note}{})",
+                (b64.len() as f64) / 1024.0,
+                if auto_shot {
+                    ", auto: no accessibility tree"
+                } else {
+                    ""
+                }
             );
             image_block = Some(json!({
                 "type": "image",
@@ -3069,7 +3139,13 @@ impl ClientSession {
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
 
-            if (button == MouseButton::Left || explicit_action.is_some()) && !el.bus.is_empty() {
+            // Text fields get a real click (caret and keyboard focus for the typing that usually
+            // follows); their AT-SPI action only focuses them, or does nothing (Electron editors).
+            let click_field = explicit_action.is_none() && is_text_field_role(&el.role);
+            if (button == MouseButton::Left || explicit_action.is_some())
+                && !el.bus.is_empty()
+                && !click_field
+            {
                 let allow_sel = is_selectable_item_role(&el.role);
                 match self
                     .daemon
