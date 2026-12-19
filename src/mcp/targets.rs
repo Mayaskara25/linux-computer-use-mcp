@@ -288,11 +288,12 @@ impl ClientSession {
             None => {
                 let a11y = self.daemon.ensure_a11y().await?;
                 let snap = match a11y
-                    .snapshot_window_in(
+                    .snapshot_window_opts(
                         target.as_ref(),
                         &windows,
                         WALK_MAX_ELEMENTS,
                         DEFAULT_MAX_DEPTH,
+                        false,
                     )
                     .await
                 {
@@ -302,11 +303,12 @@ impl ClientSession {
                         self.daemon
                             .ensure_a11y()
                             .await?
-                            .snapshot_window_in(
+                            .snapshot_window_opts(
                                 target.as_ref(),
                                 &windows,
                                 WALK_MAX_ELEMENTS,
                                 DEFAULT_MAX_DEPTH,
+                                false,
                             )
                             .await?
                     }
@@ -355,8 +357,20 @@ impl ClientSession {
         default_window: Option<&str>,
     ) -> Result<(String, String)> {
         let mut t = NameTarget::parse(spec)?;
+        // A dialog the same app opened as its own window (and focused) is searched too when the
+        // target is not in the default window.
+        let mut dialog_window: Option<String> = None;
         if t.window.is_none() {
             t.window = default_window.map(str::to_string);
+            if let Some(def) = default_window
+                && let Ok(ws) = self.daemon.backend.list_windows().await
+            {
+                let pid_of = |id: &str| ws.iter().find(|w| w.id == id).and_then(|w| w.pid);
+                dialog_window = ws
+                    .iter()
+                    .find(|w| w.focused && w.id != def && w.pid.is_some() && w.pid == pid_of(def))
+                    .map(|w| w.id.clone());
+            }
         }
         let start = Instant::now();
         let deadline = start + Duration::from_millis(t.timeout_ms);
@@ -389,6 +403,18 @@ impl ClientSession {
                 }
                 Err(e) => last_err = Some(format!("{e:#}")),
             }
+            if let Some(dialog) = dialog_window.as_deref()
+                && self.fresh_map(Some(dialog)).await.is_ok()
+            {
+                let hits = self.elements.find(&t.q);
+                if let Some(el) = hits.get(want) {
+                    let note = format!(
+                        "target {}: found in the app's focused window {dialog}",
+                        t.describe()
+                    );
+                    return Ok((el.id.clone(), note));
+                }
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -408,13 +434,35 @@ impl ClientSession {
                 t.describe()
             )
         } else {
+            let scope = match t.window.as_deref() {
+                Some(w) => format!("window {w}"),
+                None => "the focused window".to_string(),
+            };
             format!(
-                "No element matched target {} (waited {waited}ms)",
+                "No element matched target {} in {scope} (waited {waited}ms)",
                 t.describe()
             )
         };
         let cands = self.elements.near_candidates(&t.q, MAX_CANDIDATES);
-        if cands.is_empty() {
+        if self.elements.is_empty() {
+            let gecko = match t.window.as_deref() {
+                Some(w) => self
+                    .daemon
+                    .backend
+                    .list_windows()
+                    .await
+                    .ok()
+                    .and_then(|ws| ws.into_iter().find(|x| x.id == w))
+                    .is_some_and(|x| super::is_gecko_class(&x.class)),
+                None => false,
+            };
+            msg.push_str("; the window has no accessibility tree");
+            if gecko {
+                let _ = write!(msg, ". {}", super::GECKO_NO_TREE);
+            } else {
+                msg.push_str(" (desktop_snapshot it for a hint)");
+            }
+        } else if cands.is_empty() {
             msg.push_str("; no similar elements in scope (try desktop_snapshot)");
         } else {
             let _ = write!(msg, "; candidates: {}", cands.join(", "));
@@ -435,12 +483,29 @@ impl ClientSession {
         // target without `window` searches that window, not whatever happens to be focused.
         // Likewise, read-only `desktop_get_text` stays on an explicitly pinned snapshot window
         // (`last_window_arg`) instead of jumping to the focused window and clobbering `window_key`.
-        let default_window = if args.get("pointer").and_then(Value::as_bool) == Some(false) {
-            self.window_key.clone().filter(|k| k != "all")
+        // Background and auto input (the default) act on the window of the session's snapshot
+        // (PROTOCOL §3), so a name target without `window` searches that window, not whatever
+        // happens to be focused (searching the focused terminal found nothing). Only explicit real
+        // input (`pointer: true`) searches the focused window. Read-only `desktop_get_text` stays
+        // on an explicitly pinned snapshot window (`last_window_arg`) instead of jumping to the
+        // focused window and clobbering `window_key`.
+        let default_window = if args.get("pointer").and_then(Value::as_bool) == Some(true) {
+            None
         } else if tool == "desktop_get_text" {
             self.last_window_arg.clone().filter(|k| k != "all")
         } else {
-            None
+            match self.window_key.clone().filter(|k| k != "all") {
+                // A closed window cannot be searched: fall back to the focused one.
+                Some(k) => self
+                    .daemon
+                    .backend
+                    .list_windows()
+                    .await
+                    .ok()
+                    .filter(|ws| ws.iter().any(|w| w.id == k))
+                    .map(|_| k),
+                None => None,
+            }
         };
         for (tkey, idkey) in target_keys(tool) {
             let Some(spec) = args.get(*tkey).filter(|v| !v.is_null()) else {

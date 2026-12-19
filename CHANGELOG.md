@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Name targets search the snapshot's window** in auto and background mode (only `pointer: true` searches the
+  focused window). They searched the focused window before, so with a terminal focused, `target: {name:
+  "Bookmarks"}` found nothing in the snapshotted Firefox. A dialog the same app opened and focused is searched
+  too, and a closed snapshot window falls back to the focused one. The error names the window searched.
+- Name-target and wait walks skip the young-window page wait: each poll took ~3 s on a fresh page (4.4 s per
+  lookup on about:blank, now ~0.1 s plus the action's settle).
+- A Firefox window with no accessibility tree gets a hint in snapshots and target errors: Firefox starts its
+  accessibility support only after one of its windows has had focus, unless launched with
+  `GNOME_ACCESSIBILITY=1` (2 of 5 launches without focus stayed unregistered for 25-40 s; 3 of 3 with the
+  variable registered). `doctor` mentions the variable.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added

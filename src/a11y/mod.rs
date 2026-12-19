@@ -607,6 +607,20 @@ impl A11yClient {
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
+        self.snapshot_window_opts(window, all_windows, max_elements, max_depth, true)
+            .await
+    }
+
+    /// [`Self::snapshot_window_in`] with `wait_young: false`: no wait for a young window's page
+    /// (name-target and wait walks poll on their own; waiting there made each poll ~3 s).
+    pub async fn snapshot_window_opts(
+        &self,
+        window: Option<&WindowInfo>,
+        all_windows: &[WindowInfo],
+        max_elements: usize,
+        max_depth: usize,
+        wait_young: bool,
+    ) -> Result<SnapshotResult> {
         let tops = toplevel_origins(window, all_windows);
         // A popup window of the same process (Qt menus are separate toplevels): its rect is the
         // origin of the popup's window-relative extents.
@@ -629,7 +643,7 @@ impl A11yClient {
         // Firefox builds a freshly opened window's page a second or two after the window
         // appears: give a young window's empty page a little time instead of reporting
         // only the browser chrome.
-        if let Some(w) = window {
+        if let Some(w) = window.filter(|_| wait_young) {
             let young = {
                 let mut seen = self.first_seen.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();

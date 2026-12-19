@@ -526,7 +526,7 @@ async fn check_a11y_status(session: &zbus::Connection) -> CheckResult {
             detail: "IsEnabled = false (linux-desktop-mcp sets it to true on first connect)"
                 .to_string(),
             fix: Some(
-                "Chromium/Electron may need `--force-renderer-accessibility` (or ACCESSIBILITY_ENABLED=1); Qt needs QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1."
+                "Chromium/Electron may need `--force-renderer-accessibility` (or ACCESSIBILITY_ENABLED=1); Qt needs QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1; Firefox started without focus needs GNOME_ACCESSIBILITY=1."
                     .to_string(),
             ),
         },

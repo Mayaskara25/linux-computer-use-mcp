@@ -278,15 +278,42 @@ fn windows_to_rehome<'a>(
         .collect()
 }
 
+/// Firefox and other Gecko apps (by window class).
+fn is_gecko_class(class: &str) -> bool {
+    let c = class.to_ascii_lowercase();
+    [
+        "firefox",
+        "librewolf",
+        "thunderbird",
+        "floorp",
+        "waterfox",
+        "zen",
+    ]
+    .iter()
+    .any(|g| c.contains(g))
+}
+
+/// Why a Gecko window has no tree at all: Firefox starts its accessibility support only once one
+/// of its windows has had focus, unless launched with `GNOME_ACCESSIBILITY=1` (measured: 2 of 5
+/// launches that never had focus stayed unregistered for 25-40 s; 3 of 3 with the variable
+/// registered within ~3 s).
+pub(super) const GECKO_NO_TREE: &str = "Firefox starts its accessibility support only after one of its windows has had focus: desktop_focus it once and snapshot again, or launch Firefox with GNOME_ACCESSIBILITY=1 set (e.g. `env = GNOME_ACCESSIBILITY,1` in the compositor config)";
+
 /// Explain an (almost) empty accessibility tree, which otherwise leaves an agent stuck.
 fn sparse_tree_hint(
     elements: usize,
     visited: usize,
     matched_app: bool,
     has_screenshot: bool,
+    class: Option<&str>,
 ) -> Option<String> {
     if elements > 2 || visited >= 50 {
         return None;
+    }
+    if !matched_app && class.is_some_and(is_gecko_class) {
+        return Some(format!(
+            "hint: no accessibility tree matched this window. {GECKO_NO_TREE}"
+        ));
     }
     let what = if matched_app {
         "this window exposes almost no accessibility tree"
@@ -2954,6 +2981,7 @@ impl ClientSession {
             snap.visited_nodes,
             snap.matched_app.is_some(),
             image_block.is_some(),
+            target_window.as_ref().map(|w| w.class.as_str()),
         ) {
             let _ = writeln!(body, "({hint})");
         }
@@ -6780,18 +6808,23 @@ mod tests {
 
     #[test]
     fn sparse_trees_get_a_hint_rich_ones_do_not() {
-        let h = sparse_tree_hint(1, 22, true, false).unwrap();
+        let h = sparse_tree_hint(1, 22, true, false, None).unwrap();
         assert!(
             h.contains("--force-renderer-accessibility") && h.contains("visible workspace"),
             "{h}"
         );
         assert!(
-            sparse_tree_hint(0, 0, false, true)
+            sparse_tree_hint(0, 0, false, true, Some("kitty"))
                 .unwrap()
                 .contains("no accessibility tree matched")
         );
-        assert!(sparse_tree_hint(3, 22, true, false).is_none());
-        assert!(sparse_tree_hint(1, 80, true, false).is_none());
+        assert!(
+            sparse_tree_hint(0, 0, false, true, Some("firefox"))
+                .unwrap()
+                .contains("GNOME_ACCESSIBILITY=1")
+        );
+        assert!(sparse_tree_hint(3, 22, true, false, None).is_none());
+        assert!(sparse_tree_hint(1, 80, true, false, None).is_none());
     }
 
     #[tokio::test]
@@ -6822,7 +6855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pointer_false_name_targets_search_the_snapshot_window_not_the_focus() {
+    async fn name_targets_search_the_snapshot_window_unless_pointer_true() {
         let backend = WsBackend(vec![
             win("0x1", "firefox", "3", true),
             win("0x9", "calc", "9", false),
@@ -6842,7 +6875,29 @@ mod tests {
             .unwrap()
             .expect("target resolved");
         assert_eq!(srv.session.last_window_arg.as_deref(), Some("0x9"));
-        // Pointer input still searches the focused window (where the input goes).
+        // Auto (no `pointer`) acts on the snapshot window too.
+        srv.session.window_key = Some("0x9".into());
+        srv.daemon.set_fake_walks(vec![dialog_map()]);
+        srv.session
+            .resolve_args_targets("desktop_press", &json!({ "target": target }))
+            .await
+            .unwrap()
+            .expect("target resolved");
+        assert_eq!(srv.session.last_window_arg.as_deref(), Some("0x9"));
+        // Explicit real input searches the focused window (where the input goes).
+        srv.daemon.set_fake_walks(vec![dialog_map()]);
+        srv.session
+            .resolve_args_targets(
+                "desktop_press",
+                &json!({ "target": target, "pointer": true }),
+            )
+            .await
+            .unwrap()
+            .expect("target resolved");
+        assert_eq!(srv.session.last_window_arg, None);
+        // A snapshot window that was closed is not searched: the focused window is.
+        srv.session.window_key = Some("0xgone".into());
+        srv.daemon.set_fake_walks(vec![dialog_map()]);
         srv.session
             .resolve_args_targets("desktop_press", &json!({ "target": target }))
             .await
