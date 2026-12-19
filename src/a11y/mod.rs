@@ -387,6 +387,9 @@ struct NodeRef {
     /// to the node's OWN toplevel, so a dialog's elements must be shifted by the dialog's origin,
     /// never by the origin of whichever window was picked for the walk.
     origin: Option<Rect>,
+    /// Title of the window being walked (`None` for all-windows walks): identifies Gecko's active
+    /// tab when the window is on a hidden workspace (see [`gecko_unshown_tab`]).
+    window_title: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -994,6 +997,7 @@ impl A11yClient {
                             in_document: child_in_document,
                             clip: child_clip,
                             origin: node_origin,
+                            window_title: data.node.window_title.clone(),
                         });
                     }
                 }
@@ -1447,6 +1451,7 @@ impl A11yClient {
                     in_document: false,
                     clip: None,
                     origin: None,
+                    window_title: None,
                 })
                 .collect();
             return (all, None);
@@ -1493,6 +1498,7 @@ impl A11yClient {
                         in_document: false,
                         clip: None,
                         origin: Some(win.rect),
+                        window_title: Some(Arc::from(win.title.as_str())),
                     }],
                     Some(label),
                 );
@@ -1535,6 +1541,7 @@ impl A11yClient {
                     in_document: false,
                     clip: None,
                     origin: Some(win.rect),
+                    window_title: Some(Arc::from(win.title.as_str())),
                 }],
                 Some(name),
             );
@@ -1986,7 +1993,13 @@ fn cache_walk_candidates(
             continue;
         }
         if should_prune(&role, &item.states, entry.depth, lenient_showing) {
-            continue;
+            let title = window.map(|w| w.title.as_str());
+            let keep = title.is_some()
+                && gecko_unshown_tab(&role, &item.states, lenient_showing)
+                && (!is_document_role(&role) || is_active_tab_document(&item.name, title));
+            if !keep {
+                continue;
+            }
         }
 
         // If a surviving node reports more children than are present in the cache, fall back to
@@ -2338,7 +2351,16 @@ async fn fetch_node_data(
     }
 
     if should_prune(&role, &states, node.depth, node.lenient_showing) {
-        return None;
+        let title = node.window_title.as_deref();
+        if !(title.is_some() && gecko_unshown_tab(&role, &states, node.lenient_showing)) {
+            return None;
+        }
+        // Only the document whose name the window title carries is the active tab.
+        if is_document_role(&role)
+            && !is_active_tab_document(&get_name(&conn, bus, path).await, title)
+        {
+            return None;
+        }
     }
 
     let maybe_actionable = is_potentially_actionable_role(&role);
@@ -2928,6 +2950,34 @@ fn should_prune(role: &str, states: &[u32], depth: usize, lenient_showing: bool)
     !lenient && !has_state(states, STATE_SHOWING)
 }
 
+/// Gecko clears `STATE_SHOWING` on every tab's content, the active tab's included, while its
+/// window is on a hidden workspace, so [`should_prune`] would drop the whole page. Such a VISIBLE
+/// tab container is kept when its document is the active tab ([`is_active_tab_document`]).
+fn gecko_unshown_tab(role: &str, states: &[u32], lenient_showing: bool) -> bool {
+    lenient_showing
+        && matches!(role, "internal frame" | "document web" | "document frame")
+        && has_state(states, STATE_VISIBLE)
+        && !has_state(states, STATE_SHOWING)
+}
+
+/// Whether a document named `name` is the active tab of a window titled `title`: browsers title
+/// the window `<page title> — <browser>` (or `-` / `–`).
+fn is_active_tab_document(name: &str, title: Option<&str>) -> bool {
+    let (name, Some(title)) = (name.trim(), title) else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+    match title.trim().strip_prefix(name) {
+        Some("") => true,
+        Some(rest) => [" — ", " - ", " – "]
+            .iter()
+            .any(|sep| rest.starts_with(sep)),
+        None => false,
+    }
+}
+
 /// Toolkits that don't maintain `STATE_SHOWING` (Firefox/Gecko).
 fn toolkit_omits_showing(toolkit: &str) -> bool {
     let t = toolkit.to_ascii_lowercase();
@@ -3338,6 +3388,25 @@ mod tests {
     }
 
     #[test]
+    fn hidden_workspace_firefox_keeps_only_the_active_tab() {
+        let vis = state_bits(&[STATE_VISIBLE]);
+        let both = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
+        // Unshown Gecko tab containers are candidates; shown ones and other toolkits aren't.
+        assert!(gecko_unshown_tab("internal frame", &vis, true));
+        assert!(gecko_unshown_tab("document web", &vis, true));
+        assert!(!gecko_unshown_tab("document web", &both, true));
+        assert!(!gecko_unshown_tab("document web", &vis, false));
+        assert!(!gecko_unshown_tab("push button", &vis, true));
+        let t = Some("MCP form test — Mozilla Firefox");
+        assert!(is_active_tab_document("MCP form test", t));
+        assert!(!is_active_tab_document("New Tab", t));
+        assert!(!is_active_tab_document("MCP form", t));
+        assert!(!is_active_tab_document("", t));
+        assert!(!is_active_tab_document("MCP form test", None));
+        assert!(is_active_tab_document("Docs", Some("Docs - Chromium")));
+    }
+
+    #[test]
     fn prune_is_lenient_for_gecko_and_documents() {
         let vis = state_bits(&[STATE_VISIBLE]);
         let both = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
@@ -3611,6 +3680,7 @@ mod tests {
             in_document: false,
             clip: None,
             origin: None,
+            window_title: None,
         };
         let win = test_window("Target Window", true);
         let (cands, modals, visited) =
@@ -3682,6 +3752,7 @@ mod tests {
             in_document: false,
             clip: None,
             origin: None,
+            window_title: None,
         };
         let main_rect = Rect::new(22, 22, 1876, 1036);
         let dlg_rect = Rect::new(623, 279, 654, 443);
@@ -3855,6 +3926,7 @@ mod tests {
             in_document: false,
             clip: None,
             origin: None,
+            window_title: None,
         };
         let (cands, _, visited) =
             cache_walk_candidates(&cache, &app_node, None, &[], DEFAULT_MAX_DEPTH)

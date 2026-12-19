@@ -31,6 +31,9 @@ Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
   subtracts `action_settle_ms` from `settle_ms` so the waits do not stack.
 
 ### Fixed (review of protocol v1)
+- Firefox windows on a hidden workspace: the page was missing from snapshots (only the toolbar was listed),
+  because Gecko clears `SHOWING` on every tab while hidden. The active tab is now found by matching its
+  document name to the window title, so background input works on hidden browser windows.
 - `pointer:false` name targets without `window` now search the session's snapshot window (they searched the
   focused window, so background input by name only worked with an explicit `window`).
 - `pointer:false` press, focus and type wait `action_settle_ms` (default 500) after acting: back-to-back
