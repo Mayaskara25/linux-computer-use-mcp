@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- `desktop_type` `submit` with `pointer:false` only presses a button named exactly Search, Submit, Go, Send, OK
+  or Find: a prefix match pressed Firefox's "Search and manage tabs" when submitting the address bar, which has
+  no submit button (it needs a real Enter).
+
 ## [0.3.0] - 2026-12-19
 
 Protocol v1 and background primitives (several clients at once, input that doesn't move the pointer or the

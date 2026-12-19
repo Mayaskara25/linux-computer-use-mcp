@@ -392,10 +392,10 @@ pub fn choose_press_action(
 
 /// Button names that submit the text field next to them (see `press_submit_near`).
 fn is_submit_name(name: &str) -> bool {
-    let n = name.trim().to_lowercase();
-    ["search", "submit", "go", "send", "ok", "find"]
-        .iter()
-        .any(|w| n == *w || n.strip_prefix(w).is_some_and(|rest| rest.starts_with(' ')))
+    // Exact names only: a prefix match took Firefox's "Search and manage tabs" for the
+    // address bar's submit button.
+    let n = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    ["search", "submit", "go", "send", "ok", "find"].contains(&n.as_str())
 }
 
 /// Roles whose "Show Menu" action is their primary action.
@@ -1491,7 +1491,7 @@ impl A11yClient {
     }
 
     /// Background "press Enter" for a text field: run the primary action of the nearest submit
-    /// button (named Search, Submit, Go, Send, OK or Find) found under the field's closest
+    /// button (named exactly Search, Submit, Go, Send, OK or Find) found under the field's closest
     /// ancestors. Returns the button's name; `Err` explains why nothing was pressed.
     pub async fn press_submit_near(
         &self,
@@ -3595,7 +3595,7 @@ mod tests {
 
     #[test]
     fn submit_button_names() {
-        for n in ["Search", " submit ", "Go", "Send message", "OK", "Find"] {
+        for n in ["Search", " submit ", "Go", "Send", "OK", "Find", "Submit."] {
             assert!(is_submit_name(n), "{n}");
         }
         for n in [
@@ -3605,6 +3605,8 @@ mod tests {
             "Okay",
             "",
             "Cancel",
+            "Search and manage tabs",
+            "Search with your voice",
         ] {
             assert!(!is_submit_name(n), "{n}");
         }
