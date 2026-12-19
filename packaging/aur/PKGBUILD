@@ -1,7 +1,7 @@
 # Maintainer: mayaskara <https://github.com/Mayaskara25>
 pkgname=linux-desktop-mcp
 _srcname=linux-computer-use-mcp  # GitHub repo name (tarball top-level folder)
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Computer-use MCP server for Linux/Wayland (AT-SPI2 accessibility trees + /dev/uinput input)"
 arch=('x86_64')
@@ -21,7 +21,7 @@ optdepends=(
 )
 install=$pkgname.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('dbdccf8513277325781cdc082a918cfe69d2880047cda0d644ba425f7737565b')
+sha256sums=('8913514f4a1c4d10738823ba85d2d6d3e2ca6fff59d0962577d8e3a39da0c68e')
 
 prepare() {
   cd "$_srcname-$pkgver"
