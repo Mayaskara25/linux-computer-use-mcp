@@ -266,28 +266,6 @@ pub const PREFERRED_PRESS_ACTIONS: &[&str] = &[
     "click", "press", "activate", "jump", "open", "toggle", "check", "uncheck", "select",
 ];
 
-/// Extract action names from `org.a11y.atspi.Action.GetActions` (`a(sss)` = `(name, desc, key)`),
-/// returning `None` when the toolkit hit the `at-spi2-atk` static-buffer overwrite bug seen in
-/// Firefox (`[(';;', ';;', ';;')]`) and Chromium (`[('', '', '')]`), so the caller falls back to
-/// `NActions` + `GetName(i)`.
-fn actions_from_get_actions(tuples: &[(String, String, String)]) -> Option<Vec<String>> {
-    if tuples.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut names = Vec::with_capacity(tuples.len());
-    for (name, _, keybinding) in tuples {
-        let trimmed = name.trim();
-        if trimmed.is_empty()
-            || (!keybinding.is_empty() && name == keybinding)
-            || !trimmed.chars().any(char::is_alphanumeric)
-        {
-            return None;
-        }
-        names.push(name.clone());
-    }
-    Some(names)
-}
-
 /// Length argument for `org.a11y.atspi.EditableText.InsertText(position, text, length)`.
 ///
 /// GTK3 (`at-spi2-atk`) and GTK4 expect UTF-8 byte length (passing char count truncates or drops
@@ -1320,27 +1298,13 @@ impl A11yClient {
             .ok()?
     }
 
-    /// Query all action names exposed on `org.a11y.atspi.Action` for `(bus, path)`.
-    /// Prefers `GetActions` (`a(sss)`), falling back to `NActions` + `GetName(i)`.
+    /// Query all action names exposed on `org.a11y.atspi.Action` for `(bus, path)` via
+    /// `NActions` + `GetName(i)`, as libatspi does. Never `GetActions`: Firefox aborts on it for
+    /// some native menu items (reproduced on "Manage Bookmarks", 4 of 4 crashes, while
+    /// `GetName(i)` on the same item never crashed).
     /// Returns an empty `Vec` when the object does not implement `org.a11y.atspi.Action`.
     pub async fn list_actions(&self, bus: &str, path: &str) -> Vec<String> {
         let fut = async {
-            if let Ok(reply) = self
-                .conn
-                .call_method(
-                    Some(bus),
-                    path,
-                    Some("org.a11y.atspi.Action"),
-                    "GetActions",
-                    &(),
-                )
-                .await
-                && let Ok(tuples) = reply.body().deserialize::<Vec<(String, String, String)>>()
-                && let Some(names) = actions_from_get_actions(&tuples)
-            {
-                return names;
-            }
-
             let Ok(prop_reply) = self
                 .conn
                 .call_method(
@@ -4484,32 +4448,6 @@ mod tests {
         assert_eq!(
             choose_press_action(&both, None, Some("menu item")).unwrap(),
             Some((1, "press".to_string()))
-        );
-    }
-
-    #[test]
-    fn actions_from_get_actions_detects_firefox_and_chrome_clobbered_tuples() {
-        // Normal GTK / Qt tuples are accepted directly.
-        assert_eq!(
-            actions_from_get_actions(&[
-                ("Click".into(), "Click button".into(), String::new()),
-                ("Show Menu".into(), String::new(), String::new()),
-            ]),
-            Some(vec!["Click".into(), "Show Menu".into()])
-        );
-        assert_eq!(actions_from_get_actions(&[]), Some(vec![]));
-        // Firefox static-buffer overwrite: keybinding `;;` overwrote name & description.
-        assert_eq!(
-            actions_from_get_actions(&[(";;".into(), ";;".into(), ";;".into())]),
-            None
-        );
-        // Chromium static-buffer overwrite: empty keybinding overwrote name & description.
-        assert_eq!(
-            actions_from_get_actions(&[
-                (String::new(), String::new(), String::new()),
-                (String::new(), String::new(), String::new()),
-            ]),
-            None
         );
     }
 

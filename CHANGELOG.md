@@ -12,6 +12,9 @@ All notable changes to this project are documented here. The format follows
   `include_screenshot` was given. Saves the agent a second call (~60 ms on the server instead of a model turn).
 
 ### Fixed
+- **Firefox crash:** action names are read with `NActions` + `GetName(i)` only, never `GetActions`. Firefox
+  aborts on `GetActions` for some native menu items: a background press on Bookmarks > Manage Bookmarks crashed
+  it 4 of 4 times through the daemon and 2 of 2 with a bare `gdbus` call, while `GetName(0)` never did.
 - `desktop_focus` accepts a class or title substring for `window_id`, like `desktop_snapshot`.
 - A pointer press on a text field (entry, editable combo box) clicks it instead of running its AT-SPI action,
   so the caret and keyboard focus land there for typing (Antigravity's message box ignored the action).
