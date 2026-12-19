@@ -335,7 +335,7 @@ fn crop_rgb_image(img: RgbImage, region: Rect) -> Result<RgbImage> {
 }
 
 /// Minimal `Future` adapter to poll `zbus::MessageStream` without pulling in `futures-util`.
-mod futures_util_shim {
+pub(crate) mod futures_util_shim {
     use std::future::Future;
     use std::pin::Pin;
     use std::task::{Context, Poll};

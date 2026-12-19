@@ -113,7 +113,7 @@ pub fn tool_definitions() -> &'static Value {
                     "element_id": { "type": "string" },
                     "target": target_ref(),
                     "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 400)." }
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." }
                 }))
             }
         },
@@ -130,7 +130,7 @@ pub fn tool_definitions() -> &'static Value {
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
                     "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 400)." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." },
                     "coord_space": coord_space()
                 }))
             }
@@ -212,7 +212,7 @@ pub fn tool_definitions() -> &'static Value {
                     "target": target_ref(),
                     "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
                     "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 400)." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." },
                     "use_clipboard": { "type": "boolean" },
                     "restore_clipboard": { "type": "boolean" },
                     "paste_keys": { "type": "array", "items": { "type": "string" }, "description": "Override paste chord." }
@@ -233,7 +233,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_batch",
-            "description": "Run up to 20 actions in order, observe once. Prefer one desktop_batch with name targets and expect over several turns. E.g. [{tool:desktop_press,args:{target:{name:'Save As',role:'mi'}},expect:{window:{title:'Save As'}}},{tool:desktop_type,args:{text:'x.odt'}},{tool:desktop_press,args:{target:{name:'Save',role:'btn'}},expect:{target:{name:'Save As'},state:'disappears'}}].",
+            "description": "Run up to 20 actions in order, observe once. Prefer one desktop_batch with name targets and expect over several turns. E.g. [{tool:desktop_press,args:{target:{name:'Save As',role:'mi'}},expect:{window:{title:'Save As'}}},{tool:desktop_type,args:{text:'x.odt'}},{tool:desktop_press,args:{target:{name:'Save',role:'btn'}},expect:{window:{title:'Save As'},state:'disappears'}}].",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({

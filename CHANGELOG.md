@@ -30,7 +30,20 @@ Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
   `observe("diff")`) no longer reports every unchanged element as modified (`~`), and post-action `observe`
   subtracts `action_settle_ms` from `settle_ms` so the waits do not stack.
 
+### Added
+- Event-driven settle for `pointer:false` actions: the daemon listens to the target app's AT-SPI events from just
+  before the action and continues once the app has reacted and gone quiet (80 ms, max 1.5 s). An action the app
+  ignored is reported ("the app sent no accessibility events") instead of failing silently. `action_settle_ms`
+  still forces a fixed wait.
+- Firefox text blocks (`<pre>`, `<div>` text) appear in snapshots as static text, so page output can be read
+  without screenshots or the clipboard.
+
 ### Fixed (review of protocol v1)
+- Workspace guard: windows on hidden workspaces no longer block a click at a point they cover (a click in the
+  gap between tiles was refused because of a window on another, hidden workspace).
+- `expect: {target, state: "disappears"}` on a target that matched nothing before the action now fails with a
+  hint (it passed vacuously; e.g. a dialog title given as `target` instead of `window`). The `desktop_batch`
+  example used that pattern and now uses `window: {title}`.
 - Round-4 design follow-ups: `desktop_press` (pointer input) uses Qt's "Show Menu" action on menu roles; Firefox's non-modal
   chrome banners (e.g. "You're signed out") no longer scope snapshots as if modal; after
   `desktop_type(replace: true, pointer: false)` the caret moves to the end so later typing appends (GTK3 reset

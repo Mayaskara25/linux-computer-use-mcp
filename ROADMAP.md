@@ -154,7 +154,8 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
 - Events framework (`desktop/subscribe`, `capabilities.desktop.events: true`) ships here, with the `overlay`
   topic and the `window` topic (Hyprland `.socket2.sock`, Sway IPC events; KWin/extension signals in 0.6), so
   clients react to dialogs instead of polling.
-- **Event-driven settling (`settle: "auto"`):** after an action, return as soon as AT-SPI change events and
+- **Event-driven settling (`settle: "auto"`):** (0.3.0 already settles `pointer:false` actions on the target
+  app's events; this extends it to every action's observation) after an action, return as soon as AT-SPI change events and
   window events have been quiet for ~50 ms (capped by `settle_ms`), instead of always sleeping 150 ms. The
   result reports `settled_ms`. Cuts the fixed wait from every step of every agent, not only `saathi`.
 

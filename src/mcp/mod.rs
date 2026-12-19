@@ -25,6 +25,7 @@ use self::targets::Condition;
 use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
+use crate::a11y::events;
 use crate::a11y::{
     A11yClient, ComboPopup, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS, PressViaAtspi, SnapshotResult,
     is_selectable_item_role,
@@ -543,23 +544,29 @@ fn append_text(content: &mut Vec<Value>, extra: &str) {
 
 /// Reject screen point `(x, y)` if it falls inside a window on a disallowed workspace
 /// (protects multi-monitor setups where a disallowed workspace is visible on another monitor).
+/// `visible` (workspaces shown on some monitor, when the backend knows them): windows on hidden
+/// workspaces can't receive a click, so they never block one.
 fn point_block_reason(
     allowed: &[String],
     windows: &[WindowInfo],
+    visible: Option<&[String]>,
     x: i32,
     y: i32,
 ) -> Option<String> {
     if allowed.is_empty() {
         return None;
     }
+    let shown = |w: &&WindowInfo| visible.is_none_or(|v| v.contains(&w.workspace));
     let in_allowed = windows
         .iter()
+        .filter(shown)
         .any(|w| allowed.contains(&w.workspace) && w.rect.contains(x, y));
     if in_allowed {
         return None;
     }
     windows
         .iter()
+        .filter(shown)
         .find(|w| !allowed.contains(&w.workspace) && w.rect.contains(x, y))
         .map(|w| {
             format!(
@@ -1099,7 +1106,8 @@ impl SharedDaemon {
                 &owned
             }
         };
-        if let Some(reason) = point_block_reason(&allowed, windows, x, y) {
+        let visible = self.backend.visible_workspaces().await.ok().flatten();
+        if let Some(reason) = point_block_reason(&allowed, windows, visible.as_deref(), x, y) {
             bail!("{reason}");
         }
         Ok(())
@@ -1706,15 +1714,45 @@ impl ClientSession {
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
         let background = is_background_call(name, args);
-        let result = self
+        // `settle: auto` (default): watch the target app's AT-SPI events from before the action.
+        // An explicit `action_settle_ms` keeps the fixed wait.
+        let mut watch = None;
+        if background && args.get("action_settle_ms").is_none() {
+            let bus = args
+                .get("element_id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.elements.get(id))
+                .map(|el| el.bus.clone())
+                .filter(|b| !b.is_empty());
+            if let Some(bus) = bus
+                && let Ok(a11y) = self.daemon.ensure_a11y().await
+            {
+                watch = a11y.watch_app_events(&bus).await;
+            }
+        }
+        let mut result = self
             .exec_resolved_inner(name, args, prefetched_windows, input)
             .await;
-        if background && result.is_ok() {
+        if background && let Ok(content) = result.as_mut() {
             // Still inside the input lock: no other session's input can race the app.
-            let ms = background_settle_ms(args);
-            if ms > 0 {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                self.recent_action_settled_ms = ms;
+            if let Some(mut w) = watch {
+                let out = w.settle(events::QUIET, events::MAX_WAIT).await;
+                self.recent_action_settled_ms = out.waited.as_millis() as u64;
+                if !out.reacted() {
+                    append_text(
+                        content,
+                        &format!(
+                            "(settle: the app sent no accessibility events within {} ms; the action may have been ignored, verify with `expect` or a snapshot)",
+                            events::MAX_WAIT.as_millis()
+                        ),
+                    );
+                }
+            } else {
+                let ms = background_settle_ms(args);
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    self.recent_action_settled_ms = ms;
+                }
             }
         }
         result
@@ -1908,6 +1946,21 @@ impl ClientSession {
                 };
                 self.recent_action_settled_ms = 0;
                 let step_is_bg = is_background_call(tool, a);
+                // For a `pointer:false` step, default an unqualified `expect.target` to the
+                // background window we act on rather than jumping to the focused window.
+                let expect = expect.map(|c| {
+                    if step_is_bg {
+                        c.with_default_window(self.window_key.as_deref().filter(|k| *k != "all"))
+                    } else {
+                        c
+                    }
+                });
+                // `disappears` on an element that never matched would pass vacuously (e.g. a
+                // dialog's title given as `target` instead of `window`): check it exists first.
+                let absent_before = match &expect {
+                    Some(c) if c.is_element_disappears() => self.check_condition(c).await.0,
+                    _ => false,
+                };
                 let content = self
                     .exec_tool(tool, a, None, Some(&mut *input), Some(&mut batch_activity))
                     .await
@@ -1927,17 +1980,26 @@ impl ClientSession {
                     .and_then(|t| t.lines().next())
                     .unwrap_or("ok");
                 let _ = write!(report, "{}. {tool}: {line}", i + 1);
+                if let Some(note) = content
+                    .first()
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .and_then(|t| t.lines().find(|l| l.starts_with("(settle:")))
+                {
+                    let _ = write!(report, " {note}");
+                }
                 let Some(c) = expect else {
                     report.push('\n');
                     return Ok(());
                 };
-                // For a `pointer:false` step, default an unqualified `expect.target` to the
-                // background window we just acted on rather than jumping to the focused window.
-                let c = if step_is_bg {
-                    c.with_default_window(self.window_key.as_deref().filter(|k| *k != "all"))
-                } else {
-                    c
-                };
+                if absent_before {
+                    report.push_str(" [expect FAILED]\n");
+                    return Err(format!(
+                        "batch stopped at action {} (`{tool}`): expect failed: {} was already true before the action (the target matched nothing; for a dialog or window use expect:{{window:{{title:...}}}}) ({i} earlier actions ran, this one ran too)",
+                        i + 1,
+                        c.describe()
+                    ));
+                }
                 let out = self.wait_condition(&c, c.timeout_ms).await;
                 if out.met {
                     let _ = writeln!(report, " [expect ok {}ms]", out.elapsed_ms);
@@ -4529,8 +4591,16 @@ mod tests {
         let mut w9 = win("0xb", "calc", "9", true);
         w9.rect = Rect::new(0, 0, 1920, 1080);
         let ws = vec![w1, w9];
-        assert!(point_block_reason(&["9".into()], &ws, 500, 500).is_none());
-        assert!(point_block_reason(&["9".into()], &ws, 2100, 500).is_some());
+        assert!(point_block_reason(&["9".into()], &ws, None, 500, 500).is_none());
+        assert!(point_block_reason(&["9".into()], &ws, None, 2100, 500).is_some());
+        // A window on a hidden workspace under the point (e.g. in a gap between tiles) can't be
+        // clicked, so it doesn't block; one on a visible disallowed workspace still does.
+        let gap = [win("0x1", "kitty", "2", false)];
+        assert!(point_block_reason(&["9".into()], &gap, Some(&["9".into()]), 50, 50).is_none());
+        assert!(
+            point_block_reason(&["9".into()], &gap, Some(&["9".into(), "2".into()]), 50, 50)
+                .is_some()
+        );
 
         // Bounds check on ShotTransform::to_screen_checked.
         let t = shot_transform(Rect::new(0, 0, 1920, 1080), 960, 540);
@@ -4971,6 +5041,27 @@ mod tests {
         )
         .await;
         assert!(r["isError"].is_null(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn batch_expect_disappears_on_a_target_that_never_matched_fails() {
+        // A dialog title given as `target` matches no element: `disappears` must not pass.
+        let mut srv = fake_server(vec![dialog_map()]);
+        let r = call(
+            &mut srv,
+            "desktop_batch",
+            json!({"observe": "none", "actions": [
+                {"tool": "desktop_wait", "args": {"ms": 1},
+                 "expect": {"target": {"name": "No Such Dialog"}, "state": "disappears"}}
+            ]}),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        let t = text_of(&r);
+        assert!(
+            t.contains("already true before the action") && t.contains("window:"),
+            "{t}"
+        );
     }
 
     #[tokio::test]

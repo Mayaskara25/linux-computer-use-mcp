@@ -122,6 +122,14 @@ pub(super) struct Condition {
 }
 
 impl Condition {
+    /// An element that should disappear: worth checking that it existed before the action.
+    pub(super) fn is_element_disappears(&self) -> bool {
+        matches!(
+            (&self.subject, self.state),
+            (Subject::Element(_), State::Disappears)
+        )
+    }
+
     /// Parse `{"target"|"window", "state", "value", "timeout_ms"}`; `default_timeout` applies
     /// when `timeout_ms` is absent.
     pub(super) fn parse(v: &Value, default_timeout: u64) -> Result<Self> {

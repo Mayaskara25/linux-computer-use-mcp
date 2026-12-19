@@ -1,4 +1,5 @@
 pub mod element_map;
+pub mod events;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -125,6 +126,8 @@ pub async fn read_a11y_status_enabled(session: &zbus::Connection) -> Option<bool
 #[derive(Clone)]
 pub struct A11yClient {
     conn: zbus::Connection,
+    /// App buses already asked (via the registry) to emit events, see [`Self::watch_app_events`].
+    event_apps: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// Output of an AT-SPI2 window snapshot.
@@ -524,7 +527,29 @@ impl A11yClient {
             .await
             .with_context(|| format!("Failed to connect to AT-SPI2 bus `{addr}`"))?;
 
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            event_apps: Arc::default(),
+        })
+    }
+
+    /// Start listening to `bus`'s AT-SPI events (registering them with the registry the first
+    /// time), for [`events::EventWatch::settle`] after a background action. `None` if the
+    /// subscription fails; callers then fall back to a fixed wait.
+    pub async fn watch_app_events(&self, bus: &str) -> Option<events::EventWatch> {
+        let first = self
+            .event_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bus.to_string());
+        if first && !events::register_app_events(&self.conn, bus).await {
+            self.event_apps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(bus);
+            return None;
+        }
+        events::EventWatch::start(&self.conn, bus).await
     }
 
     /// Walk the live AT-SPI2 tree for the target/focused window (or all apps if `window` is `None`),
@@ -2411,7 +2436,7 @@ async fn fetch_node_data(
     let lenient_showing = node.lenient_showing;
 
     let wants_name = maybe_actionable || is_modal_role(&role);
-    let (name, children, extents, value) = tokio::join!(
+    let (mut name, children, mut extents, value) = tokio::join!(
         async {
             if !wants_name {
                 return String::new();
@@ -2466,6 +2491,20 @@ async fn fetch_node_data(
             }
         },
     );
+
+    // Web text blocks such as `<pre>` (Firefox) are leaf `section`s whose text lives only in the
+    // Text interface: list them as static text so page output is readable without screenshots.
+    if role == "section" && node.in_document && want_children && children.is_empty() {
+        let text = get_text_all(&conn, bus, path, lenient_showing)
+            .await
+            .map(|t| t.replace('\u{fffc}', ""))
+            .filter(|t| !t.trim().is_empty());
+        if let Some(text) = text {
+            role = Cow::Borrowed("static");
+            name = text;
+            extents = get_extents(&conn, bus, path, coord_type).await;
+        }
+    }
 
     Some(NodeData {
         node,
