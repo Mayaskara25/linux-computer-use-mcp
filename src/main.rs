@@ -56,6 +56,14 @@ enum Commands {
         /// Write the unit file but do not run `systemctl --user daemon-reload` / `enable --now`
         #[arg(long)]
         no_enable: bool,
+
+        /// Run the installed daemon with `--read-only` (observe only, no input)
+        #[arg(long)]
+        read_only: bool,
+
+        /// Run the installed daemon with `--allow-workspace <NAME>` (repeatable); recommended
+        #[arg(long = "allow-workspace", value_name = "NAME")]
+        allow_workspace: Vec<String>,
     },
 
     /// List open windows from the active compositor backend
@@ -228,10 +236,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Commands::Setup { print, no_enable } => {
+        Commands::Setup {
+            print,
+            no_enable,
+            read_only,
+            allow_workspace,
+        } => {
             let ok = linux_desktop_mcp::setup::run_setup(linux_desktop_mcp::setup::SetupOptions {
                 print,
                 no_enable,
+                read_only,
+                allow_workspaces: allow_workspace,
             })?;
             Ok(if ok {
                 ExitCode::SUCCESS

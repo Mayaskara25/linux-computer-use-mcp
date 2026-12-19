@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
 
+### Fixed (review of protocol v1)
+- `pointer:false` name targets without `window` now search the session's snapshot window (they searched the
+  focused window, so background input by name only worked with an explicit `window`).
+- `pointer:false` press, focus and type wait `action_settle_ms` (default 500) after acting: back-to-back
+  AT-SPI actions were silently dropped by apps (gnome-calculator) while each reported success.
+- `setup` accepts `--read-only` and `--allow-workspace <NAME>` (repeatable) and passes them to the installed
+  daemon, so an always-on daemon can be restricted from the start.
+
 ### Added
 - Protocol v1: `initialize` returns `desktopProtocol: 1` and a `capabilities.desktop` block (`backend`,
   `readOnly`, `allowedWorkspaces`, `backgroundInput`, `cursorQuery`, and the not-yet-available flags as

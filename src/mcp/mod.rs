@@ -247,6 +247,18 @@ fn is_mutating_tool(name: &str) -> bool {
     activity::is_mutating_tool(name)
 }
 
+/// Wait after a `pointer:false` action before the next input: apps apply AT-SPI actions
+/// asynchronously, and back-to-back actions were dropped live (gnome-calculator: 60 ms apart lost
+/// presses, 600 ms apart never did) even though each `DoAction` reported success.
+const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 500;
+
+fn background_settle_ms(args: &Value) -> u64 {
+    args.get("action_settle_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_BACKGROUND_SETTLE_MS)
+        .min(5000)
+}
+
 fn settle_ms(args: &Value) -> u64 {
     args.get("settle_ms")
         .and_then(Value::as_u64)
@@ -1525,6 +1537,28 @@ impl ClientSession {
     }
 
     async fn exec_resolved(
+        &mut self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+        input: Option<&mut InputState>,
+    ) -> Result<Vec<Value>> {
+        let background = matches!(name, "desktop_focus" | "desktop_press" | "desktop_type")
+            && args.get("pointer").and_then(Value::as_bool) == Some(false);
+        let result = self
+            .exec_resolved_inner(name, args, prefetched_windows, input)
+            .await;
+        if background && result.is_ok() {
+            // Still inside the input lock: no other session's input can race the app.
+            let ms = background_settle_ms(args);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
+        result
+    }
+
+    async fn exec_resolved_inner(
         &mut self,
         name: &str,
         args: &Value,
@@ -5802,6 +5836,7 @@ mod tests {
         ] {
             let mut a = args.clone();
             a["observe"] = json!("none");
+            a["action_settle_ms"] = json!(0);
             let r = call_session(&mut sess, tool, a).await;
             assert!(r["isError"].is_null(), "{tool}: {}", text_of(&r));
         }
@@ -5821,6 +5856,63 @@ mod tests {
             Some(activity::Activity::Controlling)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pointer_false_waits_for_the_app_after_acting() {
+        let (daemon, dir) = bg_daemon("bg-settle", Box::new(DummyBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+        let press = |settle: Option<u64>| {
+            let mut a = json!({ "element_id": "e4", "pointer": false, "observe": "none" });
+            if let Some(ms) = settle {
+                a["action_settle_ms"] = json!(ms);
+            }
+            a
+        };
+        let t = Instant::now();
+        let r = call_session(&mut sess, "desktop_press", press(None)).await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        assert!(t.elapsed() >= Duration::from_millis(DEFAULT_BACKGROUND_SETTLE_MS - 20));
+        let t = Instant::now();
+        let r = call_session(&mut sess, "desktop_press", press(Some(0))).await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        assert!(t.elapsed() < Duration::from_millis(DEFAULT_BACKGROUND_SETTLE_MS - 100));
+        assert_eq!(
+            background_settle_ms(&json!({ "action_settle_ms": 99_999 })),
+            5000
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pointer_false_name_targets_search_the_snapshot_window_not_the_focus() {
+        let backend = WsBackend(vec![
+            win("0x1", "firefox", "3", true),
+            win("0x9", "calc", "9", false),
+        ]);
+        let mut srv =
+            McpServer::with_state_dir(Box::new(backend), false, temp_state_dir("bg-target"));
+        srv.daemon.set_fake_walks(vec![dialog_map(), dialog_map()]);
+        srv.session.window_key = Some("0x9".into());
+        let target = json!({ "name": "Save As", "role": "btn" });
+        // Background input: the session's snapshot window.
+        srv.session
+            .resolve_args_targets(
+                "desktop_press",
+                &json!({ "target": target, "pointer": false }),
+            )
+            .await
+            .unwrap()
+            .expect("target resolved");
+        assert_eq!(srv.session.last_window_arg.as_deref(), Some("0x9"));
+        // Pointer input still searches the focused window (where the input goes).
+        srv.session
+            .resolve_args_targets("desktop_press", &json!({ "target": target }))
+            .await
+            .unwrap()
+            .expect("target resolved");
+        assert_eq!(srv.session.last_window_arg, None);
     }
 
     #[tokio::test]

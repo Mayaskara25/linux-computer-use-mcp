@@ -298,8 +298,22 @@ impl ClientSession {
     }
 
     /// Resolve a name target to `(element id, note)`; retries until the target's timeout.
+    #[cfg(test)]
     pub(super) async fn resolve_name_target(&mut self, spec: &Value) -> Result<(String, String)> {
-        let t = NameTarget::parse(spec)?;
+        self.resolve_name_target_in(spec, None).await
+    }
+
+    /// Like [`Self::resolve_name_target`], searching `default_window` when the target names no
+    /// `window` (the focused window when both are absent).
+    pub(super) async fn resolve_name_target_in(
+        &mut self,
+        spec: &Value,
+        default_window: Option<&str>,
+    ) -> Result<(String, String)> {
+        let mut t = NameTarget::parse(spec)?;
+        if t.window.is_none() {
+            t.window = default_window.map(str::to_string);
+        }
         let start = Instant::now();
         let deadline = start + Duration::from_millis(t.timeout_ms);
         let want = t.nth.unwrap_or(0);
@@ -368,6 +382,12 @@ impl ClientSession {
         args: &Value,
     ) -> Result<Option<(Value, Vec<String>)>> {
         let mut out: Option<(Value, Vec<String>)> = None;
+        // Background input acts on the window of the session's snapshot (PROTOCOL §3), so a name
+        // target without `window` searches that window, not whatever happens to be focused.
+        let default_window = (args.get("pointer").and_then(Value::as_bool) == Some(false))
+            .then(|| self.window_key.clone())
+            .flatten()
+            .filter(|k| k != "all");
         for (tkey, idkey) in target_keys(tool) {
             let Some(spec) = args.get(*tkey).filter(|v| !v.is_null()) else {
                 continue;
@@ -375,7 +395,9 @@ impl ClientSession {
             if args.get(*idkey).is_some_and(|v| !v.is_null()) {
                 bail!("Give either `{tkey}` or `{idkey}`, not both");
             }
-            let (id, note) = self.resolve_name_target(spec).await?;
+            let (id, note) = self
+                .resolve_name_target_in(spec, default_window.as_deref())
+                .await?;
             let (a, notes) = out.get_or_insert_with(|| (args.clone(), Vec::new()));
             let obj = a.as_object_mut().expect("args object");
             obj.remove(*tkey);

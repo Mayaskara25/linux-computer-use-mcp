@@ -25,8 +25,13 @@ fn systemd_quote(word: &str) -> String {
     out
 }
 
-/// Contents of the user unit for the binary at `exe`.
-pub fn unit_file(exe: &Path) -> String {
+/// Contents of the user unit for the binary at `exe`, with `serve_args` appended to
+/// `serve --socket` (each quoted for systemd).
+pub fn unit_file(exe: &Path, serve_args: &[String]) -> String {
+    let extra: String = serve_args
+        .iter()
+        .map(|a| format!(" {}", systemd_quote(a)))
+        .collect();
     format!(
         "[Unit]\n\
          Description=linux-desktop-mcp daemon (local socket for saathi and CLI clients)\n\
@@ -36,13 +41,14 @@ pub fn unit_file(exe: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={} serve --socket\n\
+         ExecStart={} serve --socket{}\n\
          Restart=on-failure\n\
          RestartSec=2\n\
          \n\
          [Install]\n\
          WantedBy=graphical-session.target\n",
-        systemd_quote(&exe.to_string_lossy())
+        systemd_quote(&exe.to_string_lossy()),
+        extra
     )
 }
 
@@ -75,12 +81,31 @@ pub fn write_unit(path: &Path, content: &str) -> Result<()> {
 }
 
 /// Options of `linux-desktop-mcp setup`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
     /// Only print the unit to stdout; write nothing.
     pub print: bool,
     /// Write the unit but do not call `systemctl`.
     pub no_enable: bool,
+    /// Run the daemon with `--read-only`.
+    pub read_only: bool,
+    /// Run the daemon with `--allow-workspace <name>` for each entry.
+    pub allow_workspaces: Vec<String>,
+}
+
+impl SetupOptions {
+    /// Extra `serve` arguments for the unit's `ExecStart=`.
+    pub fn serve_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.read_only {
+            args.push("--read-only".to_string());
+        }
+        for ws in &self.allow_workspaces {
+            args.push("--allow-workspace".to_string());
+            args.push(ws.clone());
+        }
+        args
+    }
 }
 
 /// Run `setup`. `systemctl` runs `systemctl --user <args…>` (injected so tests never call it).
@@ -92,7 +117,7 @@ pub fn run_setup_with(
     systemctl: &dyn Fn(&[&str]) -> Result<()>,
     out: &mut dyn FnMut(&str),
 ) -> Result<bool> {
-    let unit = unit_file(exe);
+    let unit = unit_file(exe, &opts.serve_args());
     if opts.print {
         out(unit.trim_end());
         return Ok(true);
@@ -174,12 +199,12 @@ mod tests {
 
     #[test]
     fn unit_file_runs_serve_socket_with_the_given_binary() {
-        let u = unit_file(Path::new("/home/me/.cargo/bin/linux-desktop-mcp"));
+        let u = unit_file(Path::new("/home/me/.cargo/bin/linux-desktop-mcp"), &[]);
         assert!(u.contains("ExecStart=\"/home/me/.cargo/bin/linux-desktop-mcp\" serve --socket\n"));
         assert!(u.contains("[Install]\nWantedBy=graphical-session.target"));
         assert!(u.contains("Restart=on-failure"));
         // Odd paths are quoted/escaped, never split into extra words or specifiers.
-        let u = unit_file(Path::new("/opt/my apps/100%/ldm\"x"));
+        let u = unit_file(Path::new("/opt/my apps/100%/ldm\"x"), &[]);
         assert!(u.contains("ExecStart=\"/opt/my apps/100%%/ldm\\\"x\" serve --socket"));
     }
 
@@ -218,7 +243,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            unit_file(Path::new("/bin/ldm"))
+            unit_file(Path::new("/bin/ldm"), &[])
         );
         assert_eq!(
             *calls.borrow(),
@@ -237,6 +262,7 @@ mod tests {
             SetupOptions {
                 print: false,
                 no_enable: true,
+                ..Default::default()
             },
             Path::new("/bin/ldm"),
             &path2,
@@ -254,6 +280,7 @@ mod tests {
             SetupOptions {
                 print: true,
                 no_enable: false,
+                ..Default::default()
             },
             Path::new("/bin/ldm"),
             &path3,
@@ -262,7 +289,10 @@ mod tests {
         )
         .unwrap();
         assert!(!path3.exists());
-        assert_eq!(printed.join("\n") + "\n", unit_file(Path::new("/bin/ldm")));
+        assert_eq!(
+            printed.join("\n") + "\n",
+            unit_file(Path::new("/bin/ldm"), &[])
+        );
 
         // A failing systemctl surfaces as an error.
         let dir4 = tmp("fail");
@@ -280,5 +310,22 @@ mod tests {
         for d in [dir, dir2, dir3, dir4] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn setup_passes_read_only_and_allowed_workspaces_to_the_unit() {
+        let opts = SetupOptions {
+            read_only: true,
+            allow_workspaces: vec!["9".into(), "my ws".into()],
+            ..Default::default()
+        };
+        let u = unit_file(Path::new("/bin/ldm"), &opts.serve_args());
+        assert!(
+            u.contains(
+                "ExecStart=\"/bin/ldm\" serve --socket \"--read-only\" \"--allow-workspace\" \"9\" \"--allow-workspace\" \"my ws\"\n"
+            ),
+            "{u}"
+        );
+        assert!(SetupOptions::default().serve_args().is_empty());
     }
 }

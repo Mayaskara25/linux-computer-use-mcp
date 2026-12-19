@@ -107,8 +107,8 @@ them and are enforced in this binary, never left to clients such as `saathi`:
   checks in batches, the border, `status`, `stop`/`resume`.
 - **0.2.1** (2026-12-09): `desktop_zoom`, `desktop_ocr`, session-lock guard, password fields never read,
   pixel captures of hidden-workspace windows refused.
-- **Carried over (not yet done):** test one Qt app and one Electron app; add the support tables above to the
-  README; a third live round (Antigravity) to confirm the turn savings. These gate the 0.3.0 tag.
+- **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
+  "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 
 ### 0.3.0: protocol v1 and background primitives (unblocks `saathi`)
 Stack plan Milestone 1. Everything `saathi` needs to start; also useful to any MCP agent on its own.

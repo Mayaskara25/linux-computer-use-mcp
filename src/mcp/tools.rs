@@ -112,7 +112,8 @@ pub fn tool_definitions() -> &'static Value {
                     "window_id": { "type": "string" },
                     "element_id": { "type": "string" },
                     "target": target_ref(),
-                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." }
+                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 500)." }
                 }))
             }
         },
@@ -129,6 +130,7 @@ pub fn tool_definitions() -> &'static Value {
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
                     "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 500)." },
                     "coord_space": coord_space()
                 }))
             }
@@ -210,6 +212,7 @@ pub fn tool_definitions() -> &'static Value {
                     "target": target_ref(),
                     "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
                     "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false: wait after acting (default 500)." },
                     "use_clipboard": { "type": "boolean" },
                     "restore_clipboard": { "type": "boolean" },
                     "paste_keys": { "type": "array", "items": { "type": "string" }, "description": "Override paste chord." }
