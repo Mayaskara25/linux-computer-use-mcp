@@ -58,7 +58,7 @@ pub fn tool_definitions() -> &'static Value {
         json!([
         {
             "name": "desktop_snapshot",
-            "description": "List interactive UI elements (stable IDs like e12) of a window; later calls return diffs.",
+            "description": "List a window's UI elements (IDs like e12); later calls diff. Act by target name over guessed IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,8 +112,8 @@ pub fn tool_definitions() -> &'static Value {
                     "window_id": { "type": "string" },
                     "element_id": { "type": "string" },
                     "target": target_ref(),
-                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." }
+                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." }
                 }))
             }
         },
@@ -129,8 +129,8 @@ pub fn tool_definitions() -> &'static Value {
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
-                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." },
+                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." },
                     "coord_space": coord_space()
                 }))
             }
@@ -203,7 +203,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_type",
-            "description": "Type text (US keycodes; clipboard for Unicode); pointer:false writes via AT-SPI EditableText.",
+            "description": "Type text (US keycodes; clipboard for Unicode); pointer:false sets the value, no keystrokes.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
@@ -211,8 +211,8 @@ pub fn tool_definitions() -> &'static Value {
                     "element_id": { "type": "string", "description": "Focus this element first." },
                     "target": target_ref(),
                     "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
-                    "pointer": { "type": "boolean", "description": "false = AT-SPI only, no input events." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false: fixed wait ms, not app events." },
+                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
+                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." },
                     "use_clipboard": { "type": "boolean" },
                     "restore_clipboard": { "type": "boolean" },
                     "paste_keys": { "type": "array", "items": { "type": "string" }, "description": "Override paste chord." }

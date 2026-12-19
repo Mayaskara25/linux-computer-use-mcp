@@ -1776,7 +1776,7 @@ impl ClientSession {
                     append_text(
                         content,
                         &format!(
-                            "(settle: the app sent no accessibility events within {} ms; the action may have been ignored, verify with `expect` or a snapshot)",
+                            "(settle: the app sent no accessibility events within {} ms. Some apps (Firefox on a hidden workspace, Qt menus) never send them, and the action may still be taking effect: check with a snapshot, `expect` or desktop_wait_for before retrying, since a retry may repeat the action)",
                             events::MAX_WAIT.as_millis()
                         ),
                     );
@@ -2436,6 +2436,7 @@ impl ClientSession {
                 matched_app: Some("fake".to_string()),
                 visited_nodes: elements.len(),
                 elements,
+                page_nodes: None,
             };
             (snap, img)
         } else {
@@ -2637,6 +2638,11 @@ impl ClientSession {
             image_block.is_some(),
         ) {
             let _ = writeln!(body, "({hint})");
+        }
+        if snap.page_nodes == Some(0) {
+            body.push_str(
+                "(no web page content found: the page may still be loading; snapshot again in a moment, or wait with desktop_wait_for)\n",
+            );
         }
         if let Some(note) = view.scope_note {
             let _ = writeln!(body, "({note})");

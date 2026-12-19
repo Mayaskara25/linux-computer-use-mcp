@@ -131,6 +131,8 @@ pub struct A11yClient {
     /// Popup menus apps show outside their child list (Qt), see [`Self::track_popups`].
     popups: events::PopupMap,
     popup_apps: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// When each window was first snapshotted (see [`PAGE_WAIT`]).
+    first_seen: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
 }
 
 /// Output of an AT-SPI2 window snapshot.
@@ -139,6 +141,16 @@ pub struct SnapshotResult {
     pub matched_app: Option<String>,
     pub visited_nodes: usize,
     pub elements: ElementMap,
+    /// For a Gecko (Firefox) window: how many elements its web documents held. Zero usually
+    /// means the page is still being built (right after launch or navigation).
+    pub page_nodes: Option<usize>,
+}
+
+impl SnapshotResult {
+    /// A browser window whose page shows no content yet.
+    pub fn empty_page(&self) -> bool {
+        self.page_nodes == Some(0)
+    }
 }
 
 /// Roles that can open a modal scope (`STATE_MODAL` + showing).
@@ -535,6 +547,7 @@ impl A11yClient {
             event_apps: Arc::default(),
             popups: Arc::default(),
             popup_apps: Arc::default(),
+            first_seen: Arc::default(),
         })
     }
 
@@ -620,12 +633,38 @@ impl A11yClient {
                 _ => None,
             }
         });
-        tokio::time::timeout(
-            SNAPSHOT_TIMEOUT,
-            self.snapshot_window_inner(window, &tops, popup_origin, max_elements, max_depth),
-        )
-        .await
-        .context("AT-SPI2 snapshot timed out (5s)")?
+        let walk = || {
+            tokio::time::timeout(
+                SNAPSHOT_TIMEOUT,
+                self.snapshot_window_inner(window, &tops, popup_origin, max_elements, max_depth),
+            )
+        };
+        let mut result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
+        // Firefox builds a freshly opened window's page a second or two after the window
+        // appears: give a young window's empty page a little time instead of reporting
+        // only the browser chrome.
+        if let Some(w) = window {
+            let young = {
+                let mut seen = self.first_seen.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+                now.duration_since(*seen.entry(w.id.clone()).or_insert(now)) < PAGE_YOUNG
+            };
+            // Wait while the page is empty, then until two walks agree (Gecko names labels and
+            // fields a moment after creating them).
+            let until = Instant::now() + PAGE_WAIT;
+            let mut prev: Option<(usize, usize)> = None;
+            while young && result.page_nodes.is_some() && Instant::now() < until {
+                let now = (result.page_nodes.unwrap_or(0), result.elements.len());
+                if now.0 > 0 && prev == Some(now) {
+                    break;
+                }
+                prev = (now.0 > 0).then_some(now);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
+            }
+        }
+        Ok(result)
     }
 
     async fn snapshot_window_inner(
@@ -656,6 +695,7 @@ impl A11yClient {
                 matched_app,
                 visited_nodes: 0,
                 elements: ElementMap::default(),
+                page_nodes: None,
             });
         }
 
@@ -716,7 +756,7 @@ impl A11yClient {
         // Fast path: for a single matched application, try `org.a11y.atspi.Cache.GetItems()`
         // (1 RTT for the entire tree) before falling back to live BFS.
         if start_nodes.len() == 1
-            && let Some((visited_nodes, elements)) = self
+            && let Some((visited_nodes, elements, doc_nodes)) = self
                 .try_snapshot_via_cache(&start_nodes[0], window, tops, limits)
                 .await
         {
@@ -724,6 +764,8 @@ impl A11yClient {
                 matched_app,
                 visited_nodes,
                 elements,
+                page_nodes: (start_nodes[0].lenient_showing && window.is_some())
+                    .then_some(doc_nodes),
             });
         }
 
@@ -785,7 +827,7 @@ impl A11yClient {
         window: Option<&WindowInfo>,
         tops: &[TopOrigin],
         limits: SnapshotLimits,
-    ) -> Option<(usize, ElementMap)> {
+    ) -> Option<(usize, ElementMap, usize)> {
         let remaining = limits.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
@@ -797,7 +839,7 @@ impl A11yClient {
         .await
         .ok()??;
 
-        let (candidates, modals, visited_nodes) =
+        let (candidates, modals, visited_nodes, doc_nodes) =
             cache_walk_candidates(&cache, app_node, window, tops, limits.max_depth)?;
 
         let window_rect = window.map(|w| w.rect);
@@ -932,6 +974,7 @@ impl A11yClient {
         Some((
             visited_nodes,
             ElementMap::from_elements(element_map::finalize(elements)).with_modals(modals),
+            doc_nodes,
         ))
     }
 
@@ -949,6 +992,7 @@ impl A11yClient {
         let mut visited: HashSet<NodeKey> = HashSet::with_capacity(start_nodes.len() * 4);
         let mut bus_pool: HashMap<String, Arc<str>> = HashMap::new();
 
+        let start_nodes_lenient = start_nodes.iter().any(|n| n.lenient_showing);
         for node in start_nodes {
             bus_pool
                 .entry(node.bus_name.as_ref().to_string())
@@ -961,6 +1005,8 @@ impl A11yClient {
         let mut elements: Vec<UiElement> = Vec::with_capacity(limits.max_elements.min(256));
         let mut modals: Vec<String> = Vec::new();
         let mut visited_nodes = 0usize;
+        let mut doc_nodes = 0usize;
+        let lenient = start_nodes_lenient;
         let window_rect = window.map(|w| w.rect);
 
         let mut set: JoinSet<(usize, Option<NodeData>)> = JoinSet::new();
@@ -1055,6 +1101,9 @@ impl A11yClient {
                         normalize_rect(raw_rect, node_origin),
                     ));
                 }
+                if data.node.in_document && is_actionable_role(&data.role, &data.name) {
+                    doc_nodes += 1;
+                }
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(raw_rect) = data.extents
@@ -1140,6 +1189,7 @@ impl A11yClient {
             visited_nodes,
             elements: ElementMap::from_elements(element_map::finalize(elements))
                 .with_modals(modals),
+            page_nodes: (lenient && window.is_some()).then_some(doc_nodes),
         }
     }
 
@@ -2088,7 +2138,7 @@ fn cache_walk_candidates(
     window: Option<&WindowInfo>,
     tops: &[TopOrigin],
     max_depth: usize,
-) -> Option<(Vec<CacheCandidate>, Vec<String>, usize)> {
+) -> Option<(Vec<CacheCandidate>, Vec<String>, usize, usize)> {
     if cache.len() <= 1 {
         return None;
     }
@@ -2123,6 +2173,7 @@ fn cache_walk_candidates(
 
     let mut candidates: Vec<CacheCandidate> = Vec::new();
     let mut modals: Vec<String> = Vec::new();
+    let mut doc_nodes = 0usize;
     let mut visited_nodes = 0usize;
     let lenient_showing = app_node.lenient_showing;
 
@@ -2195,6 +2246,9 @@ fn cache_walk_candidates(
                 clip_only: true,
                 origin: entry_origin,
             });
+        }
+        if entry.in_document && is_potentially_actionable_role(&role) {
+            doc_nodes += 1;
         }
         if is_potentially_actionable_role(&role) && has_interface(&item.interfaces, "Component") {
             let name = if item.name.trim().is_empty()
@@ -2279,7 +2333,7 @@ fn cache_walk_candidates(
         }
     }
 
-    Some((candidates, modals, visited_nodes))
+    Some((candidates, modals, visited_nodes, doc_nodes))
 }
 
 /// True if `interfaces` is empty (cache omitted interface list) or contains `org.a11y.atspi.<suffix>`.
@@ -3223,6 +3277,11 @@ fn origin_for(name: &str, tops: &[TopOrigin], default: Option<Rect>) -> Option<R
         .or(default)
 }
 
+/// A window this young (since its first snapshot) may still be building its page.
+const PAGE_YOUNG: Duration = Duration::from_secs(15);
+/// How long a snapshot waits for a young Firefox window's empty page to fill.
+const PAGE_WAIT: Duration = Duration::from_secs(3);
+
 /// Origin that maps a popup's reported extents `raw` onto the compositor window `win` showing
 /// it: `raw`'s corner lands on `win`'s corner, and the origin spans to `win`'s far edge so
 /// [`is_on_screen`] accepts everything inside the popup window.
@@ -3886,7 +3945,7 @@ mod tests {
             window_title: None,
         };
         let win = test_window("Target Window", true);
-        let (cands, modals, visited) =
+        let (cands, modals, visited, _) =
             cache_walk_candidates(&cache, &app_node, Some(&win), &[], DEFAULT_MAX_DEPTH)
                 .expect("complete cache walk");
 
@@ -3969,7 +4028,7 @@ mod tests {
         main_win.rect = main_rect;
         let mut app = app_node.clone();
         app.origin = Some(main_rect);
-        let (cands, _, _) =
+        let (cands, _, _, _) =
             cache_walk_candidates(&build(), &app, Some(&main_win), &tops, DEFAULT_MAX_DEPTH)
                 .expect("walk");
         let origin_of = |n: &str| cands.iter().find(|c| c.name == n).and_then(|c| c.origin);
@@ -3980,7 +4039,7 @@ mod tests {
         let mut dlg_win = test_window("Open files", true);
         dlg_win.rect = dlg_rect;
         app.origin = Some(dlg_rect);
-        let (cands, _, _) =
+        let (cands, _, _, _) =
             cache_walk_candidates(&build(), &app, Some(&dlg_win), &tops, DEFAULT_MAX_DEPTH)
                 .expect("walk");
         assert!(cands.iter().any(|c| c.name == "Cancel"));
@@ -4131,7 +4190,7 @@ mod tests {
             origin: None,
             window_title: None,
         };
-        let (cands, _, visited) =
+        let (cands, _, visited, _) =
             cache_walk_candidates(&cache, &app_node, None, &[], DEFAULT_MAX_DEPTH)
                 .expect("cycle must terminate cleanly");
         assert_eq!(visited, 3);

@@ -37,8 +37,14 @@ machine.
 ### Added
 - Event-driven settle for `pointer:false` actions: the daemon listens to the target app's AT-SPI events from just
   before the action and continues once the app has reacted and gone quiet (80 ms, max 1.5 s). An action the app
-  ignored is reported ("the app sent no accessibility events") instead of failing silently. `action_settle_ms`
-  still forces a fixed wait.
+  ignored is reported ("the app sent no accessibility events") instead of failing silently. The note asks to
+  check the effect before retrying, since Firefox on a hidden workspace and Qt menus never send events.
+  `action_settle_ms` still forces a fixed wait.
+- Snapshots of a Firefox window in its first 15 s wait (up to 3 s) until its page has content and two walks
+  agree: right after launch the page is missing, then briefly lists label text beside unnamed fields. A page
+  still empty after that gets a "may still be loading" hint.
+- Tool descriptions say what `pointer:false` does (background AT-SPI action, no mouse, keys or focus; typing
+  sets the value without keystrokes) and suggest name targets over guessed element IDs (small-model test).
 - Qt popup menus (Dolphin's context menu, `QMenu`) appear in snapshots: Qt creates them as children of the
   application without listing them, so the daemon follows each snapshotted app's `showing` events and walks the
   popups it is showing together with the window. Their items are placed on the popup's real window (Qt reports
