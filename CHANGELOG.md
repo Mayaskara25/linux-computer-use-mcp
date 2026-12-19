@@ -47,6 +47,9 @@ machine.
   Search/Submit/Go/Send/OK/Find button found near the field instead, and fails clearly if there is none.
 - A `pointer:false` press on an element with no usable action runs the action of a child or parent that covers
   the same spot (web pages often put the handler on a nested element), reported as e.g. `click (on child)`.
+- `desktop_scroll` sends at most 10 wheel notches per call (was 60, which skipped several screens) and
+  reports how far the content really moved, measured from elements before and after, since a notch
+  scrolls a different distance in each app and site. It also says when nothing moved (end of the area).
 - A name target matching elements of different roles (Firefox's "History" menu and a page's "History" link) is
   refused with the candidates listed instead of pressing the first. Same-role duplicates still use the first.
 - Tool descriptions say what `pointer:false` does (background AT-SPI action, no mouse, keys or focus; typing

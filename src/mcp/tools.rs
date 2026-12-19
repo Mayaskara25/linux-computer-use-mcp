@@ -187,7 +187,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_scroll",
-            "description": "Scroll the wheel (dy>0 up, dy<0 down), optionally at an element_id or (x, y).",
+            "description": "Scroll dy wheel notches (>0 up, max 10) at element_id or (x, y); reports px moved.",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({

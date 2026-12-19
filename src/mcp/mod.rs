@@ -1,6 +1,7 @@
 mod targets;
 pub mod tools;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -301,6 +302,49 @@ fn sparse_tree_hint(
         "hint: {what}. Electron/Chromium apps (VS Code, Slack, chat apps): relaunch them with \
          --force-renderer-accessibility. Apps without AT-SPI support (Zed, games, canvases): {pixels}"
     ))
+}
+
+/// Wheel notches per `desktop_scroll` call: more skips content between observations.
+const MAX_SCROLL_NOTCHES: i64 = 10;
+/// Pause before re-walking to measure a scroll (smooth scrolling animates for ~100-200 ms).
+const SCROLL_MEASURE_DELAY_MS: u64 = 250;
+
+/// How far the content moved, from element `y`s keyed by identity before and after a scroll:
+/// the median shift of the elements that moved (fixed headers and toolbars stay put).
+fn describe_scroll_shift(before: &HashMap<String, i32>, after: &[(String, i32)]) -> String {
+    let mut shifts: Vec<i32> = after
+        .iter()
+        .filter_map(|(k, y)| before.get(k).map(|b| y - b))
+        .filter(|d| *d != 0)
+        .collect();
+    if shifts.is_empty() {
+        let common = after.iter().filter(|(k, _)| before.contains_key(k)).count();
+        let appeared = after.len() - common;
+        let gone = before.len().saturating_sub(common);
+        return if common == 0 {
+            "content changed completely (no element in common), so the distance is unknown"
+                .to_string()
+        } else if appeared > 0 && gone > 0 {
+            // Only fixed parts (headers, sidebars) stayed: everything that scrolls left the view.
+            format!(
+                "content moved more than the visible area ({gone} elements left the view, {appeared} new), so the distance is unknown: scroll fewer notches to keep your place"
+            )
+        } else {
+            "content did not move (end of the scrollable area, or the wheel went to another part of the window)".to_string()
+        };
+    }
+    shifts.sort_unstable();
+    let median = shifts[shifts.len() / 2];
+    format!(
+        "content moved ~{} px {} (measured from {} elements)",
+        median.abs(),
+        if median < 0 {
+            "up, i.e. the view scrolled down"
+        } else {
+            "down, i.e. the view scrolled up"
+        },
+        shifts.len()
+    )
 }
 
 fn background_settle_ms(args: &Value) -> u64 {
@@ -3247,16 +3291,24 @@ impl ClientSession {
         } else {
             None
         };
-        let dx = args
-            .get("dx")
-            .and_then(Value::as_i64)
-            .unwrap_or(0)
-            .clamp(-60, 60) as i32;
-        let dy = args
-            .get("dy")
-            .and_then(Value::as_i64)
-            .unwrap_or(-3)
-            .clamp(-60, 60) as i32;
+        let want_dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
+        let want_dy = args.get("dy").and_then(Value::as_i64).unwrap_or(-3);
+        let dx = want_dx.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES) as i32;
+        let dy = want_dy.clamp(-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES) as i32;
+        // Positions before the scroll (the session's last walk of this window), to measure how
+        // far the content really moved: a wheel notch scrolls a different distance per app/site.
+        let before: Option<(String, HashMap<String, i32>)> =
+            self.window_key.clone().and_then(|k| {
+                (k != "all").then(|| {
+                    let ys = self
+                        .elements
+                        .elements()
+                        .iter()
+                        .map(|e| (format!("{}\0{}", e.bus, e.path), e.rect.y))
+                        .collect();
+                    (k, ys)
+                })
+            });
         input
             .ensure_uinput(&self.daemon)
             .await?
@@ -3265,10 +3317,38 @@ impl ClientSession {
         if let Some((x, y)) = pos {
             input.record_pointer(&self.daemon, x, y);
         }
-        Ok(vec![json!({
-            "type": "text",
-            "text": format!("Scrolled dx={dx} dy={dy} at {:?}", pos)
-        })])
+        let mut text = format!(
+            "Scrolled {} notch(es) {}",
+            dy.abs(),
+            if dy > 0 { "up" } else { "down" }
+        );
+        if dx != 0 {
+            let _ = write!(
+                text,
+                ", {} {}",
+                dx.abs(),
+                if dx > 0 { "right" } else { "left" }
+            );
+        }
+        if want_dy != i64::from(dy) || want_dx != i64::from(dx) {
+            let _ = write!(text, " (capped at {MAX_SCROLL_NOTCHES} notches per call)");
+        }
+        if let Some((key, ys)) = before
+            && dy != 0
+            && !ys.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(SCROLL_MEASURE_DELAY_MS)).await;
+            if self.fresh_map(Some(&key)).await.is_ok() {
+                let after: Vec<(String, i32)> = self
+                    .elements
+                    .elements()
+                    .iter()
+                    .map(|e| (format!("{}\0{}", e.bus, e.path), e.rect.y))
+                    .collect();
+                let _ = write!(text, "; {}", describe_scroll_shift(&ys, &after));
+            }
+        }
+        Ok(vec![json!({ "type": "text", "text": text })])
     }
 
     async fn tool_type(
@@ -6302,6 +6382,27 @@ mod tests {
             Some(activity::Activity::Controlling)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_shift_is_the_median_of_moved_elements() {
+        let before: HashMap<String, i32> = [("hdr", 10), ("a", 300), ("b", 400), ("c", 500)]
+            .iter()
+            .map(|(k, y)| ((*k).to_string(), *y))
+            .collect();
+        let after: Vec<(String, i32)> = [("hdr", 10), ("b", 280), ("c", 380), ("d", 480)]
+            .iter()
+            .map(|(k, y)| ((*k).to_string(), *y))
+            .collect();
+        let s = describe_scroll_shift(&before, &after);
+        assert!(s.contains("~120 px up"), "{s}");
+        let same: Vec<(String, i32)> = before.iter().map(|(k, y)| (k.clone(), *y)).collect();
+        assert!(describe_scroll_shift(&before, &same).contains("did not move"));
+        let new: Vec<(String, i32)> = vec![("z".to_string(), 5)];
+        assert!(describe_scroll_shift(&before, &new).contains("unknown"));
+        // Only the fixed header stayed: the rows all scrolled out of view.
+        let far: Vec<(String, i32)> = vec![("hdr".to_string(), 10), ("x".to_string(), 300)];
+        assert!(describe_scroll_shift(&before, &far).contains("more than the visible area"));
     }
 
     #[test]
