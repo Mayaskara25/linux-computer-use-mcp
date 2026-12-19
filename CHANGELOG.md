@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
 ### Added
 - **Auto input mode (the default when `pointer` is omitted):** press, type and element focus try the AT-SPI
   path in the background first. When the app refuses it, the window is focused (only on a visible workspace),
