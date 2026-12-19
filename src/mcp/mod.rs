@@ -358,9 +358,21 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
 }
 
 /// `pointer:false` on a tool that supports background (AT-SPI) input.
+/// For `desktop_focus`, only element-targeted calls (`element_id`/`target`) are background input;
+/// window-level `desktop_focus(window_id)` always switches compositor focus and must pass the
+/// window workspace guard even if `pointer:false` is passed.
 fn is_background_call(tool: &str, args: &Value) -> bool {
-    matches!(tool, "desktop_press" | "desktop_focus" | "desktop_type")
-        && args.get("pointer").and_then(Value::as_bool) == Some(false)
+    if args.get("pointer").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    match tool {
+        "desktop_press" | "desktop_type" => true,
+        "desktop_focus" => {
+            args.get("element_id").is_some_and(|v| !v.is_null())
+                || args.get("target").is_some_and(|v| !v.is_null())
+        }
+        _ => false,
+    }
 }
 
 /// Pointer distance (px) beyond which the user is considered to have moved the pointer.
@@ -1446,25 +1458,106 @@ impl ClientSession {
             self.daemon
                 .check_workspace_with(name, args, prefetched_windows.as_deref())
                 .await?;
+            if is_background_call(name, args) {
+                self.preflight_background_workspace(args, prefetched_windows.as_deref())
+                    .await?;
+            }
         }
 
-        let _activity_guard = activity::classify_tool(name, args).map(|kind| {
-            let target = if self.daemon.activity.publishing() {
-                let spec = args.get("window_id").and_then(Value::as_str);
-                match prefetched_windows.as_deref() {
-                    Some(ws) => target_label(ws, spec),
-                    None => spec.unwrap_or_default().to_string(),
-                }
-            } else {
-                String::new()
-            };
-            self.daemon
-                .activity
-                .begin_for(kind, &target, &self.client_name)
-        });
+        // For `desktop_batch` with mutating steps, defer publishing `Controlling` until a mutating
+        // step actually passes its guards inside `tool_batch`, so blocked batches (`--read-only`,
+        // panic `STOP`, session lock, `--allow-workspace`) never flash the border orange.
+        let batch_controlling = name == "desktop_batch"
+            && activity::classify_tool(name, args) == Some(activity::Activity::Controlling);
+        let _activity_guard = if batch_controlling {
+            None
+        } else {
+            activity::classify_tool(name, args).map(|kind| {
+                let target = self.activity_target_label(name, args, prefetched_windows.as_deref());
+                self.daemon
+                    .activity
+                    .begin_for(kind, &target, &self.client_name)
+            })
+        };
 
         self.dispatch_inner(name, args, prefetched_windows, input_guard.as_deref_mut())
             .await
+    }
+
+    /// Resolve the human-readable activity target label (window class) for `status` / overlay.
+    /// For `pointer:false` background calls, attribute the background target window rather than
+    /// whatever unrelated window happens to hold compositor focus.
+    fn activity_target_label(
+        &self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<&[WindowInfo]>,
+    ) -> String {
+        if !self.daemon.activity.publishing() {
+            return String::new();
+        }
+        let spec = args.get("window_id").and_then(Value::as_str).or_else(|| {
+            if is_background_call(name, args) {
+                args.pointer("/target/window")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| self.window_key.as_deref().filter(|k| *k != "all"))
+            } else {
+                None
+            }
+        });
+        match prefetched_windows {
+            Some(ws) => target_label(ws, spec),
+            None => spec.unwrap_or_default().to_string(),
+        }
+    }
+
+    /// Pre-flight `--allow-workspace` for a `pointer:false` call BEFORE publishing `Controlling`
+    /// activity so blocked background calls never flash the border orange.
+    async fn preflight_background_workspace(
+        &self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<()> {
+        let allowed = self.daemon.allowed_workspaces();
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        if let Some(el_id) = args.get("element_id").and_then(Value::as_str) {
+            if self.elements.get(el_id).is_none() {
+                // Let `element_for` report the canonical `Unknown element:` error.
+                return Ok(());
+            }
+            return self.check_target_window(prefetched).await;
+        }
+        if let Some(explicit_win) = args
+            .pointer("/target/window")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let owned;
+            let windows = match prefetched {
+                Some(ws) => ws,
+                None => {
+                    owned = self.daemon.backend.list_windows().await?;
+                    &owned
+                }
+            };
+            let resolved_id = pick_window(windows, Some(explicit_win))
+                .ok()
+                .flatten()
+                .map(|w| w.id);
+            if let Some(reason) =
+                target_window_block_reason(&allowed, windows, resolved_id.as_deref())
+            {
+                bail!("{reason}");
+            }
+            return Ok(());
+        }
+        if args.get("target").is_some_and(|v| !v.is_null()) && self.window_key.is_some() {
+            return self.check_target_window(prefetched).await;
+        }
+        Ok(())
     }
 
     async fn dispatch_inner(
@@ -1482,7 +1575,7 @@ impl ClientSession {
         }
         self.recent_paste_settled = false;
         let mut content = self
-            .exec_tool(name, args, prefetched_windows, input)
+            .exec_tool(name, args, prefetched_windows, input, None)
             .await?;
         if is_mutating_tool(name) || name == "desktop_wait_for" {
             let mode = parse_observe_mode(args)?;
@@ -1510,13 +1603,16 @@ impl ClientSession {
         Ok(content)
     }
 
-    /// Run one tool without any post-action observation.
+    /// Run one tool without any post-action observation. When called from `desktop_batch`,
+    /// `batch_activity` is populated lazily right after the first mutating action passes all
+    /// guards, so blocked batches never flash the border orange.
     async fn exec_tool(
         &mut self,
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
         input: Option<&mut InputState>,
+        batch_activity: Option<&mut Option<activity::ActivityGuard>>,
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
             self.daemon.require_writable(name).await?;
@@ -1524,6 +1620,29 @@ impl ClientSession {
                 self.daemon
                     .check_workspace_with(name, args, prefetched_windows.as_deref())
                     .await?;
+                if is_background_call(name, args) {
+                    self.preflight_background_workspace(args, prefetched_windows.as_deref())
+                        .await?;
+                }
+            }
+            if let Some(slot) = batch_activity
+                && slot.is_none()
+            {
+                let owned;
+                let ws = match prefetched_windows.as_deref() {
+                    Some(w) => Some(w),
+                    None if self.daemon.activity.publishing() => {
+                        owned = self.daemon.backend.list_windows().await.ok();
+                        owned.as_deref()
+                    }
+                    None => None,
+                };
+                let label = self.activity_target_label(name, args, ws);
+                *slot = Some(self.daemon.activity.begin_for(
+                    activity::Activity::Controlling,
+                    &label,
+                    &self.client_name,
+                ));
             }
         }
         if let Some((resolved, notes)) = self.resolve_args_targets(name, args).await? {
@@ -1694,6 +1813,7 @@ impl ClientSession {
         let mut failed = 0usize;
         let mut executed = 0usize;
         let mut prev_was_wait = false;
+        let mut batch_activity: Option<activity::ActivityGuard> = None;
 
         for (i, action) in actions.iter().enumerate() {
             let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -1726,7 +1846,7 @@ impl ClientSession {
                     ),
                 };
                 let content = self
-                    .exec_tool(tool, a, None, Some(&mut *input))
+                    .exec_tool(tool, a, None, Some(&mut *input), Some(&mut batch_activity))
                     .await
                     .map_err(|err| {
                         format!(
@@ -1916,8 +2036,9 @@ impl ClientSession {
                 anyhow!("Missing required string `window_id` (or `element_id`/`target`)")
             })?;
         let allowed = self.daemon.allowed_workspaces();
-        // When `--allow-workspace` is active, resolve selector to a concrete matched window ID
-        // so Hyprland regex characters (like `.`) cannot redirect focus to a disallowed workspace.
+        // When `--allow-workspace` is active, re-check `focus_block_reason` (defense in depth)
+        // and resolve the selector to a concrete matched window ID so Hyprland regex characters
+        // (like `.`) cannot redirect focus to a disallowed workspace.
         let resolved_target = if !allowed.is_empty() {
             let owned;
             let windows = match prefetched {
@@ -1927,11 +2048,19 @@ impl ClientSession {
                     &owned
                 }
             };
+            if let Some(reason) = focus_block_reason(&allowed, windows, window_id) {
+                bail!("{reason}");
+            }
             windows_for_selector(windows, window_id)
                 .into_iter()
                 .find(|w| allowed.contains(&w.workspace))
                 .map(|w| w.id.clone())
-                .unwrap_or_else(|| window_id.to_string())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Input blocked: Focus blocked: no window matches `{window_id}` (allowed: {})",
+                        allowed_list(&allowed)
+                    )
+                })?
         } else {
             window_id.to_string()
         };
@@ -2635,6 +2764,11 @@ impl ClientSession {
         }
 
         if let Some(id) = el_id {
+            let el = self.element_for(id)?;
+            // PROTOCOL §3.1: enforce workspace guard on the element's owning window too, so an
+            // element_id (or target with `window`) from a disallowed workspace cannot trigger
+            // AT-SPI DoAction / combo selection while an allowed workspace is focused.
+            self.check_target_window(prefetched).await?;
             if button == MouseButton::Left
                 && explicit_action.is_none()
                 && let Some(plan) = menu_item_target(&self.elements, id)
@@ -2649,15 +2783,6 @@ impl ClientSession {
                 }
             }
 
-            let el = self
-                .elements
-                .get(id)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Unknown element: `{id}` is unknown or stale in this session (run `desktop_snapshot` first)"
-                    )
-                })?
-                .clone();
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
 
@@ -2773,6 +2898,9 @@ impl ClientSession {
         input: &mut InputState,
     ) -> Result<Vec<Value>> {
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        if args.get("element_id").is_some_and(|v| !v.is_null()) {
+            self.check_target_window(prefetched).await?;
+        }
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         input
@@ -2794,6 +2922,9 @@ impl ClientSession {
         input: &mut InputState,
     ) -> Result<Vec<Value>> {
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        if args.get("element_id").is_some_and(|v| !v.is_null()) {
+            self.check_target_window(prefetched).await?;
+        }
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         let duration_ms = args
@@ -2821,6 +2952,11 @@ impl ClientSession {
     ) -> Result<Vec<Value>> {
         let (x1, y1) = self.resolve_target(args, "from_id", "x1", "y1")?;
         let (x2, y2) = self.resolve_target(args, "to_id", "x2", "y2")?;
+        if args.get("from_id").is_some_and(|v| !v.is_null())
+            || args.get("to_id").is_some_and(|v| !v.is_null())
+        {
+            self.check_target_window(prefetched).await?;
+        }
         self.daemon
             .check_point_workspace(x1, y1, prefetched)
             .await?;
@@ -2855,6 +2991,9 @@ impl ClientSession {
             || args.get("y").is_some_and(|v| !v.is_null());
         let pos = if has_target {
             let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+            if args.get("element_id").is_some_and(|v| !v.is_null()) {
+                self.check_target_window(prefetched).await?;
+            }
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             Some((x, y))
         } else {
@@ -6149,5 +6288,174 @@ mod tests {
         assert_eq!(v["supported"], false);
         assert!(v["x"].is_null());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn workspace_guard_blocks_focus_window_id_with_pointer_false() {
+        let windows = vec![
+            win("0xa", "kitty", "1", true),
+            win("0xb", "calc", "9", false),
+        ];
+        let mut srv = McpServer::with_backend(Box::new(WsBackend(windows)), false);
+        srv.set_allowed_workspaces(vec!["9".into()]);
+
+        // Regression test for bypass: `desktop_focus` with `window_id` + `pointer:false` must
+        // still enforce `focus_block_reason` and never switch focus to a disallowed workspace.
+        let r = call(
+            &mut srv,
+            "desktop_focus",
+            json!({ "window_id": "0xa", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true, "{r}");
+        let t = text_of(&r);
+        assert!(
+            t.starts_with("Input blocked: ") && t.contains("allowed: 9"),
+            "{t}"
+        );
+
+        // Focusing an allowed window still works even if `pointer:false` is passed.
+        let ok = call(
+            &mut srv,
+            "desktop_focus",
+            json!({ "window_id": "0xb", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert!(ok.get("isError").is_none(), "{ok}");
+    }
+
+    #[tokio::test]
+    async fn workspace_guard_blocks_pointer_true_press_on_disallowed_target_window() {
+        // Allowed window (ws 9) is focused and covers the same screen rect as disallowed ws 1.
+        let backend = WsBackend(vec![
+            win("0x9", "calc", "9", true),
+            win("0x1", "kitty", "1", false),
+        ]);
+        let (daemon, dir) = bg_daemon("bg-bypass1", Box::new(backend), false);
+        daemon.set_allowed_workspaces(vec!["9".into()]);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+
+        // 1. Read-only snapshot of disallowed window 0x1, then default `pointer:true` press by id.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        let blocked = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(blocked["isError"], true, "{blocked}");
+        let t = text_of(&blocked);
+        assert!(
+            t.starts_with("Input blocked: ") && t.contains("allowed: 9"),
+            "{t}"
+        );
+
+        // 2. Single-shot `desktop_press` with `target: { window: "0x1" }` (default pointer:true).
+        let blocked2 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({
+                "target": { "name": "Go", "role": "btn", "window": "0x1" },
+                "observe": "none"
+            }),
+        )
+        .await;
+        assert_eq!(blocked2["isError"], true, "{blocked2}");
+        let t2 = text_of(&blocked2);
+        assert!(
+            t2.starts_with("Input blocked: ") && t2.contains("allowed: 9"),
+            "{t2}"
+        );
+
+        // 3. Elements from an "all" snapshot must also be refused when --allow-workspace is set.
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "all" })).await;
+        let blocked3 = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(blocked3["isError"], true, "{blocked3}");
+        assert!(
+            text_of(&blocked3).starts_with("Input blocked: "),
+            "{}",
+            text_of(&blocked3)
+        );
+
+        // Zero AT-SPI actions were ever sent to the disallowed window.
+        assert!(
+            daemon.fake_atspi_log().is_empty(),
+            "{:?}",
+            daemon.fake_atspi_log()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn blocked_batch_and_background_calls_never_flash_controlling_and_bg_labels_target() {
+        // 1. Blocked desktop_batch under --read-only must never write State::Controlling.
+        let (daemon_ro, dir_ro) = bg_daemon("ro-flash", Box::new(TwoWsBackend), true);
+        daemon_ro.enable_activity(false);
+        let mut s_ro = ClientSession::new(Arc::clone(&daemon_ro), "ro-client");
+        let _ = call_session(&mut s_ro, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        let r = call_session(
+            &mut s_ro,
+            "desktop_batch",
+            json!({
+                "observe": "none",
+                "actions": [{ "tool": "desktop_press", "args": { "element_id": "e4", "pointer": false } }]
+            }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert_ne!(
+            activity::aggregate(&dir_ro).state,
+            activity::State::Controlling
+        );
+        daemon_ro.shutdown();
+
+        // 2. Blocked pointer:false call under --allow-workspace must never write State::Controlling;
+        //    allowed pointer:false call must attribute the target window class ("calc"), not focus ("firefox").
+        let backend = WsBackend(vec![
+            win("0x1", "calc", "9", false),
+            win("0x2", "firefox", "1", true),
+        ]);
+        let (daemon_ws, dir_ws) = bg_daemon("ws-flash", Box::new(backend), false);
+        daemon_ws.set_allowed_workspaces(vec!["9".into()]);
+        daemon_ws.enable_activity(false);
+        let mut s_ws = ClientSession::new(Arc::clone(&daemon_ws), "bg-client");
+
+        // Snapshot disallowed 0x2, try pointer:false -> blocked without Controlling flash.
+        let _ = call_session(&mut s_ws, "desktop_snapshot", json!({ "window_id": "0x2" })).await;
+        let blocked = call_session(
+            &mut s_ws,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert_eq!(blocked["isError"], true);
+        assert_ne!(
+            activity::aggregate(&dir_ws).state,
+            activity::State::Controlling
+        );
+
+        // Snapshot allowed 0x1 ("calc") while "firefox" is focused -> Controlling target is "calc".
+        let _ = call_session(&mut s_ws, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        let ok = call_session(
+            &mut s_ws,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "action_settle_ms": 0, "observe": "none" }),
+        )
+        .await;
+        assert!(ok["isError"].is_null(), "{}", text_of(&ok));
+        let agg = activity::aggregate(&dir_ws);
+        assert_eq!(agg.state, activity::State::Controlling);
+        assert_eq!(agg.target, "calc");
+        assert_eq!(agg.client, "bg-client");
+        daemon_ws.shutdown();
+
+        for d in [dir_ro, dir_ws] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }
