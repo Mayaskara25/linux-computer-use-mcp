@@ -6,6 +6,7 @@
 //! the app has reacted and then been quiet for [`QUIET`], or after [`MAX_WAIT`] without any
 //! reaction (reported to the caller, so a dropped action is no longer silent).
 
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -134,6 +135,99 @@ pub async fn register_app_events(conn: &zbus::Connection, bus: &str) -> bool {
     ok
 }
 
+/// Popup menus each app is showing, by app bus name -> object paths.
+pub type PopupMap = std::sync::Arc<std::sync::Mutex<HashMap<String, BTreeSet<String>>>>;
+
+/// Roles of popups that toolkits (Qt) create as children of the application without listing
+/// them in its children, so a tree walk can't reach them.
+fn is_popup_role(role: &str) -> bool {
+    matches!(role, "popup menu" | "menu")
+}
+
+/// Apply one `StateChanged` event to `popups` (`showing` 1 adds a popup-role object, `showing` 0
+/// or `defunct` 1 removes it). `role` is only consulted for additions.
+pub(crate) fn apply_popup_event(
+    set: &mut BTreeSet<String>,
+    path: &str,
+    kind: &str,
+    detail1: i32,
+    role: Option<&str>,
+) {
+    match (kind, detail1) {
+        ("showing", 1) if role.is_some_and(is_popup_role) => {
+            set.insert(path.to_string());
+        }
+        ("showing", 0) | ("defunct", 1) => {
+            set.remove(path);
+        }
+        _ => {}
+    }
+}
+
+/// Follow `bus`'s `StateChanged` events and keep `popups[bus]` current. Runs until the
+/// connection closes; the app's events must already be registered.
+pub fn spawn_popup_tracker(conn: zbus::Connection, bus: String, popups: PopupMap) {
+    tokio::spawn(async move {
+        let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender(bus.clone())
+            .and_then(|b| b.interface("org.a11y.atspi.Event.Object"))
+            .and_then(|b| b.member("StateChanged"))
+            .map(|b| b.build())
+        else {
+            return;
+        };
+        let Ok(mut stream) = zbus::MessageStream::for_match_rule(rule, &conn, Some(64)).await
+        else {
+            return;
+        };
+        while let Some(Ok(msg)) = stream.next_msg().await {
+            let header = msg.header();
+            let Some(path) = header.path().map(|p| p.to_string()) else {
+                continue;
+            };
+            let Ok((kind, detail1)) = msg
+                .body()
+                .deserialize::<(
+                    String,
+                    i32,
+                    i32,
+                    zbus::zvariant::OwnedValue,
+                    HashMap<String, zbus::zvariant::OwnedValue>,
+                )>()
+                .map(|(k, d1, ..)| (k, d1))
+                // Older at-spi signature (Qt): `siiv(so)`, the last field naming the application.
+                .or_else(|_| {
+                    msg.body()
+                        .deserialize::<(
+                            String,
+                            i32,
+                            i32,
+                            zbus::zvariant::OwnedValue,
+                            (String, zbus::zvariant::OwnedObjectPath),
+                        )>()
+                        .map(|(k, d1, ..)| (k, d1))
+                })
+                .or_else(|_| {
+                    msg.body()
+                        .deserialize::<(String, i32, i32, zbus::zvariant::OwnedValue)>()
+                        .map(|(k, d1, ..)| (k, d1))
+                })
+            else {
+                continue;
+            };
+            let role = if kind == "showing" && detail1 == 1 {
+                super::get_role_name(&conn, &bus, &path).await
+            } else {
+                None
+            };
+            let mut map = popups.lock().unwrap_or_else(|e| e.into_inner());
+            let set = map.entry(bus.clone()).or_default();
+            apply_popup_event(set, &path, &kind, detail1, role.as_deref());
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +271,18 @@ mod tests {
         let out = settle(&mut rx, q, max).await;
         assert!(out.reacted());
         assert_eq!(out.waited, max);
+    }
+
+    #[test]
+    fn popup_set_follows_showing_and_defunct() {
+        let mut set = BTreeSet::new();
+        apply_popup_event(&mut set, "/m", "showing", 1, Some("popup menu"));
+        apply_popup_event(&mut set, "/b", "showing", 1, Some("push button"));
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec!["/m"]);
+        apply_popup_event(&mut set, "/m", "showing", 0, None);
+        assert!(set.is_empty());
+        apply_popup_event(&mut set, "/m2", "showing", 1, Some("menu"));
+        apply_popup_event(&mut set, "/m2", "defunct", 1, None);
+        assert!(set.is_empty());
     }
 }

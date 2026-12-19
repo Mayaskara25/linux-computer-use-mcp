@@ -128,6 +128,9 @@ pub struct A11yClient {
     conn: zbus::Connection,
     /// App buses already asked (via the registry) to emit events, see [`Self::watch_app_events`].
     event_apps: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Popup menus apps show outside their child list (Qt), see [`Self::track_popups`].
+    popups: events::PopupMap,
+    popup_apps: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// Output of an AT-SPI2 window snapshot.
@@ -530,6 +533,8 @@ impl A11yClient {
         Ok(Self {
             conn,
             event_apps: Arc::default(),
+            popups: Arc::default(),
+            popup_apps: Arc::default(),
         })
     }
 
@@ -537,6 +542,14 @@ impl A11yClient {
     /// time), for [`events::EventWatch::settle`] after a background action. `None` if the
     /// subscription fails; callers then fall back to a fixed wait.
     pub async fn watch_app_events(&self, bus: &str) -> Option<events::EventWatch> {
+        if !self.ensure_app_events(bus).await {
+            return None;
+        }
+        events::EventWatch::start(&self.conn, bus).await
+    }
+
+    /// Register `bus`'s events with the registry once (apps only emit registered events).
+    async fn ensure_app_events(&self, bus: &str) -> bool {
         let first = self
             .event_apps
             .lock()
@@ -547,9 +560,29 @@ impl A11yClient {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(bus);
-            return None;
+            return false;
         }
-        events::EventWatch::start(&self.conn, bus).await
+        true
+    }
+
+    /// Start following `bus`'s popup menus (once per app) and return the ones showing now.
+    /// Qt creates popup menus as children of the application without listing them in its
+    /// children, so only their `showing` events reveal them.
+    async fn track_popups(&self, bus: &str) -> Vec<String> {
+        let first = self
+            .popup_apps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bus.to_string());
+        if first && self.ensure_app_events(bus).await {
+            events::spawn_popup_tracker(self.conn.clone(), bus.to_string(), self.popups.clone());
+        }
+        self.popups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bus)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Walk the live AT-SPI2 tree for the target/focused window (or all apps if `window` is `None`),
@@ -576,9 +609,20 @@ impl A11yClient {
         max_depth: usize,
     ) -> Result<SnapshotResult> {
         let tops = toplevel_origins(window, all_windows);
+        // A popup window of the same process (Qt menus are separate toplevels): its rect is the
+        // origin of the popup's window-relative extents.
+        let popup_origin = window.and_then(|w| {
+            let mut c = all_windows
+                .iter()
+                .filter(|o| o.id != w.id && o.pid.is_some() && o.pid == w.pid);
+            match (c.next(), c.next()) {
+                (Some(only), None) => Some(only.rect),
+                _ => None,
+            }
+        });
         tokio::time::timeout(
             SNAPSHOT_TIMEOUT,
-            self.snapshot_window_inner(window, &tops, max_elements, max_depth),
+            self.snapshot_window_inner(window, &tops, popup_origin, max_elements, max_depth),
         )
         .await
         .context("AT-SPI2 snapshot timed out (5s)")?
@@ -588,6 +632,7 @@ impl A11yClient {
         &self,
         window: Option<&WindowInfo>,
         tops: &[TopOrigin],
+        popup_origin: Option<Rect>,
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
@@ -626,6 +671,46 @@ impl A11yClient {
         let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
         for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
             node.lenient_showing = toolkit_omits_showing(&toolkit);
+        }
+
+        // Popup menus the app shows outside its child list are walked as extra roots.
+        let mut popup_nodes = Vec::new();
+        if window.is_some() && start_nodes.len() == 1 {
+            let app = &start_nodes[0];
+            for path in self.track_popups(&app.bus_name).await {
+                if let Ok(path) = OwnedObjectPath::try_from(path) {
+                    // Qt reports popup extents at its own guess of the popup's position, not
+                    // relative to the window the compositor gave it: anchor the popup's
+                    // reported rect on that window and clip its items to it.
+                    let (origin, clip) = match popup_origin {
+                        Some(win) => {
+                            let raw = get_extents(&self.conn, &app.bus_name, path.as_str(), 1)
+                                .await
+                                .unwrap_or(Rect::new(0, 0, win.width, win.height));
+                            (Some(popup_anchor(raw, win)), Some(win))
+                        }
+                        None => (None, None),
+                    };
+                    popup_nodes.push(NodeRef {
+                        bus_name: Arc::clone(&app.bus_name),
+                        path,
+                        depth: 1,
+                        parent_el: None,
+                        modal: None,
+                        lenient_showing: app.lenient_showing,
+                        in_document: false,
+                        clip,
+                        origin,
+                        window_title: app.window_title.clone(),
+                    });
+                }
+            }
+        }
+        if !popup_nodes.is_empty() {
+            start_nodes.extend(popup_nodes);
+            return Ok(self
+                .snapshot_via_live_bfs(start_nodes, matched_app, window, tops, limits)
+                .await);
         }
 
         // Fast path: for a single matched application, try `org.a11y.atspi.Cache.GetItems()`
@@ -2583,9 +2668,11 @@ fn role_name_from_id(id: u32) -> Cow<'static, str> {
         31 => "list",
         32 => "list item",
         33 => "menu",
+        34 => "menu bar",
         35 => "menu item",
         37 => "page tab",
         40 => "password text",
+        41 => "popup menu",
         42 => "progress bar",
         43 => "push button",
         44 => "radio button",
@@ -3136,6 +3223,19 @@ fn origin_for(name: &str, tops: &[TopOrigin], default: Option<Rect>) -> Option<R
         .or(default)
 }
 
+/// Origin that maps a popup's reported extents `raw` onto the compositor window `win` showing
+/// it: `raw`'s corner lands on `win`'s corner, and the origin spans to `win`'s far edge so
+/// [`is_on_screen`] accepts everything inside the popup window.
+fn popup_anchor(raw: Rect, win: Rect) -> Rect {
+    let x = win.x.saturating_sub(raw.x);
+    let y = win.y.saturating_sub(raw.y);
+    let width =
+        (i64::from(win.x) + i64::from(win.width) - i64::from(x)).clamp(1, i64::from(u32::MAX));
+    let height =
+        (i64::from(win.y) + i64::from(win.height) - i64::from(y)).clamp(1, i64::from(u32::MAX));
+    Rect::new(x, y, width as u32, height as u32)
+}
+
 /// Convert window-relative AT-SPI2 extents (`ATSPI_COORD_TYPE_WINDOW`) into logical
 /// screen coordinates using `window_rect`, with saturating arithmetic.
 fn normalize_rect(raw: Rect, window_rect: Option<Rect>) -> Rect {
@@ -3307,6 +3407,23 @@ mod tests {
     }
 
     #[test]
+    fn popup_items_land_on_the_popup_window() {
+        // Qt says the menu is at 937,502; Hyprland shows its window at 890,490.
+        let win = Rect::new(890, 490, 141, 100);
+        let origin = popup_anchor(Rect::new(937, 502, 141, 100), win);
+        let item = normalize_rect(Rect::new(937, 527, 141, 25), Some(origin));
+        assert_eq!(item, Rect::new(890, 515, 141, 25));
+        assert!(is_on_screen(item, Some(origin)));
+        assert!(mostly_visible(item, Some(win)));
+        // Popup reported at the window origin (0,0): plain window-relative extents.
+        let origin = popup_anchor(Rect::new(0, 0, 141, 100), win);
+        assert_eq!(
+            normalize_rect(Rect::new(0, 25, 141, 25), Some(origin)),
+            Rect::new(890, 515, 141, 25)
+        );
+    }
+
+    #[test]
     fn mostly_visible_clips_rows_above_the_viewport() {
         let viewport = Some(Rect::new(278, 98, 1596, 960));
         // Fully above the list viewport (hidden under the header bar): dropped.
@@ -3424,6 +3541,7 @@ mod tests {
         assert_eq!(role_name_from_id(49), "scroll pane");
         assert_eq!(role_name_from_id(65), "tree");
         assert_eq!(role_name_from_id(68), "viewport");
+        assert_eq!(role_name_from_id(41), "popup menu");
         assert_eq!(role_name_from_id(9999), "role#9999");
 
         // Known roles return Cow::Borrowed without allocation.

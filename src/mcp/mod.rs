@@ -253,6 +253,30 @@ fn is_mutating_tool(name: &str) -> bool {
 /// presses, 600 ms apart never did) even though each `DoAction` reported success.
 const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 400;
 
+/// New windows (not in `before`) of the same process as `target_id` that are on a different
+/// workspace than it: popups/dialogs a background action opened on the user's workspace.
+fn windows_to_rehome<'a>(
+    target_id: &str,
+    before: &[WindowInfo],
+    after: &'a [WindowInfo],
+) -> Vec<&'a WindowInfo> {
+    let Some(target) = after.iter().find(|w| w.id == target_id) else {
+        return Vec::new();
+    };
+    let Some(pid) = target.pid else {
+        return Vec::new();
+    };
+    after
+        .iter()
+        .filter(|w| {
+            w.id != target.id
+                && w.pid == Some(pid)
+                && w.workspace != target.workspace
+                && !before.iter().any(|b| b.id == w.id)
+        })
+        .collect()
+}
+
 /// Explain an (almost) empty accessibility tree, which otherwise leaves an agent stuck.
 fn sparse_tree_hint(
     elements: usize,
@@ -1730,6 +1754,16 @@ impl ClientSession {
                 watch = a11y.watch_app_events(&bus).await;
             }
         }
+        // Apps whose window is in the background may open popups/dialogs as new windows on the
+        // user's visible workspace; remember the windows so those can be moved back afterwards.
+        let bg_window = background
+            .then(|| self.window_key.clone())
+            .flatten()
+            .filter(|k| k != "all");
+        let windows_before = match &bg_window {
+            Some(_) => self.daemon.backend.list_windows().await.ok(),
+            None => None,
+        };
         let mut result = self
             .exec_resolved_inner(name, args, prefetched_windows, input)
             .await;
@@ -1754,8 +1788,40 @@ impl ClientSession {
                     self.recent_action_settled_ms = ms;
                 }
             }
+            if let (Some(key), Some(before)) = (bg_window, windows_before)
+                && let Some(note) = self.rehome_new_windows(&key, &before).await
+            {
+                append_text(content, &note);
+            }
         }
         result
+    }
+
+    /// Move windows that appeared during a background action, belong to the target window's
+    /// process and landed on another workspace, to the target's workspace. Returns a note.
+    async fn rehome_new_windows(&self, target_id: &str, before: &[WindowInfo]) -> Option<String> {
+        let after = self.daemon.backend.list_windows().await.ok()?;
+        let moves = windows_to_rehome(target_id, before, &after);
+        let target_ws = after.iter().find(|w| w.id == target_id)?.workspace.clone();
+        let mut moved = Vec::new();
+        for w in moves {
+            if matches!(
+                self.daemon
+                    .backend
+                    .move_window_to_workspace(&w.id, &target_ws)
+                    .await,
+                Ok(true)
+            ) {
+                moved.push(format!("{} from workspace {}", w.class, w.workspace));
+            }
+        }
+        (!moved.is_empty()).then(|| {
+            format!(
+                "(moved {} window(s) the app opened elsewhere to workspace {target_ws}: {})",
+                moved.len(),
+                moved.join(", ")
+            )
+        })
     }
 
     async fn exec_resolved_inner(
@@ -6200,6 +6266,28 @@ mod tests {
             Some(activity::Activity::Controlling)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_new_windows_of_the_target_app_on_other_workspaces_are_rehomed() {
+        let mut target = win("0x9", "vlc", "9", false);
+        target.pid = Some(42);
+        let mut mine_old = win("0x8", "vlc", "2", false);
+        mine_old.pid = Some(42);
+        let mut popup = win("0x7", "vlc", "2", true);
+        popup.pid = Some(42);
+        let mut popup_same_ws = win("0x6", "vlc", "9", false);
+        popup_same_ws.pid = Some(42);
+        let mut user = win("0x5", "kitty", "2", false);
+        user.pid = Some(7);
+        let before = vec![target.clone(), mine_old.clone(), user.clone()];
+        let after = vec![target, mine_old, popup, popup_same_ws, user];
+        let ids: Vec<&str> = windows_to_rehome("0x9", &before, &after)
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["0x7"]);
+        assert!(windows_to_rehome("0xdead", &before, &after).is_empty());
     }
 
     #[test]

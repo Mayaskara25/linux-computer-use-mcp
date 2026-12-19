@@ -44,6 +44,11 @@ pub trait CompositorBackend: Send + Sync {
     async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
         Ok(None)
     }
+    /// Move a window to `workspace` without switching the user's view. `Ok(false)` when the
+    /// backend can't (the default).
+    async fn move_window_to_workspace(&self, _window_id: &str, _workspace: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Current logical cursor coordinates `(x, y)`, or `None` if the backend cannot query it.
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
         Ok(None)

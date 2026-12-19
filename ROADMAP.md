@@ -107,6 +107,9 @@ them and are enforced in this binary, never left to clients such as `saathi`:
   checks in batches, the border, `status`, `stop`/`resume`.
 - **0.2.1** (2026-12-09): `desktop_zoom`, `desktop_ocr`, session-lock guard, password fields never read,
   pixel captures of hidden-workspace windows refused.
+- **0.3.0** (2026-12-19): protocol v1 (handshake, capabilities, up to 32 sessions with their own element IDs),
+  background input (`pointer:false`) settled on the app's events, `desktop_cursor`, `setup`, Firefox pages on
+  hidden workspaces, Qt popup menus, popups rehomed from the user's workspace; live round 4 + a second machine.
 - **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
   "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 

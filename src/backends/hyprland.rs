@@ -463,6 +463,35 @@ impl CompositorBackend for HyprlandBackend {
         self.capture_screen_scaled(region, None).await
     }
 
+    async fn move_window_to_workspace(&self, window_id: &str, workspace: &str) -> Result<bool> {
+        let id = window_id.trim();
+        if id.is_empty() || id.contains(':') || !is_safe_window_selector(id) {
+            bail!("Invalid window_id `{id}`");
+        }
+        if !is_safe_workspace_name(workspace) {
+            bail!("Invalid workspace name `{workspace}`");
+        }
+        let target = format!("address:{id}");
+        let lua_payload =
+            format!("hl.dsp.window.move({{ workspace = \"{workspace}\", window = \"{target}\" }})");
+        if self.lua_dispatch.load(Ordering::Relaxed) {
+            self.dispatch_raw(&lua_payload).await?;
+            return Ok(true);
+        }
+        match self
+            .dispatch("movetoworkspacesilent", &format!("{workspace},{target}"))
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(err) if is_lua_syntax_error(&format!("{err:#}")) => {
+                self.lua_dispatch.store(true, Ordering::Relaxed);
+                self.dispatch_raw(&lua_payload).await?;
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn capture_screen_scaled(
         &self,
         region: Option<Rect>,
@@ -518,6 +547,15 @@ fn is_safe_window_selector(s: &str) -> bool {
         && s.len() <= 256
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | ' '))
+}
+
+/// Workspace names interpolated into a dispatch (and Lua source): plain characters only.
+fn is_safe_workspace_name(ws: &str) -> bool {
+    !ws.is_empty()
+        && ws.len() <= 64
+        && ws
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn is_lua_syntax_error(msg: &str) -> bool {
@@ -628,6 +666,10 @@ mod tests {
             "error: 3 [string \"return hl.dispatch(focuswindow ...\"]:1: ')' expected"
         ));
         assert!(!is_lua_syntax_error("no such window"));
+        assert!(is_safe_workspace_name("9") && is_safe_workspace_name("dev-2"));
+        for bad in ["", "9 silent", "9\")", "a,b", "x\ny"] {
+            assert!(!is_safe_workspace_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

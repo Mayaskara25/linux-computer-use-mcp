@@ -6,7 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
+## [0.3.0] - 2026-12-19
+
+Protocol v1 and background primitives (several clients at once, input that doesn't move the pointer or the
+focus). See `docs/PROTOCOL.md`. Tested live in round 4 (GTK3, GTK4, Qt, Firefox, Chrome) and on a second Arch
+machine.
 
 ### Fixed (round 4 live testing)
 - **Security:** closed two `--allow-workspace` bypasses: `desktop_focus` with `window_id` and `pointer:false`
@@ -35,6 +39,13 @@ Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
   before the action and continues once the app has reacted and gone quiet (80 ms, max 1.5 s). An action the app
   ignored is reported ("the app sent no accessibility events") instead of failing silently. `action_settle_ms`
   still forces a fixed wait.
+- Qt popup menus (Dolphin's context menu, `QMenu`) appear in snapshots: Qt creates them as children of the
+  application without listing them, so the daemon follows each snapshotted app's `showing` events and walks the
+  popups it is showing together with the window. Their items are placed on the popup's real window (Qt reports
+  them at its own guess of the position). Qt keeps the menu open after a background press of an item.
+- Background actions whose app opens a popup or dialog as a new window on another workspace (Hyprland places
+  new windows on the visible one, i.e. over the user's work) move that window to the target window's workspace
+  and say so in the result.
 - Firefox text blocks (`<pre>`, `<div>` text) appear in snapshots as static text, so page output can be read
   without screenshots or the clipboard.
 
