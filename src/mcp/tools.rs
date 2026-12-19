@@ -105,15 +105,15 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_focus",
-            "description": "Focus a window (window_id) or an element (element_id/target; pointer:false = GrabFocus).",
+            "description": "Focus a window (window_id) or an element (element_id/target).",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
                     "window_id": { "type": "string" },
                     "element_id": { "type": "string" },
                     "target": target_ref(),
-                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." }
+                    "pointer": { "type": "boolean", "description": "Omit: background, else focus + real. false: background only. true: real." },
+                    "action_settle_ms": { "type": "integer", "description": "Background fixed wait ms." }
                 }))
             }
         },
@@ -129,8 +129,8 @@ pub fn tool_definitions() -> &'static Value {
                     "y": { "type": "integer" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "action": { "type": "string", "description": "AT-SPI action name (case-insensitive)." },
-                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." },
+                    "pointer": { "type": "boolean", "description": "Omit: background, else focus + real. false: background only. true: real." },
+                    "action_settle_ms": { "type": "integer", "description": "Background fixed wait ms." },
                     "coord_space": coord_space()
                 }))
             }
@@ -203,7 +203,7 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_type",
-            "description": "Type text (US keycodes; clipboard for Unicode); pointer:false sets the value, no keystrokes.",
+            "description": "Type text: sets the value in background if it can, else keys (clipboard: Unicode).",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
@@ -211,9 +211,9 @@ pub fn tool_definitions() -> &'static Value {
                     "element_id": { "type": "string", "description": "Focus this element first." },
                     "target": target_ref(),
                     "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
-                    "submit": { "type": "boolean", "description": "Then Enter (pointer:false: form button)." },
-                    "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
-                    "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." },
+                    "submit": { "type": "boolean", "description": "Then submit (form button or Enter)." },
+                    "pointer": { "type": "boolean", "description": "Omit: background, else focus + real. false: background only. true: real." },
+                    "action_settle_ms": { "type": "integer", "description": "Background fixed wait ms." },
                     "use_clipboard": { "type": "boolean" },
                     "restore_clipboard": { "type": "boolean" },
                     "paste_keys": { "type": "array", "items": { "type": "string" }, "description": "Override paste chord." }

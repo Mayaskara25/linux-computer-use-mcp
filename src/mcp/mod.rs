@@ -1,7 +1,7 @@
 mod targets;
 pub mod tools;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -457,16 +457,18 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
 /// window-level `desktop_focus(window_id)` always switches compositor focus and must pass the
 /// window workspace guard even if `pointer:false` is passed.
 fn is_background_call(tool: &str, args: &Value) -> bool {
-    if args.get("pointer").and_then(Value::as_bool) != Some(false) {
-        return false;
-    }
-    match tool {
-        "desktop_press" | "desktop_type" => true,
-        "desktop_focus" => {
-            args.get("element_id").is_some_and(|v| !v.is_null())
-                || args.get("target").is_some_and(|v| !v.is_null())
-        }
-        _ => false,
+    let element = args.get("element_id").is_some_and(|v| !v.is_null())
+        || args.get("target").is_some_and(|v| !v.is_null());
+    match args.get("pointer").and_then(Value::as_bool) {
+        Some(true) => false,
+        // Strict background: press/type without an element are refused later with a clear error.
+        Some(false) => match tool {
+            "desktop_press" | "desktop_type" => true,
+            "desktop_focus" => element,
+            _ => false,
+        },
+        // Auto starts in the background when it has an element to act on.
+        None => element && matches!(tool, "desktop_press" | "desktop_type" | "desktop_focus"),
     }
 }
 
@@ -499,12 +501,65 @@ fn cursor_report(current: Option<(i32, i32)>, last_agent: Option<(i32, i32)>) ->
 }
 
 /// Optional `pointer` argument (default `true`).
-fn parse_pointer(args: &Value) -> Result<bool> {
+/// How an element-targeted press/type/focus delivers input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// `pointer` omitted: AT-SPI in the background first; if the app refuses, focus the window
+    /// (only on a visible workspace), verify it, then real input.
+    Auto,
+    /// `pointer: true`: real mouse/keys (AT-SPI actions still preferred for presses).
+    Real,
+    /// `pointer: false`: AT-SPI only, never real input.
+    Background,
+}
+
+fn parse_pointer(args: &Value) -> Result<InputMode> {
     match args.get("pointer") {
-        None | Some(Value::Null) => Ok(true),
-        Some(Value::Bool(b)) => Ok(*b),
+        None | Some(Value::Null) => Ok(InputMode::Auto),
+        Some(Value::Bool(true)) => Ok(InputMode::Real),
+        Some(Value::Bool(false)) => Ok(InputMode::Background),
         Some(_) => bail!("`pointer` must be a boolean"),
     }
+}
+
+/// Reply suffix for auto mode falling back to real input.
+fn auto_note(why: &str, focused: &str) -> String {
+    let focused = if focused.is_empty() {
+        String::new()
+    } else {
+        format!("; {focused}")
+    };
+    format!(" (auto: background input refused: {why}{focused})")
+}
+
+/// Element IDs (`e12`) mentioned in tool output text.
+fn element_ids_in(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            let start = i;
+            i += 1;
+            if bytes[start] != b'e'
+                || (start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+            {
+                continue;
+            }
+            let mut end = start + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == start + 1
+                || (end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_'))
+            {
+                continue;
+            }
+            i = end;
+            return Some(&text[start..end]);
+        }
+        None
+    })
 }
 
 /// Why background input on an element is refused by `--allow-workspace`: the window that owns
@@ -1315,6 +1370,12 @@ pub struct ClientSession {
     /// Milliseconds already waited by `pointer:false` `action_settle_ms` on the last step, so
     /// post-action `observe` does not stack another `settle_ms` on top of it.
     recent_action_settled_ms: u64,
+    /// Window this session last gave keyboard focus to (desktop_focus, auto mode, a click on one
+    /// of its elements). Keys are refused while another window has focus.
+    pub(super) key_window: Option<String>,
+    /// Element IDs that appeared in this session's tool output: only these may be acted on, so a
+    /// guessed ID cannot hit an element the agent never saw.
+    pub(super) shown_ids: HashSet<String>,
 }
 
 impl ClientSession {
@@ -1338,6 +1399,8 @@ impl ClientSession {
             last_frame_hash: None,
             recent_paste_settled: false,
             recent_action_settled_ms: 0,
+            key_window: None,
+            shown_ids: HashSet::new(),
         }
     }
 
@@ -1546,20 +1609,53 @@ impl ClientSession {
                 };
 
                 match self.dispatch_tool(&name, &args).await {
-                    Ok(content) => json_rpc_ok(id, json!({ "content": content })),
-                    Err(err) => json_rpc_ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": format!("{err:#}") }],
-                            "isError": true
-                        }),
-                    ),
+                    Ok(content) => {
+                        for item in &content {
+                            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                self.note_shown_ids(text);
+                            }
+                        }
+                        json_rpc_ok(id, json!({ "content": content }))
+                    }
+                    Err(err) => {
+                        let text = format!("{err:#}");
+                        self.note_shown_ids(&text);
+                        json_rpc_ok(
+                            id,
+                            json!({
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": true
+                            }),
+                        )
+                    }
                 }
             }
             other => json_rpc_error(id, -32601, &format!("Method not found: {other}")),
         };
 
         Some(resp)
+    }
+
+    /// Remember the element IDs the agent has been shown (see [`ClientSession::shown_ids`]).
+    fn note_shown_ids(&mut self, text: &str) {
+        for id in element_ids_in(text) {
+            if self.elements.get(id).is_some() {
+                self.shown_ids.insert(id.to_string());
+            }
+        }
+    }
+
+    /// Refuse an `element_id` that exists but never appeared in this session's output.
+    fn check_shown_id(&self, args: &Value) -> Result<()> {
+        if let Some(id) = args.get("element_id").and_then(Value::as_str)
+            && self.elements.get(id).is_some()
+            && !self.shown_ids.contains(id)
+        {
+            bail!(
+                "`{id}` was never shown to you in this session (IDs are not sequential: a guessed ID can be any element). Use an ID from a snapshot, or pass `target` with the element's name. No input was sent"
+            );
+        }
+        Ok(())
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
@@ -1761,6 +1857,7 @@ impl ClientSession {
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
             self.daemon.require_writable(name).await?;
+            self.check_shown_id(args)?;
             if !self.daemon.allowed_workspaces().is_empty() {
                 self.daemon
                     .check_workspace_with(name, args, prefetched_windows.as_deref())
@@ -2260,6 +2357,99 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Before real input aimed at the session's window (auto mode after a background refusal,
+    /// or element typing): make that window the focused one and verify it. Refuses when the
+    /// window is on a hidden workspace, where the input would land on the visible screen instead.
+    /// Returns a note for the reply ("" when the window already had focus or is unknown).
+    async fn focus_for_real_input(&mut self, why: Option<&str>) -> Result<String> {
+        let Some(key) = self.window_key.clone().filter(|k| k != "all") else {
+            return Ok(String::new());
+        };
+        let because = why.map_or_else(String::new, |w| {
+            format!(" (background input was refused: {w})")
+        });
+        let windows = self.daemon.backend.list_windows().await?;
+        let win = windows
+            .iter()
+            .find(|w| w.id == key)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!("The snapshot's window is gone{because}; snapshot again. No input was sent")
+            })?;
+        if win.focused {
+            self.key_window = Some(key);
+            return Ok(String::new());
+        }
+        if let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
+            && !visible.contains(&win.workspace)
+        {
+            bail!(
+                "`{}` is on hidden workspace {}, where real input cannot reach it{because}. No input was sent. Act on another element, or have the user switch to that workspace",
+                win.class,
+                win.workspace
+            );
+        }
+        self.daemon.backend.focus_window(&key).await?;
+        for _ in 0..10 {
+            if self
+                .daemon
+                .backend
+                .list_windows()
+                .await?
+                .iter()
+                .any(|w| w.id == key && w.focused)
+            {
+                self.key_window = Some(key);
+                return Ok(format!("focused `{}` first", win.class));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        bail!(
+            "Focusing `{}` did not take{because}. No input was sent",
+            win.class
+        )
+    }
+
+    /// After a real click: keys now belong to whichever window took focus.
+    async fn remember_focus_after_click(&mut self) {
+        if let Ok(ws) = self.daemon.backend.list_windows().await {
+            self.key_window = ws.into_iter().find(|w| w.focused).map(|w| w.id);
+        }
+    }
+
+    /// Refuse keystrokes when keyboard focus left the window this session last focused or
+    /// clicked: the user may have switched to it and be typing there.
+    async fn check_key_focus(&mut self) -> Result<()> {
+        let Some(want) = self.key_window.clone() else {
+            return Ok(());
+        };
+        let windows = self.daemon.backend.list_windows().await?;
+        let focused = windows.iter().find(|w| w.focused);
+        if focused.is_some_and(|f| f.id == want) {
+            return Ok(());
+        }
+        let now = focused.map_or_else(
+            || "no window".to_string(),
+            |f| {
+                format!(
+                    "`{}` ({})",
+                    f.class,
+                    f.title.chars().take(40).collect::<String>()
+                )
+            },
+        );
+        if let Some(w) = windows.iter().find(|w| w.id == want) {
+            bail!(
+                "Keyboard focus moved to {now}, away from `{}` where you last acted; the user may be using it. No keys were sent. Call desktop_focus on the window you mean, then retry",
+                w.class
+            );
+        }
+        self.key_window = None;
+        bail!(
+            "The window you last acted on is gone and {now} has focus. No keys were sent; repeat the call to send them to {now}"
+        )
+    }
+
     async fn tool_focus(
         &mut self,
         args: &Value,
@@ -2270,21 +2460,29 @@ impl ClientSession {
             if args.get("window_id").is_some_and(|v| !v.is_null()) {
                 bail!("Give either `window_id` or `element_id`/`target`, not both");
             }
-            let pointer = parse_pointer(args)?;
+            let mode = parse_pointer(args)?;
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
-            if !pointer {
-                if el.bus.is_empty() {
-                    bail!("pointer:false refused: element has no AT-SPI identity");
+            let mut note = String::new();
+            if mode != InputMode::Real {
+                let grabbed = if el.bus.is_empty() {
+                    Err("element has no AT-SPI identity".to_string())
+                } else {
+                    self.daemon.try_grab_focus(&el.bus, &el.path).await
+                };
+                match grabbed {
+                    Ok(()) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!("Focused `{}` via AT-SPI GrabFocus", el.name)
+                        })]);
+                    }
+                    Err(m) if mode == InputMode::Background => bail!("pointer:false refused: {m}"),
+                    Err(m) => {
+                        let focused = self.focus_for_real_input(Some(&m)).await?;
+                        note = auto_note(&m, &focused);
+                    }
                 }
-                self.daemon
-                    .try_grab_focus(&el.bus, &el.path)
-                    .await
-                    .map_err(|m| anyhow!("pointer:false refused: {m}"))?;
-                return Ok(vec![json!({
-                    "type": "text",
-                    "text": format!("Focused `{}` via AT-SPI GrabFocus", el.name)
-                })]);
             }
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
@@ -2294,9 +2492,10 @@ impl ClientSession {
                 .press(x, y, MouseButton::Left)
                 .await?;
             input.record_pointer(&self.daemon, x, y);
+            self.remember_focus_after_click().await;
             return Ok(vec![json!({
                 "type": "text",
-                "text": format!("Focused `{}` by clicking at ({x}, {y})", el.name)
+                "text": format!("Focused `{}` by clicking at ({x}, {y}){note}", el.name)
             })]);
         }
         let window_id = args
@@ -2360,6 +2559,7 @@ impl ClientSession {
         }
         .is_some_and(|w| self.window_key.as_deref() == Some(w.id.as_str()));
         self.daemon.backend.focus_window(&resolved_target).await?;
+        self.key_window = Some(resolved_target.clone());
         if same_window {
             return Ok(vec![json!({
                 "type": "text",
@@ -2369,6 +2569,7 @@ impl ClientSession {
         // Invalidate cached element coordinates so stale IDs from the previous window can't fire.
         self.elements = ElementMap::default();
         self.ids.reset();
+        self.shown_ids.clear();
         self.window_key = None;
         self.prev_view = None;
         self.last_window_arg = None;
@@ -2618,6 +2819,9 @@ impl ClientSession {
         }
         if ids_reset {
             self.prev_view = None;
+        }
+        if window_changed || ids_reset {
+            self.shown_ids.clear();
         }
         self.window_key = Some(key.clone());
         self.ids = next_ids;
@@ -3057,63 +3261,86 @@ impl ClientSession {
             bail!("`action` requires `element_id` or `target`");
         }
 
-        if !parse_pointer(args)? {
-            let id =
-                el_id.ok_or_else(|| anyhow!("pointer:false requires `element_id` or `target`"))?;
-            if button != MouseButton::Left && explicit_action.is_none() {
-                bail!("pointer:false refused: only the left button maps to an AT-SPI action");
-            }
+        let mode = parse_pointer(args)?;
+        // Auto mode only: why the background attempt failed, and what was done about it.
+        let mut auto: Option<String> = None;
+        if mode == InputMode::Background && el_id.is_none() {
+            bail!("pointer:false requires `element_id` or `target`");
+        }
+        if let (true, Some(id)) = (mode != InputMode::Real, el_id) {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
-            if el.bus.is_empty() {
-                bail!("pointer:false refused: element has no AT-SPI identity");
-            }
-            let allow_sel = is_selectable_item_role(&el.role);
-            return match self
-                .daemon
-                .try_press_atspi(
-                    &el.bus,
-                    &el.path,
-                    explicit_action.as_deref(),
-                    allow_sel,
-                    false,
-                )
-                .await
-            {
-                Ok(Some(PressViaAtspi::Action(act))) => Ok(vec![json!({
-                    "type": "text",
-                    "text": format!("Activated `{}` via AT-SPI action `{act}` (pointer:false)", el.name)
-                })]),
-                Ok(Some(PressViaAtspi::Selection)) => Ok(vec![json!({
-                    "type": "text",
-                    "text": format!("Selected `{}` via AT-SPI Selection.SelectChild (pointer:false)", el.name)
-                })]),
-                Ok(None) => {
-                    let actions = match self.daemon.ensure_a11y().await {
-                        Ok(a11y) => a11y.list_actions(&el.bus, &el.path).await,
-                        Err(_) => Vec::new(),
-                    };
-                    let names: Vec<&str> = actions
-                        .iter()
-                        .map(|a| a.trim())
-                        .filter(|a| !a.is_empty())
-                        .collect();
-                    let hint = if names.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            " (available actions: {}; pass one as `action` to use it — a menu opened this way by an XWayland app appears on the visible workspace)",
-                            names.join(", ")
-                        )
-                    };
-                    bail!(
-                        "pointer:false refused: `{}` ({}) has no usable AT-SPI action or Selection parent; no input was sent{hint}",
-                        el.name,
-                        el.role
-                    )
-                }
-                Err(msg) => bail!("pointer:false refused: {msg}"),
+            let tag = if mode == InputMode::Background {
+                "pointer:false"
+            } else {
+                "background"
             };
+            let refusal = if button != MouseButton::Left && explicit_action.is_none() {
+                "only the left button maps to an AT-SPI action".to_string()
+            } else if el.bus.is_empty() {
+                "element has no AT-SPI identity".to_string()
+            } else {
+                let allow_sel = is_selectable_item_role(&el.role);
+                match self
+                    .daemon
+                    .try_press_atspi(
+                        &el.bus,
+                        &el.path,
+                        explicit_action.as_deref(),
+                        allow_sel,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(Some(PressViaAtspi::Action(act))) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!("Activated `{}` via AT-SPI action `{act}` ({tag})", el.name)
+                        })]);
+                    }
+                    Ok(Some(PressViaAtspi::Selection)) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!("Selected `{}` via AT-SPI Selection.SelectChild ({tag})", el.name)
+                        })]);
+                    }
+                    Ok(None) if mode == InputMode::Background => {
+                        let actions = match self.daemon.ensure_a11y().await {
+                            Ok(a11y) => a11y.list_actions(&el.bus, &el.path).await,
+                            Err(_) => Vec::new(),
+                        };
+                        let names: Vec<&str> = actions
+                            .iter()
+                            .map(|a| a.trim())
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let hint = if names.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (available actions: {}; pass one as `action` to use it — a menu opened this way by an XWayland app appears on the visible workspace)",
+                                names.join(", ")
+                            )
+                        };
+                        bail!(
+                            "pointer:false refused: `{}` ({}) has no usable AT-SPI action or Selection parent; no input was sent{hint}",
+                            el.name,
+                            el.role
+                        )
+                    }
+                    Ok(None) => format!("`{}` has no working AT-SPI action", el.name),
+                    Err(msg) => msg,
+                }
+            };
+            if mode == InputMode::Background {
+                bail!("pointer:false refused: {refusal}");
+            }
+            if explicit_action.is_some() {
+                // A named action is never replaced by a click.
+                bail!("{refusal}");
+            }
+            let focused = self.focus_for_real_input(Some(&refusal)).await?;
+            auto = Some(auto_note(&refusal, &focused));
         }
 
         if let Some(id) = el_id {
@@ -3145,6 +3372,7 @@ impl ClientSession {
             if (button == MouseButton::Left || explicit_action.is_some())
                 && !el.bus.is_empty()
                 && !click_field
+                && auto.is_none()
             {
                 let allow_sel = is_selectable_item_role(&el.role);
                 match self
@@ -3181,9 +3409,10 @@ impl ClientSession {
                 .press(x, y, button)
                 .await?;
             input.record_pointer(&self.daemon, x, y);
+            self.remember_focus_after_click().await;
             return Ok(vec![json!({
                 "type": "text",
-                "text": format!("Clicked {:?} at ({x}, {y})", button)
+                "text": format!("Clicked {:?} at ({x}, {y}){}", button, auto.unwrap_or_default())
             })]);
         }
 
@@ -3195,6 +3424,7 @@ impl ClientSession {
             .press(x, y, button)
             .await?;
         input.record_pointer(&self.daemon, x, y);
+        self.remember_focus_after_click().await;
         Ok(vec![json!({
             "type": "text",
             "text": format!("Clicked {:?} at ({x}, {y})", button)
@@ -3461,7 +3691,7 @@ impl ClientSession {
             ),
         };
 
-        let pointer = parse_pointer(args)?;
+        let mode = parse_pointer(args)?;
         let replace = match args.get("replace") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(b)) => *b,
@@ -3473,56 +3703,93 @@ impl ClientSession {
             Some(_) => bail!("`submit` must be a boolean"),
         };
         let el_id = args.get("element_id").and_then(Value::as_str);
-        if !pointer {
-            let id =
-                el_id.ok_or_else(|| anyhow!("pointer:false requires `element_id` or `target`"))?;
+        if mode == InputMode::Background && el_id.is_none() {
+            bail!("pointer:false requires `element_id` or `target`");
+        }
+        let mut auto_suffix = String::new();
+        if let (true, Some(id)) = (mode != InputMode::Real, el_id) {
             let el = self.element_for(id)?;
-            if is_secret_role(&el.role) {
-                bail!(
-                    "pointer:false refused: `{}` is a password field; the write cannot be verified without reading it",
-                    el.name
-                );
-            }
             self.check_target_window(prefetched).await?;
-            if el.bus.is_empty() {
-                bail!("pointer:false refused: element has no AT-SPI identity");
-            }
-            self.daemon
-                .try_write_text(&el.bus, &el.path, text, replace)
-                .await
-                .map_err(|m| anyhow!("pointer:false refused: {m}"))?;
-            let mut msg = format!(
-                "{} {} chars into `{}` via AT-SPI EditableText.{} (no keystrokes, no clipboard)",
-                if replace {
-                    "Replaced contents with"
-                } else {
-                    "Inserted"
-                },
-                text.chars().count(),
-                el.name,
-                if replace {
-                    "SetTextContents"
-                } else {
-                    "InsertText"
-                }
-            );
-            if submit {
-                let a11y = self.daemon.ensure_a11y().await?;
-                match a11y.press_submit_near(&el.bus, &el.path).await {
-                    Ok(button) => {
-                        let _ = write!(msg, "; submitted by pressing the `{button}` button");
+            let written = if is_secret_role(&el.role) {
+                Err(format!(
+                    "`{}` is a password field; the write cannot be verified without reading it",
+                    el.name
+                ))
+            } else if el.bus.is_empty() {
+                Err("element has no AT-SPI identity".to_string())
+            } else {
+                self.daemon
+                    .try_write_text(&el.bus, &el.path, text, replace)
+                    .await
+            };
+            match written {
+                Ok(()) => {
+                    let mut msg = format!(
+                        "{} {} chars into `{}` via AT-SPI EditableText.{} (no keystrokes, no clipboard)",
+                        if replace {
+                            "Replaced contents with"
+                        } else {
+                            "Inserted"
+                        },
+                        text.chars().count(),
+                        el.name,
+                        if replace {
+                            "SetTextContents"
+                        } else {
+                            "InsertText"
+                        }
+                    );
+                    if submit {
+                        let a11y = self.daemon.ensure_a11y().await?;
+                        match a11y.press_submit_near(&el.bus, &el.path).await {
+                            Ok(button) => {
+                                let _ =
+                                    write!(msg, "; submitted by pressing the `{button}` button");
+                            }
+                            Err(why) if mode == InputMode::Background => bail!(
+                                "{msg}, but submit failed: {why} (pointer:false cannot press Enter); press the form's button by name"
+                            ),
+                            Err(why) => {
+                                let focused = self
+                                    .focus_for_real_input(Some(&format!("no submit button: {why}")))
+                                    .await
+                                    .map_err(|e| anyhow!("{msg}, but submit failed: {e:#}"))?;
+                                if !el.bus.is_empty() {
+                                    let _ = self.daemon.try_grab_focus(&el.bus, &el.path).await;
+                                }
+                                input
+                                    .ensure_uinput(&self.daemon)
+                                    .await?
+                                    .hotkey(&["enter".to_string()])
+                                    .await?;
+                                let how = if focused.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({focused})")
+                                };
+                                let _ = write!(msg, "; pressed Return to submit{how}");
+                            }
+                        }
                     }
-                    Err(why) => bail!(
-                        "{msg}, but submit failed: {why} (pointer:false cannot press Enter); press the form's button by name"
-                    ),
+                    return Ok(vec![json!({ "type": "text", "text": msg })]);
                 }
+                Err(m) if mode == InputMode::Background => bail!("pointer:false refused: {m}"),
+                Err(m) => auto_suffix = auto_note(&m, ""),
             }
-            return Ok(vec![json!({ "type": "text", "text": msg })]);
         }
         if let Some(id) = el_id {
-            // Focus the target first: AT-SPI GrabFocus, else a pointer click.
+            // Real keys: the window must have compositor focus, then the element keyboard focus
+            // (AT-SPI GrabFocus, else a pointer click).
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
+            let why = (!auto_suffix.is_empty()).then_some(auto_suffix.clone());
+            let focused = self.focus_for_real_input(None).await?;
+            if !focused.is_empty() {
+                auto_suffix = match why {
+                    Some(_) => auto_suffix.replacen(')', &format!("; {focused})"), 1),
+                    None => format!(" ({focused})"),
+                };
+            }
             let grabbed =
                 !el.bus.is_empty() && self.daemon.try_grab_focus(&el.bus, &el.path).await.is_ok();
             if !grabbed {
@@ -3534,7 +3801,10 @@ impl ClientSession {
                     .press(x, y, MouseButton::Left)
                     .await?;
                 input.record_pointer(&self.daemon, x, y);
+                self.remember_focus_after_click().await;
             }
+        } else {
+            self.check_key_focus().await?;
         }
         if replace {
             input
@@ -3545,7 +3815,8 @@ impl ClientSession {
         }
 
         let use_clipboard = force_clipboard || !is_direct_typeable(text);
-        let focused_win = match prefetched {
+        // Focus may have just moved to the element's window: the prefetched list is stale then.
+        let focused_win = match prefetched.filter(|_| el_id.is_none()) {
             Some(ws) => ws.iter().find(|w| w.focused).cloned(),
             None => match self.daemon.backend.list_windows().await {
                 Ok(ws) => ws.into_iter().find(|w| w.focused),
@@ -3605,6 +3876,9 @@ impl ClientSession {
                 .await?;
             content.push(json!({ "type": "text", "text": "Pressed Return (submit)" }));
         }
+        if !auto_suffix.is_empty() {
+            append_text(&mut content, auto_suffix.trim_start());
+        }
         if let Some(w) = warning {
             content.push(json!({ "type": "text", "text": w }));
         }
@@ -3638,6 +3912,7 @@ impl ClientSession {
         for k in &keys {
             parse_key_with_shift(k)?;
         }
+        self.check_key_focus().await?;
 
         input
             .ensure_uinput(&self.daemon)
@@ -6645,11 +6920,24 @@ mod tests {
         )
         .await;
         assert!(ok["isError"].is_null(), "{}", text_of(&ok));
+        // Auto (no `pointer`) acts in the background too.
+        let auto = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "observe": "none" }),
+        )
+        .await;
+        assert!(auto["isError"].is_null(), "{}", text_of(&auto));
+        assert!(
+            text_of(&auto).contains("(background)"),
+            "{}",
+            text_of(&auto)
+        );
         // The same call with the pointer is still judged by the focused window.
         let blocked = call_session(
             &mut sess,
             "desktop_press",
-            json!({ "element_id": "e4", "observe": "none" }),
+            json!({ "element_id": "e4", "pointer": true, "observe": "none" }),
         )
         .await;
         assert_eq!(blocked["isError"], true);
@@ -6685,8 +6973,152 @@ mod tests {
                 "{t}"
             );
         }
-        assert_eq!(daemon.fake_atspi_log(), vec!["action:/go:0:click"]);
+        assert_eq!(
+            daemon.fake_atspi_log(),
+            vec!["action:/go:0:click", "action:/go:0:click"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Like [`TwoWsBackend`], but reports that only workspace 1 is on screen.
+    struct HiddenWsBackend;
+
+    #[async_trait]
+    impl CompositorBackend for HiddenWsBackend {
+        fn name(&self) -> &'static str {
+            "hidden-ws"
+        }
+        async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+            TwoWsBackend.list_windows().await
+        }
+        async fn focus_window(&self, _id: &str) -> Result<()> {
+            panic!("must not focus a window on a hidden workspace");
+        }
+        async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+            Ok(RgbImage::new(16, 16))
+        }
+        async fn desktop_bounds(&self) -> Result<Rect> {
+            Ok(Rect::new(0, 0, 1920, 1080))
+        }
+        async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+            Ok(Some(vec!["1".into()]))
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_only_on_a_visible_workspace() {
+        let (daemon, dir) = bg_daemon("auto-hidden", Box::new(HiddenWsBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        // `Go` has a working action: done in the background, reported as such.
+        let ok = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "observe": "none" }),
+        )
+        .await;
+        assert!(text_of(&ok).contains("(background)"), "{}", text_of(&ok));
+        // `NoActions` would need a real click, but its window is on hidden workspace 9.
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e1", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let t = text_of(&r);
+        assert!(
+            t.contains("hidden workspace 9") && t.contains("No input was sent"),
+            "{t}"
+        );
+        // A named action is never replaced by a click.
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "action": "bogus", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(!text_of(&r).contains("Clicked"), "{}", text_of(&r));
+        // Background typing works without focus; a password field needs real keys.
+        let typed = call_session(
+            &mut sess,
+            "desktop_type",
+            json!({ "element_id": "e2", "text": "hi", "observe": "none" }),
+        )
+        .await;
+        assert!(typed["isError"].is_null(), "{}", text_of(&typed));
+        let pw = call_session(
+            &mut sess,
+            "desktop_type",
+            json!({ "element_id": "e3", "text": "hi", "observe": "none" }),
+        )
+        .await;
+        assert!(
+            text_of(&pw).contains("hidden workspace 9"),
+            "{}",
+            text_of(&pw)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unseen_element_ids_are_refused() {
+        let (daemon, dir) = bg_daemon("unseen", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x1" })).await;
+        assert!(sess.shown_ids.contains("e4"));
+        sess.shown_ids.remove("e4");
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(text_of(&r).contains("never shown"), "{}", text_of(&r));
+        assert!(daemon.fake_atspi_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn keys_are_refused_when_focus_moved_away() {
+        let (daemon, dir) = bg_daemon("keyfocus", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        // The session last focused 0x1, but 0x2 has focus now.
+        sess.key_window = Some("0x1".into());
+        for (tool, args) in [
+            (
+                "desktop_hotkey",
+                json!({ "keys": ["ctrl", "w"], "observe": "none" }),
+            ),
+            ("desktop_type", json!({ "text": "x", "observe": "none" })),
+        ] {
+            let r = call_session(&mut sess, tool, args).await;
+            assert_eq!(r["isError"], true, "{tool}");
+            assert!(
+                text_of(&r).contains("Keyboard focus moved to `other-app`"),
+                "{}",
+                text_of(&r)
+            );
+        }
+        // The window is gone: refused once, then the focused window is accepted.
+        sess.key_window = Some("0xgone".into());
+        let r = call_session(
+            &mut sess,
+            "desktop_hotkey",
+            json!({ "keys": ["ctrl", "w"], "observe": "none" }),
+        )
+        .await;
+        assert!(text_of(&r).contains("is gone"), "{}", text_of(&r));
+        assert!(sess.key_window.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn element_ids_are_found_in_text() {
+        let ids: Vec<&str> = element_ids_in("[e12] button \"OK\" e3, see e45x the1 e7.").collect();
+        assert_eq!(ids, vec!["e12", "e3", "e7"]);
     }
 
     #[test]

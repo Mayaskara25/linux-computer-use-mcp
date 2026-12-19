@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Auto input mode (the default when `pointer` is omitted):** press, type and element focus try the AT-SPI
+  path in the background first. When the app refuses it, the window is focused (only on a visible workspace),
+  the focus is verified, and the real click or keys follow in the same call, so the agent no longer needs a
+  second call after a `pointer:false` refusal. The reply says which path ran. `pointer:false` stays
+  background-only; `pointer:true` is real input.
+- Element IDs that never appeared in the session's output are refused (a guessed `e289` once pressed
+  "Bookmark this page").
+- Keystrokes are refused when keyboard focus moved to another window since the session last focused or
+  clicked one (a Ctrl+W once reached a terminal the user had switched to).
 - A snapshot of a window with no usable accessibility tree (Zed, games, canvases, Electron apps without
   `--force-renderer-accessibility`) on a visible workspace attaches a screenshot in the same call, unless
   `include_screenshot` was given. Saves the agent a second call (~60 ms on the server instead of a model turn).

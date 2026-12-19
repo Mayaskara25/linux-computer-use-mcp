@@ -331,6 +331,9 @@ impl ClientSession {
         if ids_reset {
             self.prev_view = None;
         }
+        if window_changed || ids_reset {
+            self.shown_ids.clear();
+        }
         self.window_key = Some(key);
         self.ids = next_ids;
         self.elements = elements;
