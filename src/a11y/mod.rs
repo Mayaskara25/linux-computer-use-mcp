@@ -242,8 +242,47 @@ fn focus_editable_in<'a>(items: impl Iterator<Item = &'a CachedItem>) -> Option<
 }
 
 /// Priority order of AT-SPI action names tried by `desktop_press` when no `action` arg is given.
-pub const PREFERRED_PRESS_ACTIONS: &[&str] =
-    &["click", "press", "activate", "jump", "open", "toggle"];
+pub const PREFERRED_PRESS_ACTIONS: &[&str] = &[
+    "click", "press", "activate", "jump", "open", "toggle", "check", "uncheck",
+];
+
+/// Extract action names from `org.a11y.atspi.Action.GetActions` (`a(sss)` = `(name, desc, key)`),
+/// returning `None` when the toolkit hit the `at-spi2-atk` static-buffer overwrite bug seen in
+/// Firefox (`[(';;', ';;', ';;')]`) and Chromium (`[('', '', '')]`), so the caller falls back to
+/// `NActions` + `GetName(i)`.
+fn actions_from_get_actions(tuples: &[(String, String, String)]) -> Option<Vec<String>> {
+    if tuples.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut names = Vec::with_capacity(tuples.len());
+    for (name, _, keybinding) in tuples {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || (!keybinding.is_empty() && name == keybinding)
+            || !trimmed.chars().any(char::is_alphanumeric)
+        {
+            return None;
+        }
+        names.push(name.clone());
+    }
+    Some(names)
+}
+
+/// Length argument for `org.a11y.atspi.EditableText.InsertText(position, text, length)`.
+///
+/// GTK3 (`at-spi2-atk`) and GTK4 expect UTF-8 byte length (passing char count truncates or drops
+/// multi-byte text), whereas Qt5/Qt6's `AtSpiAdaptor` interprets `length` as UTF-16 code units
+/// (`QString` length) and over-reads adjacent memory when given UTF-8 byte length.
+fn insert_text_len(text: &str, toolkit_name: Option<&str>) -> std::result::Result<i32, String> {
+    let raw = if text.is_ascii() {
+        text.len()
+    } else if toolkit_name.is_some_and(|t| t.eq_ignore_ascii_case("qt")) {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    };
+    i32::try_from(raw).map_err(|_| "text too long".to_string())
+}
 
 /// Mechanism used when an AT-SPI background/named press succeeds without pointer input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1105,8 +1144,9 @@ impl A11yClient {
                 )
                 .await
                 && let Ok(tuples) = reply.body().deserialize::<Vec<(String, String, String)>>()
+                && let Some(names) = actions_from_get_actions(&tuples)
             {
-                return tuples.into_iter().map(|(name, _, _)| name).collect();
+                return names;
             }
 
             let Ok(prop_reply) = self
@@ -1316,7 +1356,12 @@ impl A11yClient {
                 };
             }
             let pos = self.caret_offset(bus, path).await;
-            let len = i32::try_from(text.len()).map_err(|_| "text too long".to_string())?;
+            let toolkit = if text.is_ascii() {
+                None
+            } else {
+                self.app_toolkit_name(bus).await
+            };
+            let len = insert_text_len(text, toolkit.as_deref())?;
             let reply = self
                 .conn
                 .call_method(
@@ -1337,6 +1382,23 @@ impl A11yClient {
         tokio::time::timeout(Duration::from_secs(2), fut)
             .await
             .unwrap_or_else(|_| Err("AT-SPI EditableText write timed out (2s)".to_string()))
+    }
+
+    /// Query `org.a11y.atspi.Application.ToolkitName` for `bus` (e.g. `"Qt"`, `"GTK"`, `"gtk"`).
+    async fn app_toolkit_name(&self, bus: &str) -> Option<String> {
+        let reply = self
+            .conn
+            .call_method(
+                Some(bus),
+                "/org/a11y/atspi/accessible/root",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.a11y.atspi.Application", "ToolkitName"),
+            )
+            .await
+            .ok()?;
+        let val = reply.body().deserialize::<OwnedValue>().ok()?;
+        String::try_from(val).ok().filter(|s| !s.is_empty())
     }
 
     /// `Text.CaretOffset`, else `Text.CharacterCount` (append), else 0.
@@ -3916,13 +3978,52 @@ mod tests {
         assert!(choose_press_action(&empty, Some("click")).is_err());
         assert_eq!(choose_press_action(&empty, None).unwrap(), None);
 
-        // Check full priority chain: click > press > activate > jump > open > toggle.
-        let chain = ["toggle", "open", "jump", "activate", "press", "click"];
+        // Check full priority chain: click > press > activate > jump > open > toggle > check > uncheck.
+        let chain = [
+            "uncheck", "check", "toggle", "open", "jump", "activate", "press", "click",
+        ];
         for start in 0..chain.len() {
             let sub: Vec<String> = chain[..=start].iter().map(|s| (*s).to_string()).collect();
             let expected = chain[start];
             let (_, got) = choose_press_action(&sub, None).unwrap().unwrap();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn actions_from_get_actions_detects_firefox_and_chrome_clobbered_tuples() {
+        // Normal GTK / Qt tuples are accepted directly.
+        assert_eq!(
+            actions_from_get_actions(&[
+                ("Click".into(), "Click button".into(), String::new()),
+                ("Show Menu".into(), String::new(), String::new()),
+            ]),
+            Some(vec!["Click".into(), "Show Menu".into()])
+        );
+        assert_eq!(actions_from_get_actions(&[]), Some(vec![]));
+        // Firefox static-buffer overwrite: keybinding `;;` overwrote name & description.
+        assert_eq!(
+            actions_from_get_actions(&[(";;".into(), ";;".into(), ";;".into())]),
+            None
+        );
+        // Chromium static-buffer overwrite: empty keybinding overwrote name & description.
+        assert_eq!(
+            actions_from_get_actions(&[
+                (String::new(), String::new(), String::new()),
+                (String::new(), String::new(), String::new()),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_text_len_uses_utf16_for_qt_and_utf8_bytes_for_gtk() {
+        let s = "—héllo日本語🚀"; // 10 scalar chars, 11 UTF-16 units, 22 UTF-8 bytes
+        assert_eq!(insert_text_len("hello", Some("Qt")).unwrap(), 5);
+        assert_eq!(insert_text_len(s, Some("Qt")).unwrap(), 11);
+        assert_eq!(insert_text_len(s, Some("qt")).unwrap(), 11);
+        assert_eq!(insert_text_len(s, Some("GTK")).unwrap(), 22);
+        assert_eq!(insert_text_len(s, Some("gtk")).unwrap(), 22);
+        assert_eq!(insert_text_len(s, None).unwrap(), 22);
     }
 }
