@@ -43,6 +43,12 @@ machine.
 - Snapshots of a Firefox window in its first 15 s wait (up to 3 s) until its page has content and two walks
   agree: right after launch the page is missing, then briefly lists label text beside unnamed fields. A page
   still empty after that gets a "may still be loading" hint.
+- `desktop_type` `submit: true` presses Enter after typing. With `pointer:false` (no keys) it presses the form's
+  Search/Submit/Go/Send/OK/Find button found near the field instead, and fails clearly if there is none.
+- A `pointer:false` press on an element with no usable action runs the action of a child or parent that covers
+  the same spot (web pages often put the handler on a nested element), reported as e.g. `click (on child)`.
+- A name target matching elements of different roles (Firefox's "History" menu and a page's "History" link) is
+  refused with the candidates listed instead of pressing the first. Same-role duplicates still use the first.
 - Tool descriptions say what `pointer:false` does (background AT-SPI action, no mouse, keys or focus; typing
   sets the value without keystrokes) and suggest name targets over guessed element IDs (small-model test).
 - Qt popup menus (Dolphin's context menu, `QMenu`) appear in snapshots: Qt creates them as children of the

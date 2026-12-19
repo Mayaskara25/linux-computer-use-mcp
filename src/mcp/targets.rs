@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::{ClientSession, parse_observe_mode, pick_window};
 use crate::a11y::DEFAULT_MAX_DEPTH;
-use crate::a11y::element_map::{IdRegistry, NameQuery};
+use crate::a11y::element_map::{IdRegistry, NameQuery, UiElement};
 use crate::types::WindowInfo;
 
 const TARGET_DEFAULT_TIMEOUT_MS: u64 = 1500;
@@ -248,6 +248,27 @@ fn target_keys(tool: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
+/// A name target whose matches have different roles (Firefox's "History" menu and a page's
+/// "History" link) is refused rather than guessed: pressing the wrong one acts on the wrong
+/// thing. Matches sharing one role (nested duplicates) still resolve to the first.
+fn ambiguity_error(target: &str, hits: &[&UiElement]) -> Option<String> {
+    let first = hits.first()?;
+    if hits.iter().all(|h| h.role == first.role) {
+        return None;
+    }
+    let list: Vec<String> = hits
+        .iter()
+        .take(6)
+        .map(|h| format!("{} {} {:?}", h.id, h.role, h.name))
+        .collect();
+    let more = if hits.len() > 6 { ", ..." } else { "" };
+    Some(format!(
+        "Target {target} is ambiguous ({} matches with different roles: {}{more}); add `role` or `nth`, or pass `element_id`. No input was sent",
+        hits.len(),
+        list.join(", ")
+    ))
+}
+
 impl ClientSession {
     /// One FRESH walk of the scope (`window_spec`, else the focused window), committed to
     /// `self.elements` / `self.ids` so ids stay stable for the same bus+path, exactly as a
@@ -343,6 +364,11 @@ impl ClientSession {
                 Ok(()) => {
                     last_err = None;
                     let hits = self.elements.find(&t.q);
+                    if t.nth.is_none()
+                        && let Some(msg) = ambiguity_error(&t.describe(), &hits)
+                    {
+                        bail!(msg);
+                    }
                     if let Some(el) = hits.get(want) {
                         let note = if hits.len() > 1 && t.nth.is_none() {
                             format!(
@@ -563,5 +589,32 @@ impl ClientSession {
                 out.state
             )
         })])
+    }
+}
+
+#[cfg(test)]
+mod ambiguity_tests {
+    use super::*;
+
+    fn el(id: &str, role: &str) -> UiElement {
+        UiElement {
+            id: id.into(),
+            role: role.into(),
+            name: "History".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mixed_roles_are_refused_same_role_duplicates_are_not() {
+        let (menu, a, item) = (el("e13", "menu"), el("e23", "link"), el("e35", "link"));
+        let msg = ambiguity_error("\"History\"", &[&menu, &a, &item]).unwrap();
+        assert!(
+            msg.contains("e13 menu") && msg.contains("e23 link"),
+            "{msg}"
+        );
+        assert!(msg.contains("No input was sent"), "{msg}");
+        assert!(ambiguity_error("\"History\"", &[&a, &item]).is_none());
+        assert!(ambiguity_error("\"History\"", &[&a]).is_none());
     }
 }

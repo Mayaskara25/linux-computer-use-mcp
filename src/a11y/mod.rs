@@ -390,6 +390,14 @@ pub fn choose_press_action(
     Ok(None)
 }
 
+/// Button names that submit the text field next to them (see `press_submit_near`).
+fn is_submit_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    ["search", "submit", "go", "send", "ok", "find"]
+        .iter()
+        .any(|w| n == *w || n.strip_prefix(w).is_some_and(|rest| rest.starts_with(' ')))
+}
+
 /// Roles whose "Show Menu" action is their primary action.
 fn is_menu_role(role: &str) -> bool {
     matches!(role, "menu" | "menu item" | "menu bar item")
@@ -1474,7 +1482,127 @@ impl A11yClient {
         {
             return Ok(Some(PressViaAtspi::Selection));
         }
+        if explicit_action.is_none()
+            && let Some(done) = self.press_overlapping_relative(bus, path).await
+        {
+            return Ok(Some(PressViaAtspi::Action(done)));
+        }
         Ok(None)
+    }
+
+    /// Background "press Enter" for a text field: run the primary action of the nearest submit
+    /// button (named Search, Submit, Go, Send, OK or Find) found under the field's closest
+    /// ancestors. Returns the button's name; `Err` explains why nothing was pressed.
+    pub async fn press_submit_near(
+        &self,
+        bus: &str,
+        path: &str,
+    ) -> std::result::Result<String, String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(path.to_string());
+        let mut anc: ObjRef = (
+            bus.to_string(),
+            OwnedObjectPath::try_from(path).map_err(|e| e.to_string())?,
+        );
+        for _ in 0..4 {
+            let Some((pbus, ppath)) = get_parent(&self.conn, &anc.0, anc.1.as_str()).await else {
+                break;
+            };
+            let pbus = if pbus.is_empty() { anc.0.clone() } else { pbus };
+            // Breadth-first under this ancestor, bounded.
+            let mut queue: VecDeque<(ObjRef, usize)> =
+                VecDeque::from([((pbus.clone(), ppath.clone()), 0)]);
+            let mut budget = 300usize;
+            while let Some(((nbus, npath), depth)) = queue.pop_front() {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                if !seen.insert(npath.to_string()) && depth > 0 {
+                    continue;
+                }
+                if depth > 0 {
+                    let role = get_role_name(&self.conn, &nbus, npath.as_str()).await;
+                    if role
+                        .as_deref()
+                        .is_some_and(|r| matches!(r, "push button" | "button"))
+                        && is_submit_name(&get_name(&self.conn, &nbus, npath.as_str()).await)
+                    {
+                        let name = get_name(&self.conn, &nbus, npath.as_str()).await;
+                        let actions = self.list_actions(&nbus, npath.as_str()).await;
+                        if let Ok(Some((idx, _))) = choose_press_action(&actions, None, None)
+                            && self.do_action_index(&nbus, npath.as_str(), idx).await
+                        {
+                            return Ok(name.trim().to_string());
+                        }
+                        if self
+                            .press_overlapping_relative(&nbus, npath.as_str())
+                            .await
+                            .is_some()
+                        {
+                            return Ok(name.trim().to_string());
+                        }
+                    }
+                }
+                if depth < 5 {
+                    for c in get_children(&self.conn, &nbus, npath.as_str())
+                        .await
+                        .unwrap_or_default()
+                    {
+                        let cbus = if c.0.is_empty() { nbus.clone() } else { c.0 };
+                        queue.push_back(((cbus, c.1), depth + 1));
+                    }
+                }
+            }
+            anc = (pbus, ppath);
+        }
+        Err("found no Search/Submit/Go/Send/OK/Find button near the field".to_string())
+    }
+
+    /// Web pages often put the click handler on an element nested in (or wrapping) the one the
+    /// tree names, e.g. YouTube's guide links (`<a>` around a `tp-yt-paper-item`). When the
+    /// element itself has no usable action, run the primary action of a child (first few) or
+    /// the parent that covers the element's centre. Returns e.g. `click (on child)`.
+    async fn press_overlapping_relative(&self, bus: &str, path: &str) -> Option<String> {
+        let me = get_extents(&self.conn, bus, path, 0).await?;
+        let (cx, cy) = (
+            i64::from(me.x) + i64::from(me.width) / 2,
+            i64::from(me.y) + i64::from(me.height) / 2,
+        );
+        let mut relatives: Vec<(ObjRef, &str)> = get_children(&self.conn, bus, path)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(4)
+            .map(|c| (c, "child"))
+            .collect();
+        if let Some(parent) = get_parent(&self.conn, bus, path).await {
+            relatives.push((parent, "parent"));
+        }
+        for ((rbus, rpath), kind) in relatives {
+            let rbus = if rbus.is_empty() {
+                bus.to_string()
+            } else {
+                rbus
+            };
+            let Some(r) = get_extents(&self.conn, &rbus, rpath.as_str(), 0).await else {
+                continue;
+            };
+            let covers = i64::from(r.x) <= cx
+                && cx < i64::from(r.x) + i64::from(r.width)
+                && i64::from(r.y) <= cy
+                && cy < i64::from(r.y) + i64::from(r.height);
+            if !covers {
+                continue;
+            }
+            let actions = self.list_actions(&rbus, rpath.as_str()).await;
+            if let Ok(Some((idx, name))) = choose_press_action(&actions, None, None)
+                && self.do_action_index(&rbus, rpath.as_str(), idx).await
+            {
+                return Some(format!("{name} (on {kind})"));
+            }
+        }
+        None
     }
 
     /// Interface names (`org.a11y.atspi.*`) implemented by `(bus, path)`; empty on error.
@@ -3463,6 +3591,23 @@ mod tests {
             normalize_rect(Rect::new(500, 300, 120, 32), None),
             Rect::new(500, 300, 120, 32)
         );
+    }
+
+    #[test]
+    fn submit_button_names() {
+        for n in ["Search", " submit ", "Go", "Send message", "OK", "Find"] {
+            assert!(is_submit_name(n), "{n}");
+        }
+        for n in [
+            "Searchlight",
+            "Good",
+            "Clear search query",
+            "Okay",
+            "",
+            "Cancel",
+        ] {
+            assert!(!is_submit_name(n), "{n}");
+        }
     }
 
     #[test]

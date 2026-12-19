@@ -3311,6 +3311,11 @@ impl ClientSession {
             Some(Value::Bool(b)) => *b,
             Some(_) => bail!("`replace` must be a boolean"),
         };
+        let submit = match args.get("submit") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`submit` must be a boolean"),
+        };
         let el_id = args.get("element_id").and_then(Value::as_str);
         if !pointer {
             let id =
@@ -3330,16 +3335,33 @@ impl ClientSession {
                 .try_write_text(&el.bus, &el.path, text, replace)
                 .await
                 .map_err(|m| anyhow!("pointer:false refused: {m}"))?;
-            return Ok(vec![json!({
-                "type": "text",
-                "text": format!(
-                    "{} {} chars into `{}` via AT-SPI EditableText.{} (no keystrokes, no clipboard)",
-                    if replace { "Replaced contents with" } else { "Inserted" },
-                    text.chars().count(),
-                    el.name,
-                    if replace { "SetTextContents" } else { "InsertText" }
-                )
-            })]);
+            let mut msg = format!(
+                "{} {} chars into `{}` via AT-SPI EditableText.{} (no keystrokes, no clipboard)",
+                if replace {
+                    "Replaced contents with"
+                } else {
+                    "Inserted"
+                },
+                text.chars().count(),
+                el.name,
+                if replace {
+                    "SetTextContents"
+                } else {
+                    "InsertText"
+                }
+            );
+            if submit {
+                let a11y = self.daemon.ensure_a11y().await?;
+                match a11y.press_submit_near(&el.bus, &el.path).await {
+                    Ok(button) => {
+                        let _ = write!(msg, "; submitted by pressing the `{button}` button");
+                    }
+                    Err(why) => bail!(
+                        "{msg}, but submit failed: {why} (pointer:false cannot press Enter); press the form's button by name"
+                    ),
+                }
+            }
+            return Ok(vec![json!({ "type": "text", "text": msg })]);
         }
         if let Some(id) = el_id {
             // Focus the target first: AT-SPI GrabFocus, else a pointer click.
@@ -3419,6 +3441,14 @@ impl ClientSession {
                 "text": format!("Typed {} ASCII chars via /dev/uinput", text.chars().count())
             })]
         };
+        if submit {
+            input
+                .ensure_uinput(&self.daemon)
+                .await?
+                .hotkey(&["enter".to_string()])
+                .await?;
+            content.push(json!({ "type": "text", "text": "Pressed Return (submit)" }));
+        }
         if let Some(w) = warning {
             content.push(json!({ "type": "text", "text": w }));
         }

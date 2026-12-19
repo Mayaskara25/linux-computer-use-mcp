@@ -7,11 +7,11 @@ fn observed(mut props: Value) -> Value {
     let obj: &mut Map<String, Value> = props.as_object_mut().expect("properties object");
     obj.insert(
         "observe".into(),
-        json!({ "type": "string", "enum": ["none", "diff", "full"], "description": "Snapshot after acting (default diff)." }),
+        json!({ "type": "string", "enum": ["none", "diff", "full"], "description": "Observe after acting (default diff)." }),
     );
     obj.insert(
         "settle_ms".into(),
-        json!({ "type": "integer", "description": "Wait before observing (default 150, max 5000)." }),
+        json!({ "type": "integer", "description": "Wait ms before observing (default 150)." }),
     );
     props
 }
@@ -211,6 +211,7 @@ pub fn tool_definitions() -> &'static Value {
                     "element_id": { "type": "string", "description": "Focus this element first." },
                     "target": target_ref(),
                     "replace": { "type": "boolean", "description": "Replace the contents instead of inserting." },
+                    "submit": { "type": "boolean", "description": "Then Enter (pointer:false: form button)." },
                     "pointer": { "type": "boolean", "description": "false = background: AT-SPI action, no mouse/keys/focus." },
                     "action_settle_ms": { "type": "integer", "description": "pointer:false fixed wait ms." },
                     "use_clipboard": { "type": "boolean" },
