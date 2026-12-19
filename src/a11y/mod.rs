@@ -162,7 +162,9 @@ fn opens_modal_scope(role: &str, states: &[u32], in_document: bool, lenient_show
         return false;
     }
     let has_modal = has_state(states, STATE_MODAL);
-    let is_modal = has_modal || (role == "alert" && !in_document);
+    // libadwaita alert dialogs lack STATE_MODAL; Gecko's chrome `alert`s are non-modal banners
+    // (e.g. "You're signed out"), so Gecko needs STATE_MODAL.
+    let is_modal = has_modal || (role == "alert" && !in_document && !lenient_showing);
     if !is_modal {
         return false;
     }
@@ -316,6 +318,7 @@ pub fn is_selectable_item_role(role: &str) -> bool {
 pub fn choose_press_action(
     actions: &[String],
     explicit: Option<&str>,
+    role: Option<&str>,
 ) -> std::result::Result<Option<(i32, String)>, String> {
     if let Some(want_raw) = explicit {
         let want = want_raw.trim();
@@ -354,7 +357,24 @@ pub fn choose_press_action(
             return Ok(Some((idx as i32, found.trim().to_string())));
         }
     }
+    // Qt menus and menu-bar items expose only "Show Menu": use it for menu roles, never for
+    // other widgets (where it would open a context menu).
+    if role.is_some_and(is_menu_role) {
+        let norm = |s: &str| s.trim().replace([' ', '_', '-'], "").to_ascii_lowercase();
+        if let Some((idx, found)) = actions
+            .iter()
+            .enumerate()
+            .find(|(_, name)| norm(name) == "showmenu")
+        {
+            return Ok(Some((idx as i32, found.trim().to_string())));
+        }
+    }
     Ok(None)
+}
+
+/// Roles whose "Show Menu" action is their primary action.
+fn is_menu_role(role: &str) -> bool {
+    matches!(role, "menu" | "menu item" | "menu bar item")
 }
 
 /// A GTK combo box's open popup, as read by [`A11yClient::combo_popup_info`].
@@ -1266,9 +1286,19 @@ impl A11yClient {
         path: &str,
         explicit_action: Option<&str>,
         allow_selection: bool,
+        allow_menu: bool,
     ) -> std::result::Result<Option<PressViaAtspi>, String> {
         let actions = self.list_actions(bus, path).await;
-        if let Some((idx, chosen_name)) = choose_press_action(&actions, explicit_action)? {
+        // "Show Menu" only for pointer presses: XWayland apps open the popup on the visible
+        // workspace, which a background (`pointer:false`) press must not do.
+        let role = if allow_menu && explicit_action.is_none() {
+            get_role_name(&self.conn, bus, path).await
+        } else {
+            None
+        };
+        if let Some((idx, chosen_name)) =
+            choose_press_action(&actions, explicit_action, role.as_deref())?
+        {
             if self.do_action_index(bus, path, idx).await {
                 return Ok(Some(PressViaAtspi::Action(chosen_name)));
             }
@@ -1354,6 +1384,19 @@ impl A11yClient {
                     .await
                     .map_err(|e| format!("AT-SPI SetTextContents failed: {e}"))?;
                 return if reply.body().deserialize::<bool>().unwrap_or(false) {
+                    // GTK3 resets the caret to 0 after SetTextContents; put it at the end so a
+                    // following InsertText appends. Best effort: offsets count characters.
+                    let end = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+                    let _ = self
+                        .conn
+                        .call_method(
+                            Some(bus),
+                            path,
+                            Some("org.a11y.atspi.Text"),
+                            "SetCaretOffset",
+                            &(end,),
+                        )
+                        .await;
                     Ok(())
                 } else {
                     Err("AT-SPI SetTextContents returned false".to_string())
@@ -3458,6 +3501,9 @@ mod tests {
         assert!(!opens_modal_scope("dialog", &modal_vis_only, false, false));
         // Gecko non-modal alert without STATE_SHOWING is NOT modal.
         assert!(!opens_modal_scope("alert", &vis_only, false, true));
+        // Gecko chrome banners (`alert` without STATE_MODAL) don't hide the page; libadwaita's do scope.
+        assert!(!opens_modal_scope("alert", &showing, false, true));
+        assert!(opens_modal_scope("alert", &showing, false, false));
     }
 
     #[test]
@@ -4024,22 +4070,22 @@ mod tests {
             "Click".to_string(),
         ];
         assert_eq!(
-            choose_press_action(&actions, None).unwrap(),
+            choose_press_action(&actions, None, None).unwrap(),
             Some((2, "Click".to_string()))
         );
 
         // Explicit action matches case-insensitively regardless of priority.
         assert_eq!(
-            choose_press_action(&actions, Some("SHOWMENU")).unwrap(),
+            choose_press_action(&actions, Some("SHOWMENU"), None).unwrap(),
             Some((0, "showMenu".to_string()))
         );
         assert_eq!(
-            choose_press_action(&actions, Some(" toggle ")).unwrap(),
+            choose_press_action(&actions, Some(" toggle "), None).unwrap(),
             Some((1, "Toggle".to_string()))
         );
 
         // Explicit miss fails and lists available actions.
-        let err = choose_press_action(&actions, Some("expand")).unwrap_err();
+        let err = choose_press_action(&actions, Some("expand"), None).unwrap_err();
         assert!(
             err.contains("expand") && err.contains("showMenu, Toggle, Click"),
             "{err}"
@@ -4047,8 +4093,8 @@ mod tests {
 
         // Empty actions: explicit fails, default returns Ok(None) so SelectChild / pointer can run.
         let empty: Vec<String> = Vec::new();
-        assert!(choose_press_action(&empty, Some("click")).is_err());
-        assert_eq!(choose_press_action(&empty, None).unwrap(), None);
+        assert!(choose_press_action(&empty, Some("click"), None).is_err());
+        assert_eq!(choose_press_action(&empty, None, None).unwrap(), None);
 
         // Check full priority chain: click > press > activate > jump > open > toggle > check > uncheck.
         let chain = [
@@ -4057,9 +4103,25 @@ mod tests {
         for start in 0..chain.len() {
             let sub: Vec<String> = chain[..=start].iter().map(|s| (*s).to_string()).collect();
             let expected = chain[start];
-            let (_, got) = choose_press_action(&sub, None).unwrap().unwrap();
+            let (_, got) = choose_press_action(&sub, None, None).unwrap().unwrap();
             assert_eq!(got, expected);
         }
+
+        // "Show Menu" is the default only for menu roles.
+        let qt_menu = vec!["Show Menu".to_string()];
+        assert_eq!(
+            choose_press_action(&qt_menu, None, Some("button")).unwrap(),
+            None
+        );
+        assert_eq!(
+            choose_press_action(&qt_menu, None, Some("menu")).unwrap(),
+            Some((0, "Show Menu".to_string()))
+        );
+        let both = vec!["showMenu".to_string(), "press".to_string()];
+        assert_eq!(
+            choose_press_action(&both, None, Some("menu item")).unwrap(),
+            Some((1, "press".to_string()))
+        );
     }
 
     #[test]

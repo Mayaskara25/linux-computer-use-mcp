@@ -250,7 +250,33 @@ fn is_mutating_tool(name: &str) -> bool {
 /// Wait after a `pointer:false` action before the next input: apps apply AT-SPI actions
 /// asynchronously, and back-to-back actions were dropped live (gnome-calculator: 60 ms apart lost
 /// presses, 600 ms apart never did) even though each `DoAction` reported success.
-const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 500;
+const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 400;
+
+/// Explain an (almost) empty accessibility tree, which otherwise leaves an agent stuck.
+fn sparse_tree_hint(
+    elements: usize,
+    visited: usize,
+    matched_app: bool,
+    has_screenshot: bool,
+) -> Option<String> {
+    if elements > 2 || visited >= 50 {
+        return None;
+    }
+    let what = if matched_app {
+        "this window exposes almost no accessibility tree"
+    } else {
+        "no accessibility tree matched this window"
+    };
+    let pixels = if has_screenshot {
+        "use the screenshot with desktop_zoom/desktop_ocr and coord_space:\"screenshot\""
+    } else {
+        "use include_screenshot:true with desktop_zoom/desktop_ocr (the window must be on a visible workspace)"
+    };
+    Some(format!(
+        "hint: {what}. Electron/Chromium apps (VS Code, Slack, chat apps): relaunch them with \
+         --force-renderer-accessibility. Apps without AT-SPI support (Zed, games, canvases): {pixels}"
+    ))
+}
 
 fn background_settle_ms(args: &Value) -> u64 {
     args.get("action_settle_ms")
@@ -869,6 +895,7 @@ impl SharedDaemon {
         path: &str,
         explicit_action: Option<&str>,
         allow_selection: bool,
+        allow_menu: bool,
     ) -> std::result::Result<Option<PressViaAtspi>, String> {
         #[cfg(test)]
         {
@@ -876,7 +903,7 @@ impl SharedDaemon {
             if let Some(fake) = guard.as_mut() {
                 let node = fake.nodes.get(path).cloned().unwrap_or_default();
                 if let Some((idx, chosen)) =
-                    crate::a11y::choose_press_action(&node.actions, explicit_action)?
+                    crate::a11y::choose_press_action(&node.actions, explicit_action, None)?
                 {
                     if node.action_succeeds {
                         fake.log.push(format!("action:{path}:{idx}:{chosen}"));
@@ -898,8 +925,14 @@ impl SharedDaemon {
 
         match self.ensure_a11y().await {
             Ok(a11y) => {
-                a11y.do_named_or_press_action(bus, path, explicit_action, allow_selection)
-                    .await
+                a11y.do_named_or_press_action(
+                    bus,
+                    path,
+                    explicit_action,
+                    allow_selection,
+                    allow_menu,
+                )
+                .await
             }
             Err(err) => {
                 if let Some(act) = explicit_action {
@@ -2469,6 +2502,14 @@ impl ClientSession {
             );
         }
         body.push_str("\n\n");
+        if let Some(hint) = sparse_tree_hint(
+            self.elements.len(),
+            snap.visited_nodes,
+            snap.matched_app.is_some(),
+            image_block.is_some(),
+        ) {
+            let _ = writeln!(body, "({hint})");
+        }
         if let Some(note) = view.scope_note {
             let _ = writeln!(body, "({note})");
         }
@@ -2782,7 +2823,13 @@ impl ClientSession {
             let allow_sel = is_selectable_item_role(&el.role);
             return match self
                 .daemon
-                .try_press_atspi(&el.bus, &el.path, explicit_action.as_deref(), allow_sel)
+                .try_press_atspi(
+                    &el.bus,
+                    &el.path,
+                    explicit_action.as_deref(),
+                    allow_sel,
+                    false,
+                )
                 .await
             {
                 Ok(Some(PressViaAtspi::Action(act))) => Ok(vec![json!({
@@ -2793,11 +2840,30 @@ impl ClientSession {
                     "type": "text",
                     "text": format!("Selected `{}` via AT-SPI Selection.SelectChild (pointer:false)", el.name)
                 })]),
-                Ok(None) => bail!(
-                    "pointer:false refused: `{}` ({}) has no usable AT-SPI action or Selection parent; no input was sent",
-                    el.name,
-                    el.role
-                ),
+                Ok(None) => {
+                    let actions = match self.daemon.ensure_a11y().await {
+                        Ok(a11y) => a11y.list_actions(&el.bus, &el.path).await,
+                        Err(_) => Vec::new(),
+                    };
+                    let names: Vec<&str> = actions
+                        .iter()
+                        .map(|a| a.trim())
+                        .filter(|a| !a.is_empty())
+                        .collect();
+                    let hint = if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (available actions: {}; pass one as `action` to use it — a menu opened this way by an XWayland app appears on the visible workspace)",
+                            names.join(", ")
+                        )
+                    };
+                    bail!(
+                        "pointer:false refused: `{}` ({}) has no usable AT-SPI action or Selection parent; no input was sent{hint}",
+                        el.name,
+                        el.role
+                    )
+                }
                 Err(msg) => bail!("pointer:false refused: {msg}"),
             };
         }
@@ -2829,7 +2895,13 @@ impl ClientSession {
                 let allow_sel = is_selectable_item_role(&el.role);
                 match self
                     .daemon
-                    .try_press_atspi(&el.bus, &el.path, explicit_action.as_deref(), allow_sel)
+                    .try_press_atspi(
+                        &el.bus,
+                        &el.path,
+                        explicit_action.as_deref(),
+                        allow_sel,
+                        true,
+                    )
                     .await
                 {
                     Ok(Some(PressViaAtspi::Action(act_name))) => {
@@ -2896,7 +2968,10 @@ impl ClientSession {
             );
         }
         let current = a11y.object_name(&popup.combo_bus, &popup.combo_path).await;
-        let how = match a11y.do_named_or_press_action(bus, path, None, true).await {
+        let how = match a11y
+            .do_named_or_press_action(bus, path, None, true, false)
+            .await
+        {
             Ok(Some(PressViaAtspi::Action(act))) => format!("AT-SPI action `{act}`"),
             Ok(Some(PressViaAtspi::Selection)) => "AT-SPI Selection.SelectChild".to_string(),
             _ => {
@@ -6034,6 +6109,22 @@ mod tests {
             Some(activity::Activity::Controlling)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_trees_get_a_hint_rich_ones_do_not() {
+        let h = sparse_tree_hint(1, 22, true, false).unwrap();
+        assert!(
+            h.contains("--force-renderer-accessibility") && h.contains("visible workspace"),
+            "{h}"
+        );
+        assert!(
+            sparse_tree_hint(0, 0, false, true)
+                .unwrap()
+                .contains("no accessibility tree matched")
+        );
+        assert!(sparse_tree_hint(3, 22, true, false).is_none());
+        assert!(sparse_tree_hint(1, 80, true, false).is_none());
     }
 
     #[tokio::test]

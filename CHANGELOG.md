@@ -31,12 +31,17 @@ Toward 0.3.0 (protocol v1 and background primitives). See `docs/PROTOCOL.md`.
   subtracts `action_settle_ms` from `settle_ms` so the waits do not stack.
 
 ### Fixed (review of protocol v1)
+- Round-4 design follow-ups: `desktop_press` (pointer input) uses Qt's "Show Menu" action on menu roles; Firefox's non-modal
+  chrome banners (e.g. "You're signed out") no longer scope snapshots as if modal; after
+  `desktop_type(replace: true, pointer: false)` the caret moves to the end so later typing appends (GTK3 reset
+  it to 0); snapshots of (almost) empty accessibility trees explain why and what to do instead (Electron
+  `--force-renderer-accessibility`, or screenshot + OCR).
 - Firefox windows on a hidden workspace: the page was missing from snapshots (only the toolbar was listed),
   because Gecko clears `SHOWING` on every tab while hidden. The active tab is now found by matching its
   document name to the window title, so background input works on hidden browser windows.
 - `pointer:false` name targets without `window` now search the session's snapshot window (they searched the
   focused window, so background input by name only worked with an explicit `window`).
-- `pointer:false` press, focus and type wait `action_settle_ms` (default 500) after acting: back-to-back
+- `pointer:false` press, focus and type wait `action_settle_ms` (default 400) after acting: back-to-back
   AT-SPI actions were silently dropped by apps (gnome-calculator) while each reported success.
 - `setup` accepts `--read-only` and `--allow-workspace <NAME>` (repeatable) and passes them to the installed
   daemon, so an always-on daemon can be restricted from the start.
