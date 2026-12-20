@@ -1373,6 +1373,75 @@ struct CanvasItemEntry {
 
 type OutputPlacement = (wl_output::WlOutput, (i32, i32), (i32, i32));
 
+/// How often the cursor position is read while canvas items are on screen (hover fade).
+const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Opacity of a canvas item while the pointer is over it (and not on one of its buttons), so the
+/// user can see and click what is underneath.
+const HOVER_FADE: f32 = 0.2;
+
+/// Logical screen rectangle `(x, y, w, h)` of a layer surface of `size` on an output at `out`
+/// (`(x, y, w, h)`), from its anchor and margins (`top, right, bottom, left`).
+fn layer_surface_rect(
+    out: (i32, i32, i32, i32),
+    anchor: Anchor,
+    margins: (i32, i32, i32, i32),
+    size: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (ox, oy, ow, oh) = out;
+    let (mt, mr, mb, ml) = margins;
+    let (w, h) = size;
+    let x = if anchor.contains(Anchor::LEFT) {
+        ox + ml
+    } else if anchor.contains(Anchor::RIGHT) {
+        ox + ow - mr - w
+    } else {
+        ox + (ow - w) / 2
+    };
+    let y = if anchor.contains(Anchor::TOP) {
+        oy + mt
+    } else if anchor.contains(Anchor::BOTTOM) {
+        oy + oh - mb - h
+    } else {
+        oy + (oh - h) / 2
+    };
+    (x, y, w, h)
+}
+
+/// Scale a premultiplied ARGB8888 buffer's opacity by `f` (all four channels, since premultiplied).
+fn fade_premultiplied(buf: &mut [u8], f: f32) {
+    let f = f.clamp(0.0, 1.0);
+    for b in buf.iter_mut() {
+        *b = (f32::from(*b) * f).round() as u8;
+    }
+}
+
+/// Hyprland's IPC socket, for the cursor position (`None` elsewhere: no hover fade there).
+fn hypr_ipc_socket() -> Option<PathBuf> {
+    let rt = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    if sig.is_empty() || sig.contains('/') || sig.contains("..") {
+        return None;
+    }
+    let p = PathBuf::from(rt)
+        .join("hypr")
+        .join(sig)
+        .join(".socket.sock");
+    p.exists().then_some(p)
+}
+
+/// Read the global cursor position from Hyprland (`cursorpos` answers `"x, y"`).
+fn hypr_cursor_pos(socket: &Path) -> Option<(i32, i32)> {
+    let mut s = StdUnixStream::connect(socket).ok()?;
+    let t = Some(Duration::from_millis(60));
+    s.set_read_timeout(t).ok()?;
+    s.set_write_timeout(t).ok()?;
+    s.write_all(b"cursorpos").ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let (x, y) = out.trim().split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
 /// Which canvas items to put on screen. None while a screen-request prompt card is showing: canvas
 /// surfaces share its layer and stack above it, so an agent could otherwise cover the card's reason
 /// and steps with its own text while the user's click still lands on the real Allow button. Items
@@ -1454,6 +1523,10 @@ struct Overlay {
     canvas_coalescer: CanvasRedrawCoalescer,
     canvas_hovered: Option<(wl_surface::WlSurface, CanvasButton)>,
     canvas_pressed: Option<(wl_surface::WlSurface, CanvasButton)>,
+    /// Canvas items drawn faded because the pointer is over them (Hyprland only).
+    canvas_faded: HashSet<CanvasItemKey>,
+    last_hover_poll: Instant,
+    hypr_socket: Option<PathBuf>,
     pending_canvas_events: Vec<(u64, CanvasEvent)>,
 }
 
@@ -1501,6 +1574,9 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         canvas_coalescer: CanvasRedrawCoalescer::new(CANVAS_FRAME_INTERVAL),
         canvas_hovered: None,
         canvas_pressed: None,
+        canvas_faded: HashSet::new(),
+        last_hover_poll: Instant::now(),
+        hypr_socket: hypr_ipc_socket(),
         pending_canvas_events: Vec::new(),
     };
 
@@ -1556,6 +1632,9 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         } else {
             FALLBACK_POLL_INTERVAL
         };
+        if !state.canvas_surfaces.is_empty() && state.hypr_socket.is_some() {
+            timeout = timeout.min(HOVER_POLL_INTERVAL);
+        }
         if let Some(canvas_wait) = state.canvas_coalescer.time_until_due(Instant::now()) {
             timeout = timeout.min(canvas_wait.max(Duration::from_millis(1)));
         }
@@ -1764,6 +1843,7 @@ impl Overlay {
     }
 
     fn tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        self.update_hover_fade(now);
         if self.is_pulsing() {
             let amber = pulse_amber(now.duration_since(self.pulse_origin).as_secs_f32());
             let had_configured = self.has_configured_surface();
@@ -2140,6 +2220,62 @@ impl Overlay {
         }
     }
 
+    /// Fade canvas items under the pointer (unless it is on one of their buttons); redraw the
+    /// ones whose state changed. Polls the cursor only while canvas items are on screen.
+    fn update_hover_fade(&mut self, now: Instant) {
+        if self.canvas_surfaces.is_empty() {
+            self.canvas_faded.clear();
+            return;
+        }
+        let Some(sock) = self.hypr_socket.clone() else {
+            return;
+        };
+        if now.duration_since(self.last_hover_poll) < HOVER_POLL_INTERVAL {
+            return;
+        }
+        self.last_hover_poll = now;
+        let Some((cx, cy)) = hypr_cursor_pos(&sock) else {
+            return;
+        };
+        let mut faded = HashSet::new();
+        for surf in &self.canvas_surfaces {
+            let Some((w, h)) = surf.size else { continue };
+            let Some(info) = self.output_state.info(&surf.output) else {
+                continue;
+            };
+            let (Some((ox, oy)), Some((ow, oh))) = (info.logical_position, info.logical_size)
+            else {
+                continue;
+            };
+            let (x, y, w, h) = layer_surface_rect(
+                (ox, oy, ow, oh),
+                surf.anchor,
+                surf.margins,
+                (w as i32, h as i32),
+            );
+            let on_button = self
+                .canvas_hovered
+                .as_ref()
+                .is_some_and(|(s, _)| s == surf.layer.wl_surface());
+            if !on_button && cx >= x && cx < x + w && cy >= y && cy < y + h {
+                faded.insert(surf.key.clone());
+            }
+        }
+        if faded == self.canvas_faded {
+            return;
+        }
+        let changed: Vec<CanvasItemKey> = faded
+            .symmetric_difference(&self.canvas_faded)
+            .cloned()
+            .collect();
+        self.canvas_faded = faded;
+        for i in 0..self.canvas_surfaces.len() {
+            if changed.contains(&self.canvas_surfaces[i].key) {
+                self.draw_canvas_surface(i);
+            }
+        }
+    }
+
     fn draw_canvas_surface(&mut self, s_idx: usize) {
         let Some(surf) = self.canvas_surfaces.get(s_idx) else {
             return;
@@ -2188,6 +2324,9 @@ impl Overlay {
             CanvasItemKind::Draw(d) => {
                 self.renderer.render_draw(canvas, &layout, scale, d);
             }
+        }
+        if hovered.is_none() && self.canvas_faded.contains(&key) {
+            fade_premultiplied(canvas, HOVER_FADE);
         }
         let surf = &self.canvas_surfaces[s_idx];
         let wl = surf.layer.wl_surface();
@@ -3330,6 +3469,43 @@ mod tests {
         drop(first);
         assert!(!overlay_running(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn layer_surface_rect_follows_anchor_and_margins() {
+        let out = (1920, 0, 1920, 1080); // second monitor
+        // Bottom-right bubble, 24 px margins.
+        assert_eq!(
+            layer_surface_rect(
+                out,
+                Anchor::BOTTOM | Anchor::RIGHT,
+                (0, 24, 24, 0),
+                (300, 120)
+            ),
+            (1920 + 1920 - 24 - 300, 1080 - 24 - 120, 300, 120)
+        );
+        // Top-left placed card.
+        assert_eq!(
+            layer_surface_rect(
+                out,
+                Anchor::TOP | Anchor::LEFT,
+                (200, 0, 0, 300),
+                (400, 100)
+            ),
+            (1920 + 300, 200, 400, 100)
+        );
+        // No horizontal anchor: centred.
+        assert_eq!(
+            layer_surface_rect(out, Anchor::TOP, (52, 0, 0, 0), (600, 200)),
+            (1920 + 660, 52, 600, 200)
+        );
+    }
+
+    #[test]
+    fn fade_scales_every_premultiplied_channel() {
+        let mut px = [255u8, 200, 100, 0];
+        fade_premultiplied(&mut px, HOVER_FADE);
+        assert_eq!(px, [51, 40, 20, 0]);
     }
 
     #[test]

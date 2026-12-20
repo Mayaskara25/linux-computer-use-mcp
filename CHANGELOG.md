@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Canvas hover fade:** a canvas item fades to 20% while the pointer is over it (not on its buttons), so
+  the user can see and click what is underneath (Hyprland: the overlay reads the cursor position while
+  items are on screen).
 - **Companion canvas text, image, and vector annotations (`overlay_text`, `overlay_image`, `overlay_draw`):**
   extends the companion canvas over `overlay.sock` with floating markdown text cards (`# heading`,
   `**bold**`, `*italic*`, `` `code` ``, bullets, `near_id` + `side`, `pinned` or timed, `[×]` dismiss),
