@@ -27,6 +27,8 @@ All notable changes to this project are documented here. The format follows
 - Status messages (`role="status"`, AT-SPI role 54 `status bar`, missing from the role table) are listed
   with their text, e.g. a form's "Account created... Confirmation code" line.
 - Name targets match the full name, not the 40-character display cut ("Confirmation code" was cut off).
+- **Role table complete:** all 130 AT-SPI roles are named (58 were). An unnamed role id dropped its elements
+  from cache walks in every app: list boxes, notifications, info bars, terminals, tool bars, logs, forms...
 - **Name targets search the snapshot's window** in auto and background mode (only `pointer: true` searches the
   focused window). They searched the focused window before, so with a terminal focused, `target: {name:
   "Bookmarks"}` found nothing in the snapshotted Firefox. A dialog the same app opened and focused is searched
