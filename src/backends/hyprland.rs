@@ -670,6 +670,11 @@ fn parse_hypr_socket2_line(line: &str) -> Option<HyprSocket2Event> {
 }
 
 async fn seed_hypr_cache(backend: &HyprlandBackend, cache: &mut HashMap<String, CachedWindow>) {
+    // Without the IPC socket `list_windows` would spawn `hyprctl` (seconds under load); the event
+    // stream still fills the cache from `openwindow` lines.
+    if backend.socket_path.is_none() {
+        return;
+    }
     if let Ok(windows) = backend.list_windows().await {
         for w in windows {
             cache.insert(
