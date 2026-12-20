@@ -49,6 +49,16 @@ pub struct UiElement {
     /// it through AT-SPI; its rect is not a click target.
     #[serde(skip)]
     pub offscreen: bool,
+    /// The untruncated name when `name` was cut for display: name targets match against it.
+    #[serde(skip)]
+    pub full_name: Option<String>,
+}
+
+impl UiElement {
+    /// The name name-targets match: untruncated when available.
+    pub fn match_name(&self) -> &str {
+        self.full_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 const EMPTY_NOTE: &str =
@@ -73,7 +83,7 @@ pub fn role_abbrev(role: &str) -> &str {
         "spin button" => "spin",
         "slider" => "sld",
         "switch" => "sw",
-        "text" | "label" | "static" | "section" | "caption" => "txt",
+        "text" | "label" | "static" | "section" | "caption" | "status bar" => "txt",
         "paragraph" => "p",
         "heading" => "h",
         "table row" => "row",
@@ -400,7 +410,14 @@ fn keeps_unnamed(role: &str) -> bool {
 pub fn is_text_role(role: &str) -> bool {
     matches!(
         role,
-        "text" | "heading" | "label" | "static" | "paragraph" | "section" | "caption"
+        "text"
+            | "heading"
+            | "label"
+            | "static"
+            | "paragraph"
+            | "section"
+            | "caption"
+            | "status bar"
     )
 }
 
@@ -756,7 +773,7 @@ impl ElementMap {
             .iter()
             .filter(|e| modal.is_none() || e.modal == modal)
             .filter(|e| role.as_deref().is_none_or(|r| role_matches(&e.role, r)))
-            .filter(|e| name_matches(&e.name, &name, q.exact))
+            .filter(|e| name_matches(e.match_name(), &name, q.exact))
             .collect();
         if role.is_none() && hits.iter().any(|e| !is_text_role(&e.role)) {
             hits.retain(|e| !is_text_role(&e.role));

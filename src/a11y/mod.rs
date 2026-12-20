@@ -2861,6 +2861,8 @@ fn build_ui_element(
         path: path.to_string(),
         role: role.to_string(),
         name: truncate_clean(name, MAX_NAME_CHARS),
+        full_name: (name.chars().count() > MAX_NAME_CHARS)
+            .then(|| name.split_whitespace().collect::<Vec<_>>().join(" ")),
         rect,
         depth,
         focused: has_state(states, STATE_FOCUSED),
@@ -2877,6 +2879,38 @@ fn build_ui_element(
         parent,
         modal,
         offscreen: false,
+    }
+}
+
+#[cfg(test)]
+mod full_name_tests {
+    use super::*;
+
+    #[test]
+    fn long_names_stay_matchable_beyond_the_display_cut() {
+        let long = "Account created for Priya Raman. Confirmation code: K7Q-410";
+        let el = build_ui_element(
+            0,
+            &Arc::from(":1.1"),
+            "/p",
+            "status bar",
+            long,
+            &[],
+            Rect::new(0, 0, 10, 10),
+            1,
+            None,
+            None,
+            None,
+        );
+        assert!(el.name.chars().count() <= MAX_NAME_CHARS + 1);
+        assert!(el.match_name().contains("Confirmation code: K7Q-410"));
+        let map = ElementMap::from_elements(vec![el]);
+        let q = element_map::NameQuery {
+            name: "confirmation code".into(),
+            role: None,
+            exact: false,
+        };
+        assert_eq!(map.find(&q).len(), 1);
     }
 }
 
@@ -3080,6 +3114,7 @@ fn role_name_from_id(id: u32) -> Cow<'static, str> {
         49 => "scroll pane",
         51 => "slider",
         52 => "spin button",
+        54 => "status bar",
         55 => "table",
         56 => "table cell",
         57 => "table column header",
@@ -3440,6 +3475,7 @@ fn is_potentially_actionable_role(role: &str) -> bool {
             | "row header"
             | "text"
             | "heading"
+            | "status bar"
             | "table row"
             | "table cell"
             | "label"
@@ -3481,7 +3517,7 @@ fn is_actionable_role(role: &str, name: &str) -> bool {
 fn reads_text_as_name(role: &str) -> bool {
     matches!(
         role,
-        "label" | "static" | "paragraph" | "caption" | "heading" | "text"
+        "label" | "static" | "paragraph" | "caption" | "heading" | "text" | "status bar"
     )
 }
 
@@ -3965,6 +4001,7 @@ mod tests {
         assert_eq!(role_name_from_id(65), "tree");
         assert_eq!(role_name_from_id(68), "viewport");
         assert_eq!(role_name_from_id(41), "popup menu");
+        assert_eq!(role_name_from_id(54), "status bar");
         assert_eq!(role_name_from_id(9999), "role#9999");
 
         // Known roles return Cow::Borrowed without allocation.
@@ -4003,6 +4040,8 @@ mod tests {
         assert!(!is_actionable_role("paragraph", ""));
         assert!(!is_actionable_role("section", ""));
         assert!(reads_text_as_name("paragraph") && !reads_text_as_name("section"));
+        // `role="status"` messages ("Account created...") live in a status bar's Text.
+        assert!(reads_text_as_name("status bar"));
         assert!(uses_description_fallback("push button"));
         assert!(uses_description_fallback("push button menu"));
         assert!(uses_description_fallback("link"));

@@ -102,7 +102,7 @@ fn order_by_near<'a>(
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            e.name.to_lowercase().contains(&want) && !hits.iter().any(|h| h.id == e.id)
+            e.match_name().to_lowercase().contains(&want) && !hits.iter().any(|h| h.id == e.id)
         })
         .collect();
     if anchors.is_empty() {
