@@ -182,6 +182,10 @@ enum Commands {
         /// hard max 30000).
         #[arg(long, default_value_t = 10_000, value_name = "MS")]
         lease_max_ms: u64,
+
+        /// Disable learned per-app measurement profiles (also: LINUX_DESKTOP_MCP_NO_PROFILES=1).
+        #[arg(long)]
+        no_profiles: bool,
     },
 
     /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
@@ -479,6 +483,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             allow_workspace,
             vision_only,
             lease_max_ms,
+            no_profiles,
         } => {
             if lease_max_ms == 0
                 || lease_max_ms > linux_desktop_mcp::mcp::screen_request::HARD_LEASE_MAX_MS
@@ -490,6 +495,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             let mut server = McpServer::new(read_only)?;
             server.set_lease_max_ms(lease_max_ms);
+            if no_profiles || std::env::var("LINUX_DESKTOP_MCP_NO_PROFILES").as_deref() == Ok("1") {
+                server.set_profiles_enabled(false);
+            }
             let (ws_explicit, raw_allowed) = if !allow_workspace.is_empty() {
                 (true, allow_workspace)
             } else if let Ok(env_val) = std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES") {

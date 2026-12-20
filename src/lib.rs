@@ -5,6 +5,7 @@ pub mod doctor;
 pub mod input;
 pub mod mcp;
 pub mod overlay;
+pub mod profiles;
 pub mod session_lock;
 pub mod setup;
 pub mod types;
