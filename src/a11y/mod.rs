@@ -366,8 +366,14 @@ pub fn choose_press_action(
                 "AT-SPI action `{want}` not found (element exposes no AT-SPI actions)"
             ));
         }
+        let hint = if role.is_some_and(|r| r.eq_ignore_ascii_case("combo box")) {
+            "; to pick a dropdown option, desktop_type the option's name with this dropdown's \
+             element_id (works in the background, no focus needed)"
+        } else {
+            ""
+        };
         return Err(format!(
-            "AT-SPI action `{want}` not found (available actions: {})",
+            "AT-SPI action `{want}` not found (available actions: {}){hint}",
             non_empty.join(", ")
         ));
     }
@@ -2051,8 +2057,9 @@ impl A11yClient {
             actions = self.list_actions(bus, path).await;
         }
         // "Show Menu" only for pointer presses: XWayland apps open the popup on the visible
-        // workspace, which a background (`pointer:false`) press must not do.
-        let role = if allow_menu && explicit_action.is_none() {
+        // workspace, which a background (`pointer:false`) press must not do. With an explicit
+        // action the role only shapes the error hint (dropdowns).
+        let role = if allow_menu || explicit_action.is_some() {
             get_role_name(&self.conn, bus, path).await
         } else {
             None
@@ -5272,6 +5279,11 @@ mod tests {
             err.contains("expand") && err.contains("showMenu, Toggle, Click"),
             "{err}"
         );
+
+        // An explicit miss on a dropdown says how to pick an option in the background.
+        let err =
+            choose_press_action(&["click".into()], Some("select"), Some("combo box")).unwrap_err();
+        assert!(err.contains("desktop_type the option's name"), "{err}");
 
         // Empty actions: explicit fails, default returns Ok(None) so SelectChild / pointer can run.
         let empty: Vec<String> = Vec::new();

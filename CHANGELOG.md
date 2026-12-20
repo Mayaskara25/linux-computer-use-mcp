@@ -58,6 +58,14 @@ All notable changes to this project are documented here. The format follows
   falling back to it, and batch steps) still shows the orange border; reading a visible window stays blue.
   `status` / `--waybar` report `background`.
 
+### Fixed
+- **Profiles for runtime classes:** windows whose class names a runtime rather than an app (`python3`,
+  `java`, `electron`, `wine`, …) get no learned profile, so one PyQt or Swing app's measurements are
+  not applied to every other app on that runtime.
+- **Dropdown hints:** pressing a dropdown with an action it lacks (e.g. `action: "select"`) now says to
+  `desktop_type` the option's name into it, and both dropdown hints say this works in the background
+  (a 0.4 benchmark run gave up thinking it needed focus).
+
 ## [0.3.2] - 2026-12-20
 
 ### Added

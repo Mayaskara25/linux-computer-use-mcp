@@ -129,7 +129,31 @@ fn normalize_class(class: &str) -> Option<String> {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .take(96)
         .collect();
-    (!clean.is_empty()).then_some(clean)
+    (!clean.is_empty() && !is_generic_runtime_class(&clean)).then_some(clean)
+}
+
+/// Window classes that name a language runtime or wrapper rather than an app (a PyQt or Tk app
+/// reports `python3`, a Swing app `java`): every app on that runtime would share one profile and
+/// inherit another app's measurements, so these get no profile.
+fn is_generic_runtime_class(clean: &str) -> bool {
+    let base = clean.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(
+        base,
+        "python"
+            | "java"
+            | "sun-awt-x11-xframe"
+            | "electron"
+            | "node"
+            | "nodejs"
+            | "wine"
+            | "wine64"
+            | "mono"
+            | "perl"
+            | "ruby"
+            | "gjs"
+            | "tclsh"
+            | "wish"
+    )
 }
 
 /// 16-hex-char (64-bit) prefix of `SHA-256(salt || 0x00 || domain)`.
@@ -647,6 +671,30 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("profiles.json");
         (dir, path)
+    }
+
+    #[test]
+    fn generic_runtime_classes_get_no_profile() {
+        let store = ProfileStore::disabled();
+        store.set_enabled(true);
+        for class in [
+            "python3",
+            "Python3.12",
+            "python",
+            "java",
+            "electron",
+            "wine64",
+        ] {
+            assert_eq!(store.key_for(class, None), None, "{class}");
+        }
+        assert_eq!(
+            store.key_for("gtk3_app.py", None).as_deref(),
+            Some("gtk3_app.py")
+        );
+        assert_eq!(
+            store.key_for("org.gnome.Calculator", None).as_deref(),
+            Some("org.gnome.calculator")
+        );
     }
 
     #[test]

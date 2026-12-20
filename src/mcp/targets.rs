@@ -570,7 +570,7 @@ impl ClientSession {
         if hits == 0 && !dropdowns.is_empty() {
             let _ = write!(
                 msg,
-                "; options of a closed dropdown are not listed: to pick one, desktop_type its name into the dropdown ({})",
+                "; options of a closed dropdown are not listed: to pick one, desktop_type its name into the dropdown ({}); this works in the background, no focus needed",
                 dropdowns.join(", ")
             );
         }
