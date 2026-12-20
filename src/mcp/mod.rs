@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod events;
 mod journal;
 pub mod screen_request;
@@ -1201,6 +1202,8 @@ pub struct SharedDaemon {
     pub(crate) screen_requests: screen_request::ScreenRequestManager,
     /// Per-daemon event subscription broker (`desktop/subscribe`, `notifications/desktop/event`).
     pub(crate) events: events::EventBroker,
+    /// Per-daemon companion canvas coordinator (`overlay_*` tools over `overlay.sock`).
+    pub(crate) canvas: canvas::CanvasManager,
     /// Learned per-app measurement profiles (`~/.local/state/linux-desktop-mcp/profiles.json`).
     pub(crate) profiles: ProfileStore,
     /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
@@ -1299,6 +1302,7 @@ impl SharedDaemon {
             vision_only: std::sync::atomic::AtomicBool::new(false),
             screen_requests: screen_request::ScreenRequestManager::new(),
             events: events::EventBroker::new(),
+            canvas: canvas::CanvasManager::new(),
             profiles,
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             next_session_id: AtomicU64::new(1),
@@ -1492,6 +1496,7 @@ impl SharedDaemon {
 
     /// Remove this process's activity state file and approval socket (clean shutdown).
     pub fn shutdown(&self) {
+        self.canvas.shutdown();
         self.events.shutdown();
         self.screen_requests.shutdown(self.activity.dir());
         self.activity.shutdown();
@@ -1919,6 +1924,9 @@ pub struct ClientSession {
 impl Drop for ClientSession {
     fn drop(&mut self) {
         if !self.in_screen_lease {
+            self.daemon
+                .canvas
+                .clear_session_on_disconnect(self.session_id);
             self.daemon.events.unregister_session(self.session_id);
             self.daemon
                 .screen_requests
@@ -2147,9 +2155,10 @@ impl ClientSession {
                         self.client_name = clean;
                     }
                 }
-                let (bg_input, cursor_query) = tokio::join!(
+                let (bg_input, cursor_query, overlay_canvas) = tokio::join!(
                     self.daemon.a11y_available(),
                     self.daemon.cursor_query_available(),
+                    self.daemon.canvas.ensure_connected(&self.daemon),
                 );
                 let event_settle = bg_input && !self.daemon.vision_only();
                 let allowed = self.daemon.allowed_workspaces();
@@ -2167,7 +2176,7 @@ impl ClientSession {
                                 "virtualScreen": false,
                                 "backgroundInput": bg_input,
                                 "cursorQuery": cursor_query,
-                                "overlayCanvas": false,
+                                "overlayCanvas": overlay_canvas,
                                 "events": true,
                                 "eventSettle": event_settle,
                                 "launch": false
@@ -3062,6 +3071,11 @@ impl ClientSession {
                 self.tool_request_screen(args, prefetched_windows.as_deref())
                     .await
             }
+            "overlay_bubble" => self.tool_overlay_bubble(args).await,
+            "overlay_text" => self.tool_overlay_text(args).await,
+            "overlay_image" => self.tool_overlay_image(args).await,
+            "overlay_draw" => self.tool_overlay_draw(args).await,
+            "overlay_clear" => self.tool_overlay_clear(args).await,
             "desktop_focus" => {
                 let input = input.expect("input_lock acquired for desktop_focus");
                 self.tool_focus(args, prefetched_windows.as_deref(), input)
@@ -3671,6 +3685,652 @@ impl ClientSession {
         bail!(
             "The window you last acted on is gone and {now} has focus. No keys were sent; repeat the call to send them to {now}"
         )
+    }
+
+    /// Enforce §3.1 canvas guards (locked screen refuses and hides items; read-only, panic stop,
+    /// and workspace guard do not block `overlay_*`), then verify a renderer is connected.
+    async fn check_canvas_ready(&self) -> Result<bool> {
+        if let Err(err) = self.daemon.lock_guard().check_unlocked().await {
+            self.daemon.canvas.sync_lock_state(&self.daemon, true);
+            return Err(err);
+        }
+        self.daemon.canvas.sync_lock_state(&self.daemon, false);
+        Ok(self.daemon.canvas.ensure_connected(&self.daemon).await)
+    }
+
+    fn parse_bubble_anchor(&self, args: &Value) -> Result<crate::overlay::protocol::CanvasAnchor> {
+        use crate::overlay::protocol::{AnchorSide, CanvasAnchor};
+        match args.get("anchor") {
+            None | Some(Value::Null) => Ok(CanvasAnchor::Corner),
+            Some(Value::String(s)) if s == "corner" => Ok(CanvasAnchor::Corner),
+            Some(Value::String(el_id)) => {
+                if self.daemon.vision_only() {
+                    bail!(
+                        "vision-only mode: `anchor` element_id is not available (use \"corner\" or {{\"x\", \"y\"}})"
+                    );
+                }
+                let Some(el) = self.elements.get(el_id) else {
+                    bail!("Unknown element: `{el_id}` is unknown or stale in this session");
+                };
+                if !self.shown_ids.contains(el_id) {
+                    bail!(
+                        "`{el_id}` was never shown to you in this session. Use an ID from a snapshot, \"corner\", or {{\"x\", \"y\"}}"
+                    );
+                }
+                Ok(CanvasAnchor::NearRect {
+                    x: el.rect.x,
+                    y: el.rect.y,
+                    width: el.rect.width,
+                    height: el.rect.height,
+                    side: AnchorSide::Below,
+                })
+            }
+            Some(Value::Object(obj)) => {
+                let x = obj
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("`anchor.x` must be an integer"))?;
+                let y = obj
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("`anchor.y` must be an integer"))?;
+                let (sx, sy) = (
+                    i32::try_from(x).context("`anchor.x` out of range")?,
+                    i32::try_from(y).context("`anchor.y` out of range")?,
+                );
+                Ok(CanvasAnchor::Point { x: sx, y: sy })
+            }
+            Some(_) => {
+                bail!("`anchor` must be \"corner\", an element_id string, or {{\"x\", \"y\"}}")
+            }
+        }
+    }
+
+    /// `overlay_bubble`: show or stream an on-screen companion bubble with optional choices & `[Stop]`.
+    async fn tool_overlay_bubble(&mut self, args: &Value) -> Result<Vec<Value>> {
+        use crate::overlay::protocol::{BubbleSpec, BubbleStatus, CanvasItemKind};
+
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+
+        let raw_text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `text`"))?;
+        let text = canvas::validate_text(raw_text)?;
+        let explicit_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let streaming = match args.get("streaming") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`streaming` must be a boolean"),
+        };
+        let status = match args.get("status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(match s.as_str() {
+                "thinking" => BubbleStatus::Thinking,
+                "speaking" => BubbleStatus::Speaking,
+                "acting" => BubbleStatus::Acting,
+                "asking" => BubbleStatus::Asking,
+                other => bail!(
+                    "Invalid `status` `{other}`: expected thinking, speaking, acting, or asking"
+                ),
+            }),
+            Some(_) => bail!("`status` must be a string"),
+        };
+        let anchor = self.parse_bubble_anchor(args)?;
+        let choices = canvas::parse_choices(args)?;
+        let show_stop = match args.get("show_stop") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`show_stop` must be a boolean"),
+        };
+        let wait = match args.get("wait") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`wait` must be a boolean"),
+        };
+        let timeout_ms = canvas::parse_timeout_ms(args)?;
+        let default_ttl = if wait {
+            timeout_ms
+        } else {
+            canvas::DEFAULT_TTL_MS
+        };
+        let ttl_ms = canvas::parse_ttl_ms(args, default_ttl)?;
+
+        let spec = CanvasItemKind::Bubble(BubbleSpec {
+            text,
+            streaming,
+            status,
+            anchor,
+            choices,
+            show_stop,
+        });
+        let (id, rx) = self.daemon.canvas.upsert(
+            &self.daemon,
+            self.session_id,
+            explicit_id,
+            "b",
+            spec,
+            Some(ttl_ms),
+            wait,
+        )?;
+
+        let out = if wait {
+            let rx = rx.expect("wait=true produces receiver");
+            self.daemon
+                .canvas
+                .wait_for_choice(&self.daemon, self.session_id, &id, rx, timeout_ms)
+                .await
+        } else {
+            json!({
+                "supported": true,
+                "id": id,
+                "ttl_ms": ttl_ms
+            })
+        };
+        Ok(vec![json!({ "type": "text", "text": out.to_string() })])
+    }
+
+    /// `overlay_clear`: remove one of this session's canvas items by `id`, or all of them if omitted.
+    async fn tool_overlay_clear(&mut self, args: &Value) -> Result<Vec<Value>> {
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+        let id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let cleared = self
+            .daemon
+            .canvas
+            .clear(&self.daemon, self.session_id, id)?;
+        Ok(vec![json!({
+            "type": "text",
+            "text": json!({ "supported": true, "cleared": cleared }).to_string()
+        })])
+    }
+
+    fn resolve_canvas_point(&self, args: &Value, x_key: &str, y_key: &str) -> Result<(i32, i32)> {
+        let x = args
+            .get(x_key)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing integer `{x_key}`"))?;
+        let y = args
+            .get(y_key)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow!("Missing integer `{y_key}`"))?;
+        match args.get("coord_space").and_then(Value::as_str) {
+            None | Some("screen") => Ok((
+                i32::try_from(x).context("coordinate out of range")?,
+                i32::try_from(y).context("coordinate out of range")?,
+            )),
+            Some("screenshot") => {
+                let shot = self.last_shot.ok_or_else(|| {
+                    anyhow!(
+                        "coord_space=\"screenshot\" requires a prior screenshot in this session"
+                    )
+                })?;
+                shot.to_screen_checked(x, y)
+            }
+            Some(other) => {
+                bail!("Invalid `coord_space` `{other}`: expected \"screen\" or \"screenshot\"")
+            }
+        }
+    }
+
+    fn canvas_rect_for_near_id(&self, near_id: &str) -> Result<Rect> {
+        use crate::overlay::protocol::{CanvasAnchor, CanvasItemKind, DrawShape};
+        if let Some(owned) = self.daemon.canvas.get_owned_spec(self.session_id, near_id) {
+            let rect = match owned.kind {
+                CanvasItemKind::Bubble(b) => match b.anchor {
+                    CanvasAnchor::Point { x, y } => Rect::new(x, y, 360, 120),
+                    CanvasAnchor::NearRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => Rect::new(x, y, width, height),
+                    CanvasAnchor::Corner => Rect::new(1500, 900, 360, 120),
+                },
+                CanvasItemKind::Text(t) => match t.anchor {
+                    CanvasAnchor::Point { x, y } => Rect::new(x, y, t.max_width, 120),
+                    CanvasAnchor::NearRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        ..
+                    } => Rect::new(x, y, width, height),
+                    CanvasAnchor::Corner => Rect::new(1500, 900, t.max_width, 120),
+                },
+                CanvasItemKind::Image(img) => {
+                    Rect::new(img.x, img.y, img.image_width + 24, img.image_height + 56)
+                }
+                CanvasItemKind::Draw(d) => match d.shape {
+                    DrawShape::Point { x, y } => Rect::new(x - 12, y - 12, 24, 24),
+                    DrawShape::Box {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => Rect::new(x, y, width, height),
+                    DrawShape::Circle { x, y, radius } => {
+                        let r = radius as i32;
+                        Rect::new(x - r, y - r, radius * 2, radius * 2)
+                    }
+                    DrawShape::Arrow { x1, y1, x2, y2 } => {
+                        let min_x = x1.min(x2);
+                        let min_y = y1.min(y2);
+                        Rect::new(
+                            min_x,
+                            min_y,
+                            (x1.max(x2) - min_x).max(1) as u32,
+                            (y1.max(y2) - min_y).max(1) as u32,
+                        )
+                    }
+                },
+            };
+            return Ok(rect);
+        }
+        if self.daemon.vision_only() {
+            bail!(
+                "vision-only mode: `near_id` element lookup is not available (pass x/y coordinates or an existing canvas id)"
+            );
+        }
+        let Some(el) = self.elements.get(near_id) else {
+            bail!("Unknown element: `{near_id}` is unknown or stale in this session");
+        };
+        if !self.shown_ids.contains(near_id) {
+            bail!("`{near_id}` was never shown to you in this session");
+        }
+        Ok(el.rect)
+    }
+
+    /// `overlay_text`: show a floating markdown text card on screen (pinned or timed).
+    async fn tool_overlay_text(&mut self, args: &Value) -> Result<Vec<Value>> {
+        use crate::overlay::protocol::{AnchorSide, CanvasAnchor, CanvasItemKind, TextSpec};
+
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+
+        let raw_text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `text`"))?;
+        let text = canvas::validate_text(raw_text)?;
+        let explicit_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let side = match args.get("side") {
+            None | Some(Value::Null) => AnchorSide::Below,
+            Some(Value::String(s)) => match s.as_str() {
+                "above" => AnchorSide::Above,
+                "below" => AnchorSide::Below,
+                "left" => AnchorSide::Left,
+                "right" => AnchorSide::Right,
+                other => bail!("Invalid `side` `{other}`: expected above, below, left, or right"),
+            },
+            Some(_) => bail!("`side` must be a string"),
+        };
+        let anchor = if let Some(near_id) = args
+            .get("near_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let r = self.canvas_rect_for_near_id(near_id)?;
+            CanvasAnchor::NearRect {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+                side,
+            }
+        } else if args.get("x").is_some_and(|v| !v.is_null())
+            || args.get("y").is_some_and(|v| !v.is_null())
+        {
+            let (x, y) = self.resolve_canvas_point(args, "x", "y")?;
+            CanvasAnchor::Point { x, y }
+        } else {
+            CanvasAnchor::Corner
+        };
+
+        let max_width = match args.get("max_width") {
+            None | Some(Value::Null) => 360,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("`max_width` must be an integer"))?;
+                if n <= 0 {
+                    bail!("`max_width` must be positive");
+                }
+                (n as u32).clamp(160, 800)
+            }
+        };
+        let pinned = match args.get("pinned") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`pinned` must be a boolean"),
+        };
+        let ttl_ms = if pinned {
+            None
+        } else {
+            Some(canvas::parse_ttl_ms(args, canvas::DEFAULT_TTL_MS)?)
+        };
+
+        let spec = CanvasItemKind::Text(TextSpec {
+            text,
+            anchor,
+            max_width,
+            pinned,
+        });
+        let (id, _) = self.daemon.canvas.upsert(
+            &self.daemon,
+            self.session_id,
+            explicit_id,
+            "t",
+            spec,
+            ttl_ms,
+            false,
+        )?;
+        let out = json!({
+            "supported": true,
+            "id": id,
+            "pinned": pinned,
+            "ttl_ms": ttl_ms
+        });
+        Ok(vec![json!({ "type": "text", "text": out.to_string() })])
+    }
+
+    /// `overlay_image`: display a validated local PNG/JPEG regular file (≤20 MiB) on screen.
+    /// Image bytes are sent only over `overlay.sock` and never returned to the MCP client.
+    async fn tool_overlay_image(&mut self, args: &Value) -> Result<Vec<Value>> {
+        use crate::overlay::protocol::{CanvasItemKind, ImageSpec};
+
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+
+        let path_str = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `path`"))?;
+        let (x, y) = self.resolve_canvas_point(args, "x", "y")?;
+        let explicit_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let max_width = match args.get("max_width") {
+            None | Some(Value::Null) => canvas::DEFAULT_IMAGE_MAX_W,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("`max_width` must be an integer"))?;
+                if n <= 0 {
+                    bail!("`max_width` must be positive");
+                }
+                (n as u32).clamp(32, canvas::HARD_IMAGE_MAX_W)
+            }
+        };
+        let max_height = match args.get("max_height") {
+            None | Some(Value::Null) => canvas::DEFAULT_IMAGE_MAX_H,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| anyhow!("`max_height` must be an integer"))?;
+                if n <= 0 {
+                    bail!("`max_height` must be positive");
+                }
+                (n as u32).clamp(32, canvas::HARD_IMAGE_MAX_H)
+            }
+        };
+        let caption = match args.get("caption") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let clean = canvas::validate_short_text(s, canvas::MAX_CAPTION_CHARS, "caption")?;
+                (!clean.is_empty()).then_some(clean)
+            }
+            Some(_) => bail!("`caption` must be a string"),
+        };
+        let pinned = match args.get("pinned") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`pinned` must be a boolean"),
+        };
+        let ttl_ms = if pinned {
+            None
+        } else {
+            Some(canvas::parse_ttl_ms(args, canvas::DEFAULT_TTL_MS)?)
+        };
+
+        let path_owned = PathBuf::from(path_str);
+        let validated = tokio::task::spawn_blocking(move || {
+            canvas::load_validated_image(&path_owned, max_width, max_height)
+        })
+        .await
+        .context("overlay_image worker failed")??;
+
+        let (w, h) = (validated.width, validated.height);
+        let spec = CanvasItemKind::Image(ImageSpec {
+            png_base64: validated.png_base64,
+            image_width: w,
+            image_height: h,
+            x,
+            y,
+            caption,
+            pinned,
+        });
+        let (id, _) = self.daemon.canvas.upsert(
+            &self.daemon,
+            self.session_id,
+            explicit_id,
+            "img",
+            spec,
+            ttl_ms,
+            false,
+        )?;
+        // Return metadata only — never return file/image bytes to the client.
+        let out = json!({
+            "supported": true,
+            "id": id,
+            "width": w,
+            "height": h,
+            "pinned": pinned,
+            "ttl_ms": ttl_ms
+        });
+        Ok(vec![json!({ "type": "text", "text": out.to_string() })])
+    }
+
+    /// `overlay_draw`: draw a click-through point, box, circle, or arrow annotation on screen.
+    async fn tool_overlay_draw(&mut self, args: &Value) -> Result<Vec<Value>> {
+        use crate::overlay::protocol::{CanvasItemKind, DrawShape, DrawSpec};
+
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+
+        let kind = args
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `kind`"))?;
+        let explicit_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let label = match args.get("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let clean = canvas::validate_short_text(s, canvas::MAX_LABEL_CHARS, "label")?;
+                (!clean.is_empty()).then_some(clean)
+            }
+            Some(_) => bail!("`label` must be a string"),
+        };
+        let color_str = match args.get("color") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`color` must be a string"),
+        };
+        let rgb = canvas::parse_draw_color(color_str)?;
+        let ttl_ms = canvas::parse_ttl_ms(args, canvas::DEFAULT_TTL_MS)?;
+
+        let el_rect = if let Some(el_id) = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.check_shown_id(args)?;
+            let Some(el) = self.elements.get(el_id) else {
+                bail!("Unknown element: `{el_id}` is unknown or stale in this session");
+            };
+            Some(el.rect)
+        } else {
+            None
+        };
+
+        let shape = match kind {
+            "point" => {
+                let (x, y) = if let Some(r) = el_rect {
+                    (r.x + (r.width as i32) / 2, r.y + (r.height as i32) / 2)
+                } else {
+                    self.resolve_canvas_point(args, "x", "y")?
+                };
+                DrawShape::Point { x, y }
+            }
+            "box" => {
+                if let Some(r) = el_rect {
+                    DrawShape::Box {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width.clamp(4, 1200),
+                        height: r.height.clamp(4, 900),
+                    }
+                } else {
+                    let (x, y) = self.resolve_canvas_point(args, "x", "y")?;
+                    let w = args
+                        .get("width")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow!("Missing integer `width` for kind=\"box\""))?;
+                    let h = args
+                        .get("height")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| anyhow!("Missing integer `height` for kind=\"box\""))?;
+                    if w <= 0 || h <= 0 {
+                        bail!("`width` and `height` must be positive integers");
+                    }
+                    let (sw, sh) = if args.get("coord_space").and_then(Value::as_str)
+                        == Some("screenshot")
+                        && let Some(shot) = self.last_shot
+                    {
+                        (
+                            ((w as f64) * shot.logical_per_px_x).round().max(4.0) as u32,
+                            ((h as f64) * shot.logical_per_px_y).round().max(4.0) as u32,
+                        )
+                    } else {
+                        (w as u32, h as u32)
+                    };
+                    DrawShape::Box {
+                        x,
+                        y,
+                        width: sw.clamp(4, 1200),
+                        height: sh.clamp(4, 900),
+                    }
+                }
+            }
+            "circle" => {
+                let (x, y, default_r) = if let Some(r) = el_rect {
+                    (
+                        r.x + (r.width as i32) / 2,
+                        r.y + (r.height as i32) / 2,
+                        (r.width.max(r.height) / 2).clamp(12, 300),
+                    )
+                } else {
+                    let (x, y) = self.resolve_canvas_point(args, "x", "y")?;
+                    (x, y, 24)
+                };
+                let radius = match args.get("radius") {
+                    None | Some(Value::Null) => default_r,
+                    Some(v) => {
+                        let n = v
+                            .as_i64()
+                            .ok_or_else(|| anyhow!("`radius` must be an integer"))?;
+                        if n <= 0 {
+                            bail!("`radius` must be positive");
+                        }
+                        (n as u32).clamp(4, 400)
+                    }
+                };
+                DrawShape::Circle { x, y, radius }
+            }
+            "arrow" => {
+                if let Some(r) = el_rect {
+                    let (x2, y2) = (r.x + (r.width as i32) / 2, r.y + (r.height as i32) / 2);
+                    let (x1, y1) = if args.get("x1").is_some_and(|v| !v.is_null())
+                        && args.get("y1").is_some_and(|v| !v.is_null())
+                    {
+                        self.resolve_canvas_point(args, "x1", "y1")?
+                    } else if args.get("x").is_some_and(|v| !v.is_null())
+                        && args.get("y").is_some_and(|v| !v.is_null())
+                    {
+                        self.resolve_canvas_point(args, "x", "y")?
+                    } else {
+                        ((x2 - 64).max(0), (y2 - 64).max(0))
+                    };
+                    DrawShape::Arrow { x1, y1, x2, y2 }
+                } else {
+                    let (x1, y1) = if args.get("x1").is_some_and(|v| !v.is_null()) {
+                        self.resolve_canvas_point(args, "x1", "y1")?
+                    } else {
+                        self.resolve_canvas_point(args, "x", "y")?
+                    };
+                    let (x2, y2) = self.resolve_canvas_point(args, "x2", "y2")?;
+                    DrawShape::Arrow { x1, y1, x2, y2 }
+                }
+            }
+            other => bail!("Invalid `kind` `{other}`: expected point, box, circle, or arrow"),
+        };
+
+        let spec = CanvasItemKind::Draw(DrawSpec { shape, label, rgb });
+        let (id, _) = self.daemon.canvas.upsert(
+            &self.daemon,
+            self.session_id,
+            explicit_id,
+            "d",
+            spec,
+            Some(ttl_ms),
+            false,
+        )?;
+        let out = json!({
+            "supported": true,
+            "id": id,
+            "ttl_ms": ttl_ms
+        });
+        Ok(vec![json!({ "type": "text", "text": out.to_string() })])
     }
 
     /// `desktop_request_screen`: create, poll, wait for, or cancel a screen-access lease.
@@ -6178,7 +6838,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
 
         let wins = srv
             .handle_request(json!({

@@ -22,6 +22,7 @@ use crate::backends::WindowEvent;
 
 pub const TOPIC_WINDOW: &str = "window";
 pub const TOPIC_SCREEN: &str = "screen";
+pub const TOPIC_OVERLAY: &str = "overlay";
 pub const EVENT_METHOD: &str = "notifications/desktop/event";
 pub const SESSION_EVENT_QUEUE_CAP: usize = 64;
 
@@ -155,6 +156,39 @@ pub fn screen_request_notification(snap: &ScreenRequestSnapshot) -> Value {
     event_notification(Value::Object(params))
 }
 
+pub fn overlay_choice_notification(id: &str, choice: &str) -> Value {
+    event_notification(json!({
+        "topic": TOPIC_OVERLAY,
+        "type": "overlay.choice",
+        "id": id,
+        "choice": choice,
+    }))
+}
+
+pub fn overlay_dismissed_notification(id: &str) -> Value {
+    event_notification(json!({
+        "topic": TOPIC_OVERLAY,
+        "type": "overlay.dismissed",
+        "id": id,
+    }))
+}
+
+pub fn overlay_expired_notification(id: &str) -> Value {
+    event_notification(json!({
+        "topic": TOPIC_OVERLAY,
+        "type": "overlay.expired",
+        "id": id,
+    }))
+}
+
+pub fn overlay_stop_notification(id: &str) -> Value {
+    event_notification(json!({
+        "topic": TOPIC_OVERLAY,
+        "type": "overlay.stop",
+        "id": id,
+    }))
+}
+
 struct SessionSub {
     topics: BTreeSet<String>,
     channel: Arc<SessionEventChannel>,
@@ -276,7 +310,7 @@ impl EventBroker {
             });
             for topic in requested {
                 let supported = match topic.as_str() {
-                    TOPIC_SCREEN => true,
+                    TOPIC_SCREEN | TOPIC_OVERLAY => true,
                     TOPIC_WINDOW => supports_window,
                     _ => false,
                 };
@@ -385,6 +419,51 @@ impl EventBroker {
         };
         if let Some(ch) = target {
             ch.push(screen_request_notification(snap));
+        }
+    }
+
+    fn publish_overlay_to_owner(&self, session_id: u64, notif: Value) {
+        let target: Option<Arc<SessionEventChannel>> = {
+            let st = self.lock();
+            st.sessions
+                .get(&session_id)
+                .filter(|s| s.topics.contains(TOPIC_OVERLAY))
+                .map(|s| Arc::clone(&s.channel))
+        };
+        if let Some(ch) = target {
+            ch.push(notif);
+        }
+    }
+
+    /// Publish an `overlay.choice` click event to the owning session only.
+    pub fn publish_overlay_choice(&self, session_id: u64, id: &str, choice: &str) {
+        self.publish_overlay_to_owner(session_id, overlay_choice_notification(id, choice));
+    }
+
+    /// Publish an `overlay.dismissed` event (`[×]` clicked) to the owning session only.
+    pub fn publish_overlay_dismissed(&self, session_id: u64, id: &str) {
+        self.publish_overlay_to_owner(session_id, overlay_dismissed_notification(id));
+    }
+
+    /// Publish an `overlay.expired` event (TTL ran out) to the owning session only.
+    pub fn publish_overlay_expired(&self, session_id: u64, id: &str) {
+        self.publish_overlay_to_owner(session_id, overlay_expired_notification(id));
+    }
+
+    /// Broadcast an `overlay.stop` event (`[Stop]` clicked; panic stop already engaged) to all
+    /// sessions subscribed to `"overlay"` (`docs/PROTOCOL.md` §5).
+    pub fn publish_overlay_stop(&self, id: &str) {
+        let notif = overlay_stop_notification(id);
+        let targets: Vec<Arc<SessionEventChannel>> = {
+            let st = self.lock();
+            st.sessions
+                .values()
+                .filter(|s| s.topics.contains(TOPIC_OVERLAY))
+                .map(|s| Arc::clone(&s.channel))
+                .collect()
+        };
+        for ch in targets {
+            ch.push(notif.clone());
         }
     }
 
@@ -641,10 +720,13 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(sub["result"]["topics"], json!(["screen", "window"]));
+        assert_eq!(
+            sub["result"]["topics"],
+            json!(["overlay", "screen", "window"])
+        );
         assert!(daemon.events.has_window_watcher());
 
-        // Unsubscribe window -> stops watcher, keeps screen.
+        // Unsubscribe window -> stops watcher, keeps overlay and screen.
         let unsub1 = session
             .handle_request(json!({
                 "jsonrpc": "2.0",
@@ -654,16 +736,16 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(unsub1["result"]["topics"], json!(["screen"]));
+        assert_eq!(unsub1["result"]["topics"], json!(["overlay", "screen"]));
         assert!(!daemon.events.has_window_watcher());
 
-        // Unsubscribe remaining topic.
+        // Unsubscribe remaining topics.
         let unsub2 = session
             .handle_request(json!({
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "desktop/unsubscribe",
-                "params": {"topics": ["screen"]}
+                "params": {"topics": ["screen", "overlay"]}
             }))
             .await
             .unwrap();

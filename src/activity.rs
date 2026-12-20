@@ -327,6 +327,11 @@ pub fn approve_socket_path(dir: &Path, pid: u32) -> PathBuf {
     dir.join(format!("approve-{pid}.sock"))
 }
 
+/// Single companion-canvas Unix socket (`0600`, `SO_PEERCRED`) served by `linux-desktop-mcp overlay`.
+pub fn overlay_socket_path(dir: &Path) -> PathBuf {
+    dir.join("overlay.sock")
+}
+
 pub fn stop_active(dir: &Path) -> bool {
     stop_path(dir).exists()
 }
@@ -513,6 +518,11 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_review"
         | "desktop_cursor" => Some(Activity::Observing),
         "desktop_request_screen" => Some(Activity::Background),
+        // Companion canvas tools never send input or read the screen; they render their own
+        // "agent"-tagged surfaces without flashing the screen border or background badge.
+        "overlay_bubble" | "overlay_clear" | "overlay_text" | "overlay_image" | "overlay_draw" => {
+            None
+        }
         "desktop_batch" => {
             let mut result = None;
             for a in args
@@ -1250,6 +1260,11 @@ mod tests {
             classify_tool("desktop_request_screen", &none),
             Some(Activity::Background)
         );
+        assert_eq!(classify_tool("overlay_bubble", &none), None);
+        assert_eq!(classify_tool("overlay_clear", &none), None);
+        assert_eq!(classify_tool("overlay_text", &none), None);
+        assert_eq!(classify_tool("overlay_image", &none), None);
+        assert_eq!(classify_tool("overlay_draw", &none), None);
     }
 
     #[test]

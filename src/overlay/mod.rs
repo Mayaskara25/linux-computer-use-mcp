@@ -8,12 +8,14 @@
 //! panic stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
 //! unavailable (GNOME, X11).
 
+pub mod protocol;
 pub mod render;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -41,7 +43,12 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy as _, QueueHandle};
 
-use self::render::{CanvasRenderer, PromptButton, PromptLayout};
+use self::protocol::{
+    AnchorSide, CANVAS_PROTOCOL_VERSION, CanvasAnchor, CanvasCommand, CanvasEvent, CanvasItemKind,
+    CanvasItemSpec, MAX_CANVAS_LINE_BYTES, OverlaySocketGuard, bind_overlay_listener,
+    verify_peer_uid,
+};
+use self::render::{CanvasButton, CanvasLayout, CanvasRenderer, PromptButton, PromptLayout};
 use crate::activity::{self, Aggregate, PendingPrompt, State};
 
 /// Environment variable that disables auto-starting the border overlay when set to `"1"`.
@@ -55,6 +62,12 @@ const EMERGE_DURATION: Duration = Duration::from_millis(110);
 const RETRACT_DURATION: Duration = Duration::from_millis(100);
 /// Frame pacing interval used *only* while an emerge/retract animation is active.
 const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum interval between companion-canvas redraws (≤60 fps coalescing for streaming bubbles).
+const CANVAS_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Margin from screen edges for corner-anchored companion canvas items.
+const CANVAS_CORNER_MARGIN: i32 = 16;
+/// Vertical gap between stacked corner-anchored companion canvas items.
+const CANVAS_STACK_GAP: i32 = 10;
 /// Frame pacing while pulsing the amber asking border (~30 fps).
 const PULSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// Redraw interval for the prompt card while a draining deadline bar is visible.
@@ -1134,6 +1147,269 @@ struct Surf {
     drawn: Option<DrawnKey>,
 }
 
+/// Pure ≤60 fps redraw coalescer for streaming companion-canvas updates.
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasRedrawCoalescer {
+    min_interval: Duration,
+    last_draw: Option<Instant>,
+    dirty: bool,
+}
+
+impl CanvasRedrawCoalescer {
+    pub(crate) fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_draw: None,
+            dirty: false,
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Returns `true` when dirty and at least `min_interval` has passed since the last draw.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if !self.dirty {
+            return false;
+        }
+        if let Some(last) = self.last_draw
+            && now.duration_since(last) < self.min_interval
+        {
+            return false;
+        }
+        self.dirty = false;
+        self.last_draw = Some(now);
+        true
+    }
+
+    /// Remaining wait until the next coalesced draw is due, if dirty.
+    pub(crate) fn time_until_due(&self, now: Instant) -> Option<Duration> {
+        if !self.dirty {
+            return None;
+        }
+        let Some(last) = self.last_draw else {
+            return Some(Duration::ZERO);
+        };
+        Some(self.min_interval.saturating_sub(now.duration_since(last)))
+    }
+}
+
+struct CanvasClient {
+    conn_id: u64,
+    stream: StdUnixStream,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+/// Non-blocking single-threaded `overlay.sock` server multiplexed into `run_layer_shell`'s `poll`.
+struct CanvasServer {
+    listener: StdUnixListener,
+    _guard: OverlaySocketGuard,
+    expected_uid: u32,
+    next_conn_id: u64,
+    clients: Vec<CanvasClient>,
+}
+
+enum CanvasServerMsg {
+    Command(u64, CanvasCommand),
+    Disconnected(u64),
+}
+
+impl CanvasServer {
+    fn bind(dir: &Path) -> Result<Self> {
+        let (listener, guard) = bind_overlay_listener(dir)?;
+        Ok(Self {
+            listener,
+            _guard: guard,
+            expected_uid: activity::current_uid(),
+            next_conn_id: 1,
+            clients: Vec::new(),
+        })
+    }
+
+    fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
+    fn accept_pending(&mut self) {
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(err) = verify_peer_uid(&stream, self.expected_uid) {
+                        eprintln!("linux-desktop-mcp overlay: {err:#}");
+                        continue;
+                    }
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    let conn_id = self.next_conn_id;
+                    self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
+                    self.clients.push(CanvasClient {
+                        conn_id,
+                        stream,
+                        read_buf: Vec::with_capacity(4096),
+                        write_buf: Vec::new(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn queue_event(&mut self, conn_id: u64, ev: &CanvasEvent) {
+        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == conn_id) else {
+            return;
+        };
+        if let Ok(mut bytes) = serde_json::to_vec(ev) {
+            bytes.push(b'\n');
+            client.write_buf.extend_from_slice(&bytes);
+        }
+        self.flush_writes();
+    }
+
+    fn flush_writes(&mut self) {
+        let mut dead = Vec::new();
+        for c in &mut self.clients {
+            while !c.write_buf.is_empty() {
+                match c.stream.write(&c.write_buf) {
+                    Ok(0) => {
+                        dead.push(c.conn_id);
+                        break;
+                    }
+                    Ok(n) => {
+                        c.write_buf.drain(..n);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        dead.push(c.conn_id);
+                        break;
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.clients.retain(|c| !dead.contains(&c.conn_id));
+        }
+    }
+
+    fn drain_readable(&mut self) -> Vec<CanvasServerMsg> {
+        let mut out = Vec::new();
+        let mut closed = Vec::new();
+        let mut tmp = [0u8; 8192];
+
+        for c in &mut self.clients {
+            let mut drop_conn = false;
+            loop {
+                match c.stream.read(&mut tmp) {
+                    Ok(0) => {
+                        drop_conn = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if c.read_buf.len() + n > MAX_CANVAS_LINE_BYTES {
+                            drop_conn = true;
+                            break;
+                        }
+                        c.read_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        drop_conn = true;
+                        break;
+                    }
+                }
+            }
+
+            while let Some(nl) = c.read_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = c.read_buf.drain(..=nl).collect();
+                let Ok(s) = std::str::from_utf8(&line) else {
+                    continue;
+                };
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(cmd) = serde_json::from_str::<CanvasCommand>(trimmed) {
+                    if matches!(cmd, CanvasCommand::Hello { .. }) {
+                        if let Ok(mut ack) = serde_json::to_vec(&CanvasEvent::HelloOk {
+                            version: CANVAS_PROTOCOL_VERSION,
+                        }) {
+                            ack.push(b'\n');
+                            c.write_buf.extend_from_slice(&ack);
+                        }
+                    } else {
+                        out.push(CanvasServerMsg::Command(c.conn_id, cmd));
+                    }
+                }
+            }
+
+            if drop_conn {
+                closed.push(c.conn_id);
+            }
+        }
+
+        if !closed.is_empty() {
+            self.clients.retain(|c| !closed.contains(&c.conn_id));
+            for id in closed {
+                out.push(CanvasServerMsg::Disconnected(id));
+            }
+        }
+        self.flush_writes();
+        out
+    }
+}
+
+type CanvasItemKey = (u64, u64, String);
+
+struct CanvasItemEntry {
+    key: CanvasItemKey,
+    spec: CanvasItemSpec,
+    layout: CanvasLayout,
+}
+
+type OutputPlacement = (wl_output::WlOutput, (i32, i32), (i32, i32));
+
+/// Which canvas items to put on screen. None while a screen-request prompt card is showing: canvas
+/// surfaces share its layer and stack above it, so an agent could otherwise cover the card's reason
+/// and steps with its own text while the user's click still lands on the real Allow button. Items
+/// of a locked connection stay hidden too. Hidden items are kept and come back afterwards.
+fn visible_canvas_keys<'a>(
+    keys: impl Iterator<Item = &'a CanvasItemKey>,
+    locked: &HashMap<u64, bool>,
+    prompt_showing: bool,
+) -> Vec<usize> {
+    if prompt_showing {
+        return Vec::new();
+    }
+    keys.enumerate()
+        .filter(|(_, k)| !locked.get(&k.0).copied().unwrap_or(false))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+struct DesiredCanvasSurf {
+    key: CanvasItemKey,
+    output: wl_output::WlOutput,
+    anchor: Anchor,
+    margins: (i32, i32, i32, i32),
+    layout: CanvasLayout,
+}
+
+struct CanvasSurf {
+    key: CanvasItemKey,
+    output: wl_output::WlOutput,
+    layer: LayerSurface,
+    size: Option<(u32, u32)>,
+    scale: i32,
+    configured_dims: (u32, u32),
+    margins: (i32, i32, i32, i32),
+    anchor: Anchor,
+}
+
 struct PromptSurf {
     output: wl_output::WlOutput,
     layer: LayerSurface,
@@ -1170,6 +1446,15 @@ struct Overlay {
     last_agg: Aggregate,
     pulse_origin: Instant,
     last_prompt_draw: Instant,
+    /// Companion-canvas items (`overlay_*`) and their Wayland surfaces (kept strictly isolated
+    /// from WP1's `prompts` and `active_prompt`).
+    canvas_items: Vec<CanvasItemEntry>,
+    canvas_surfaces: Vec<CanvasSurf>,
+    canvas_locked: HashMap<u64, bool>,
+    canvas_coalescer: CanvasRedrawCoalescer,
+    canvas_hovered: Option<(wl_surface::WlSurface, CanvasButton)>,
+    canvas_pressed: Option<(wl_surface::WlSurface, CanvasButton)>,
+    pending_canvas_events: Vec<(u64, CanvasEvent)>,
 }
 
 fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
@@ -1210,6 +1495,21 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         last_agg: Aggregate::idle(),
         pulse_origin: now,
         last_prompt_draw: now,
+        canvas_items: Vec::new(),
+        canvas_surfaces: Vec::new(),
+        canvas_locked: HashMap::new(),
+        canvas_coalescer: CanvasRedrawCoalescer::new(CANVAS_FRAME_INTERVAL),
+        canvas_hovered: None,
+        canvas_pressed: None,
+        pending_canvas_events: Vec::new(),
+    };
+
+    let mut canvas_server = match CanvasServer::bind(dir) {
+        Ok(srv) => Some(srv),
+        Err(err) => {
+            eprintln!("linux-desktop-mcp overlay: overlay.sock unavailable ({err:#})");
+            None
+        }
     };
 
     let watcher = DirWatcher::new(dir);
@@ -1227,6 +1527,12 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
 
     loop {
         queue.dispatch_pending(&mut state).context("dispatch")?;
+        if let Some(srv) = canvas_server.as_mut() {
+            for (cid, ev) in state.pending_canvas_events.drain(..) {
+                srv.queue_event(cid, &ev);
+            }
+            srv.flush_writes();
+        }
         state.tick(Instant::now(), &qh);
 
         let need_flush = match queue.flush() {
@@ -1239,7 +1545,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
             Err(e) => return Err(anyhow::Error::from(e).context("flush").into()),
         };
 
-        let timeout = if state.anim.is_animating() {
+        let mut timeout = if state.anim.is_animating() {
             ANIM_FRAME_INTERVAL
         } else if state.is_pulsing() {
             PULSE_FRAME_INTERVAL
@@ -1250,8 +1556,12 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         } else {
             FALLBACK_POLL_INTERVAL
         };
+        if let Some(canvas_wait) = state.canvas_coalescer.time_until_due(Instant::now()) {
+            timeout = timeout.min(canvas_wait.max(Duration::from_millis(1)));
+        }
 
         let mut inot_fired = false;
+        let mut canvas_readable = false;
         if let Some(guard) = queue.prepare_read() {
             let ts = duration_to_timespec(timeout);
             let wl_flags = if need_flush {
@@ -1259,35 +1569,45 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
             } else {
                 PollFlags::IN
             };
-            let (wl_readable, inot_readable) = {
+            let (wl_readable, inot_hit, canvas_hit) = {
                 let wl_fd = guard.connection_fd();
-                if let Some(inot_fd) = watcher.fd.as_ref() {
-                    let mut fds = [
-                        PollFd::new(&wl_fd, wl_flags),
-                        PollFd::new(inot_fd, PollFlags::IN),
-                    ];
-                    if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
-                        (
-                            fds[0]
-                                .revents()
-                                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
-                            fds[1].revents().contains(PollFlags::IN),
-                        )
-                    } else {
-                        (false, false)
-                    }
+                let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(
+                    2 + canvas_server.as_ref().map_or(0, |s| 1 + s.clients.len()),
+                );
+                fds.push(PollFd::new(&wl_fd, wl_flags));
+                let inot_idx = if let Some(inot_fd) = watcher.fd.as_ref() {
+                    let idx = fds.len();
+                    fds.push(PollFd::new(inot_fd, PollFlags::IN));
+                    Some(idx)
                 } else {
-                    let mut fds = [PollFd::new(&wl_fd, wl_flags)];
-                    if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
-                        (
-                            fds[0]
-                                .revents()
-                                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
-                            false,
-                        )
-                    } else {
-                        (false, false)
+                    None
+                };
+                let canvas_start = fds.len();
+                if let Some(srv) = canvas_server.as_ref() {
+                    fds.push(PollFd::new(&srv.listener, PollFlags::IN));
+                    for c in &srv.clients {
+                        let flags = if c.write_buf.is_empty() {
+                            PollFlags::IN
+                        } else {
+                            PollFlags::IN | PollFlags::OUT
+                        };
+                        fds.push(PollFd::new(&c.stream, flags));
                     }
+                }
+                if matches!(rustix::event::poll(&mut fds, Some(&ts)), Ok(n) if n > 0) {
+                    let wl_r = fds[0]
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                    let inot_r =
+                        inot_idx.is_some_and(|idx| fds[idx].revents().contains(PollFlags::IN));
+                    let canvas_r = fds[canvas_start..].iter().any(|fd| {
+                        fd.revents().intersects(
+                            PollFlags::IN | PollFlags::OUT | PollFlags::HUP | PollFlags::ERR,
+                        )
+                    });
+                    (wl_r, inot_r, canvas_r)
+                } else {
+                    (false, false, false)
                 }
             };
 
@@ -1304,13 +1624,31 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
                 drop(guard);
             }
 
-            if inot_readable {
+            if inot_hit {
                 watcher.drain();
                 inot_fired = true;
+            }
+            canvas_readable = canvas_hit;
+        }
+
+        if canvas_readable && let Some(srv) = canvas_server.as_mut() {
+            srv.accept_pending();
+            let msgs = srv.drain_readable();
+            for msg in msgs {
+                match msg {
+                    CanvasServerMsg::Command(cid, cmd) => state.apply_canvas_command(cid, cmd),
+                    CanvasServerMsg::Disconnected(cid) => state.clear_canvas_conn(cid),
+                }
             }
         }
 
         queue.dispatch_pending(&mut state).context("dispatch")?;
+        if let Some(srv) = canvas_server.as_mut() {
+            for (cid, ev) in state.pending_canvas_events.drain(..) {
+                srv.queue_event(cid, &ev);
+            }
+            srv.flush_writes();
+        }
 
         let now = Instant::now();
         let poll_due = inot_fired
@@ -1318,6 +1656,12 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
             || now.duration_since(last_state_check) >= IDLE_POLL_INTERVAL;
         if poll_due {
             last_state_check = now;
+            if canvas_server
+                .as_ref()
+                .is_some_and(CanvasServer::has_clients)
+            {
+                watch.last_live = now;
+            }
             let Some(agg) = watch.poll() else {
                 state.clear_all_surfaces();
                 let _ = queue.flush();
@@ -1390,7 +1734,13 @@ impl Overlay {
         } else {
             None
         };
+        let prompt_was_showing = self.active_prompt.is_some();
         self.update_prompt(prompt, qh);
+        if self.active_prompt.is_some() != prompt_was_showing {
+            // Hide canvas items under a new prompt card / bring them back when it closes.
+            self.canvas_coalescer.mark_dirty();
+            self.sync_canvas_surfaces(qh);
+        }
     }
 
     fn has_configured_surface(&self) -> bool {
@@ -1432,6 +1782,9 @@ impl Overlay {
             self.last_prompt_draw = now;
             self.redraw_all_prompts(now);
         }
+        if self.canvas_coalescer.take_due(now) {
+            self.sync_canvas_surfaces(qh);
+        }
         if self.anim.advance(now) {
             self.clear_surfaces();
             return;
@@ -1450,6 +1803,7 @@ impl Overlay {
         self.clear_surfaces();
         self.clear_badges();
         self.clear_prompts();
+        self.clear_canvas_surfaces();
     }
 
     fn clear_surfaces(&mut self) {
@@ -1480,6 +1834,400 @@ impl Overlay {
         self.active_prompt = None;
         self.hovered_btn = None;
         self.pressed_btn = None;
+        // Canvas items hidden under the card come back on the next frame, whichever path closed it
+        // (an Allow/Deny click clears the card before the daemon's state catches up).
+        self.canvas_coalescer.mark_dirty();
+    }
+
+    fn clear_canvas_surfaces(&mut self) {
+        for c in &self.canvas_surfaces {
+            let wl = c.layer.wl_surface();
+            wl.attach(None, 0, 0);
+            wl.commit();
+        }
+        self.canvas_surfaces.clear();
+        self.canvas_hovered = None;
+        self.canvas_pressed = None;
+    }
+
+    fn clear_canvas_conn(&mut self, conn_id: u64) {
+        self.canvas_locked.remove(&conn_id);
+        let before = self.canvas_items.len();
+        self.canvas_items.retain(|e| e.key.0 != conn_id);
+        if self.canvas_items.len() != before {
+            self.canvas_coalescer.mark_dirty();
+        }
+    }
+
+    fn layout_canvas_spec(&mut self, spec: &CanvasItemSpec) -> CanvasLayout {
+        match &spec.kind {
+            CanvasItemKind::Bubble(b) => self.renderer.layout_bubble(b),
+            CanvasItemKind::Text(t) => self.renderer.layout_text_card(t),
+            CanvasItemKind::Image(img) => self.renderer.layout_image_card(img),
+            CanvasItemKind::Draw(d) => self.renderer.layout_draw(d),
+        }
+    }
+
+    fn apply_canvas_command(&mut self, conn_id: u64, cmd: CanvasCommand) {
+        match cmd {
+            CanvasCommand::Hello { .. } => {}
+            CanvasCommand::Upsert { item } => {
+                let key = (conn_id, item.session_id, item.id.clone());
+                let layout = self.layout_canvas_spec(&item);
+                if let Some(existing) = self.canvas_items.iter_mut().find(|e| e.key == key) {
+                    existing.spec = item;
+                    existing.layout = layout;
+                } else {
+                    self.canvas_items.push(CanvasItemEntry {
+                        key,
+                        spec: item,
+                        layout,
+                    });
+                }
+                self.canvas_coalescer.mark_dirty();
+            }
+            CanvasCommand::Remove { session_id, id } => {
+                let key = (conn_id, session_id, id);
+                let before = self.canvas_items.len();
+                self.canvas_items.retain(|e| e.key != key);
+                if self.canvas_items.len() != before {
+                    self.canvas_coalescer.mark_dirty();
+                }
+            }
+            CanvasCommand::ClearSession { session_id } => {
+                let before = self.canvas_items.len();
+                self.canvas_items
+                    .retain(|e| !(e.key.0 == conn_id && e.key.1 == session_id));
+                if self.canvas_items.len() != before {
+                    self.canvas_coalescer.mark_dirty();
+                }
+            }
+            CanvasCommand::SetLocked { locked } => {
+                let prev = self.canvas_locked.insert(conn_id, locked).unwrap_or(false);
+                if prev != locked {
+                    self.canvas_coalescer.mark_dirty();
+                }
+            }
+        }
+    }
+
+    fn canvas_anchor_for(spec: &CanvasItemSpec, layout: &CanvasLayout) -> CanvasAnchor {
+        match &spec.kind {
+            CanvasItemKind::Bubble(b) => b.anchor.clone(),
+            CanvasItemKind::Text(t) => t.anchor.clone(),
+            CanvasItemKind::Image(img) => CanvasAnchor::Point { x: img.x, y: img.y },
+            CanvasItemKind::Draw(_) => CanvasAnchor::Point {
+                x: layout.origin.0,
+                y: layout.origin.1,
+            },
+        }
+    }
+
+    fn pick_output_for_point(
+        &self,
+        outputs: &[wl_output::WlOutput],
+        x: i32,
+        y: i32,
+    ) -> Option<OutputPlacement> {
+        let mut fallback = None;
+        for out in outputs {
+            if self.closed_outputs.contains(out) {
+                continue;
+            }
+            let info = self.output_state.info(out);
+            let pos = info
+                .as_ref()
+                .and_then(|i| i.logical_position)
+                .unwrap_or((0, 0));
+            let sz = info
+                .as_ref()
+                .and_then(|i| i.logical_size)
+                .unwrap_or((1920, 1080));
+            if fallback.is_none() {
+                fallback = Some((out.clone(), pos, sz));
+            }
+            if x >= pos.0 && y >= pos.1 && x < pos.0 + sz.0 && y < pos.1 + sz.1 {
+                return Some((out.clone(), pos, sz));
+            }
+        }
+        fallback
+    }
+
+    fn sync_canvas_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        // Determine visible items (none while a prompt card shows; not those of locked connections).
+        let visible_indices = visible_canvas_keys(
+            self.canvas_items.iter().map(|e| &e.key),
+            &self.canvas_locked,
+            self.active_prompt.is_some(),
+        );
+
+        if visible_indices.is_empty() {
+            self.clear_canvas_surfaces();
+            return;
+        }
+
+        let outputs: Vec<_> = self
+            .output_state
+            .outputs()
+            .filter(|o| !self.closed_outputs.contains(o))
+            .collect();
+        if outputs.is_empty() {
+            return;
+        }
+
+        // Compute desired canvas surface placements.
+        let mut desired: Vec<DesiredCanvasSurf> = Vec::new();
+        let mut corner_bottom_offset: i32 = CANVAS_CORNER_MARGIN;
+
+        for idx in visible_indices {
+            let entry = &self.canvas_items[idx];
+            let layout = entry.layout.clone();
+            let key = entry.key.clone();
+            match Self::canvas_anchor_for(&entry.spec, &layout) {
+                CanvasAnchor::Corner => {
+                    let margins = (0, CANVAS_CORNER_MARGIN, corner_bottom_offset, 0);
+                    corner_bottom_offset += layout.height as i32 + CANVAS_STACK_GAP;
+                    for out in &outputs {
+                        desired.push(DesiredCanvasSurf {
+                            key: key.clone(),
+                            output: out.clone(),
+                            anchor: Anchor::BOTTOM | Anchor::RIGHT,
+                            margins,
+                            layout: layout.clone(),
+                        });
+                    }
+                }
+                CanvasAnchor::Point { x, y } => {
+                    if let Some((out, (ox, oy), (ow, oh))) =
+                        self.pick_output_for_point(&outputs, x, y)
+                    {
+                        let lx = (x - ox).clamp(0, (ow - layout.width as i32).max(0));
+                        let ly = (y - oy).clamp(0, (oh - layout.height as i32).max(0));
+                        desired.push(DesiredCanvasSurf {
+                            key,
+                            output: out,
+                            anchor: Anchor::TOP | Anchor::LEFT,
+                            margins: (ly, 0, 0, lx),
+                            layout,
+                        });
+                    }
+                }
+                CanvasAnchor::NearRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    side,
+                } => {
+                    let (px, py) = match side {
+                        AnchorSide::Below => (x, y + height as i32 + 8),
+                        AnchorSide::Above => (x, y - layout.height as i32 - 8),
+                        AnchorSide::Right => (x + width as i32 + 8, y),
+                        AnchorSide::Left => (x - layout.width as i32 - 8, y),
+                    };
+                    if let Some((out, (ox, oy), (ow, oh))) =
+                        self.pick_output_for_point(&outputs, px, py)
+                    {
+                        let lx = (px - ox).clamp(8, (ow - layout.width as i32 - 8).max(8));
+                        let ly = (py - oy).clamp(8, (oh - layout.height as i32 - 8).max(8));
+                        desired.push(DesiredCanvasSurf {
+                            key,
+                            output: out,
+                            anchor: Anchor::TOP | Anchor::LEFT,
+                            margins: (ly, 0, 0, lx),
+                            layout,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Detach and remove surfaces no longer desired.
+        let mut kept = Vec::with_capacity(self.canvas_surfaces.len());
+        for surf in self.canvas_surfaces.drain(..) {
+            let still_wanted = desired
+                .iter()
+                .any(|d| d.key == surf.key && d.output == surf.output);
+            if still_wanted {
+                kept.push(surf);
+            } else {
+                let wl = surf.layer.wl_surface();
+                wl.attach(None, 0, 0);
+                wl.commit();
+            }
+        }
+        self.canvas_surfaces = kept;
+
+        // Create missing surfaces or update existing ones in place.
+        for DesiredCanvasSurf {
+            key,
+            output: out,
+            anchor,
+            margins,
+            layout,
+        } in desired
+        {
+            let Ok(region) = Region::new(&self.compositor) else {
+                continue;
+            };
+            for r in layout.input_rects() {
+                region.add(r.x, r.y, r.width, r.height);
+            }
+            if let Some(s_idx) = self
+                .canvas_surfaces
+                .iter()
+                .position(|s| s.key == key && s.output == out)
+            {
+                let mut need_commit_only = false;
+                {
+                    let surf = &mut self.canvas_surfaces[s_idx];
+                    surf.layer.set_input_region(Some(region.wl_region()));
+                    if surf.anchor != anchor {
+                        surf.anchor = anchor;
+                        surf.layer.set_anchor(anchor);
+                        need_commit_only = true;
+                    }
+                    if surf.margins != margins {
+                        surf.margins = margins;
+                        surf.layer
+                            .set_margin(margins.0, margins.1, margins.2, margins.3);
+                        need_commit_only = true;
+                    }
+                    if surf.configured_dims != (layout.width, layout.height) {
+                        surf.configured_dims = (layout.width, layout.height);
+                        surf.layer.set_size(layout.width, layout.height);
+                        surf.size = None;
+                        surf.layer.commit();
+                        continue;
+                    }
+                }
+                if self.canvas_surfaces[s_idx].size.is_some() {
+                    self.draw_canvas_surface(s_idx);
+                } else if need_commit_only {
+                    self.canvas_surfaces[s_idx].layer.commit();
+                }
+            } else {
+                let scale = self
+                    .output_state
+                    .info(&out)
+                    .map_or(1, |i| i.scale_factor.max(1));
+                let surface = self.compositor.create_surface(qh);
+                let layer = self.layer_shell.create_layer_surface(
+                    qh,
+                    surface,
+                    Layer::Overlay,
+                    Some("linux-desktop-mcp-canvas"),
+                    Some(&out),
+                );
+                layer.set_anchor(anchor);
+                layer.set_size(layout.width, layout.height);
+                layer.set_margin(margins.0, margins.1, margins.2, margins.3);
+                layer.set_exclusive_zone(-1);
+                layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                layer.set_input_region(Some(region.wl_region()));
+                layer.commit();
+                self.canvas_surfaces.push(CanvasSurf {
+                    key,
+                    output: out,
+                    layer,
+                    size: None,
+                    scale,
+                    configured_dims: (layout.width, layout.height),
+                    margins,
+                    anchor,
+                });
+            }
+        }
+    }
+
+    fn draw_canvas_surface(&mut self, s_idx: usize) {
+        let Some(surf) = self.canvas_surfaces.get(s_idx) else {
+            return;
+        };
+        let Some((w, h)) = surf.size else { return };
+        let key = surf.key.clone();
+        let Some(entry) = self.canvas_items.iter().find(|e| e.key == key) else {
+            return;
+        };
+        let layout = entry.layout.clone();
+        let spec = entry.spec.clone();
+        if w != layout.width || h != layout.height {
+            return;
+        }
+        let scale = if surf.scale > 1 && surf.layer.set_buffer_scale(surf.scale as u32).is_ok() {
+            surf.scale as u32
+        } else {
+            1
+        };
+        let (bw, bh) = (w * scale, h * scale);
+        let (Ok(bw_i), Ok(bh_i)) = (i32::try_from(bw), i32::try_from(bh)) else {
+            return;
+        };
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(bw_i, bh_i, bw_i * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+        let hovered = self.canvas_hovered.as_ref().and_then(|(s, btn)| {
+            (s == self.canvas_surfaces[s_idx].layer.wl_surface()).then_some(*btn)
+        });
+        match &spec.kind {
+            CanvasItemKind::Bubble(b) => {
+                self.renderer
+                    .render_bubble(canvas, &layout, scale, b, hovered);
+            }
+            CanvasItemKind::Text(t) => {
+                self.renderer
+                    .render_text_card(canvas, &layout, scale, t, hovered);
+            }
+            CanvasItemKind::Image(img) => {
+                self.renderer
+                    .render_image_card(canvas, &layout, scale, img, hovered);
+            }
+            CanvasItemKind::Draw(d) => {
+                self.renderer.render_draw(canvas, &layout, scale, d);
+            }
+        }
+        let surf = &self.canvas_surfaces[s_idx];
+        let wl = surf.layer.wl_surface();
+        wl.damage_buffer(0, 0, bw_i, bh_i);
+        if buffer.attach_to(wl).is_ok() {
+            surf.layer.commit();
+        }
+    }
+
+    /// Dispatch a button click on a companion-canvas surface.
+    /// Strictly isolated from WP1's `approve-<pid>.sock`: sends only `CanvasEvent` over
+    /// `overlay.sock` back to the owning daemon connection.
+    fn handle_canvas_click(&mut self, key: CanvasItemKey, button: CanvasButton) {
+        let Some(entry) = self.canvas_items.iter().find(|e| e.key == key) else {
+            return;
+        };
+        let (conn_id, session_id, id) = key.clone();
+        let ev = match button {
+            CanvasButton::Dismiss => CanvasEvent::Dismissed { session_id, id },
+            CanvasButton::Stop => CanvasEvent::Stop { session_id, id },
+            CanvasButton::Choice(idx) => {
+                let label = match &entry.spec.kind {
+                    CanvasItemKind::Bubble(b) => b.choices.get(idx).cloned(),
+                    CanvasItemKind::Text(_)
+                    | CanvasItemKind::Image(_)
+                    | CanvasItemKind::Draw(_) => None,
+                };
+                let Some(choice) = label else {
+                    return;
+                };
+                CanvasEvent::Choice {
+                    session_id,
+                    id,
+                    choice,
+                }
+            }
+        };
+        self.pending_canvas_events.push((conn_id, ev));
+        self.canvas_items.retain(|e| e.key != key);
+        self.canvas_coalescer.mark_dirty();
     }
 
     fn ensure_output_surfaces(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
@@ -1933,48 +2681,97 @@ impl PointerHandler for Overlay {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let Some((_, layout)) = self.active_prompt.clone() else {
-            return;
-        };
         let now = Instant::now();
         for ev in events {
-            let Some(p_idx) = self
+            // 1. WP1 screen-request prompt surfaces (strictly separate from companion canvas).
+            if let Some(p_idx) = self
                 .prompts
                 .iter()
                 .position(|p| p.layer.wl_surface() == &ev.surface)
-            else {
+            {
+                let Some((_, layout)) = self.active_prompt.clone() else {
+                    continue;
+                };
+                let hit = layout.hit_test(ev.position.0, ev.position.1);
+                match ev.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let next = hit.map(|b| (ev.surface.clone(), b));
+                        if self.hovered_btn != next {
+                            self.hovered_btn = next;
+                            self.draw_prompt(p_idx, now);
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if self.hovered_btn.is_some() {
+                            self.hovered_btn = None;
+                            self.pressed_btn = None;
+                            self.draw_prompt(p_idx, now);
+                        }
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.pressed_btn = hit.map(|b| (ev.surface.clone(), b));
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        let pressed = self.pressed_btn.take();
+                        if let (Some((ps, pbtn)), Some(rbtn)) = (pressed, hit)
+                            && ps == ev.surface
+                            && pbtn == rbtn
+                        {
+                            self.handle_prompt_click(rbtn);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
-            };
-            let hit = layout.hit_test(ev.position.0, ev.position.1);
-            match ev.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    let next = hit.map(|b| (ev.surface.clone(), b));
-                    if self.hovered_btn != next {
-                        self.hovered_btn = next;
-                        self.draw_prompt(p_idx, now);
+            }
+
+            // 2. WP5 companion-canvas surfaces (events go ONLY over overlay.sock).
+            if let Some(c_idx) = self
+                .canvas_surfaces
+                .iter()
+                .position(|c| c.layer.wl_surface() == &ev.surface)
+            {
+                let key = self.canvas_surfaces[c_idx].key.clone();
+                let Some(layout) = self
+                    .canvas_items
+                    .iter()
+                    .find(|e| e.key == key)
+                    .map(|e| e.layout.clone())
+                else {
+                    continue;
+                };
+                let hit = layout.hit_test(ev.position.0, ev.position.1);
+                match ev.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let next = hit.map(|b| (ev.surface.clone(), b));
+                        if self.canvas_hovered != next {
+                            self.canvas_hovered = next;
+                            self.draw_canvas_surface(c_idx);
+                        }
                     }
-                }
-                PointerEventKind::Leave { .. } => {
-                    if self.hovered_btn.is_some() {
-                        self.hovered_btn = None;
-                        self.pressed_btn = None;
-                        self.draw_prompt(p_idx, now);
+                    PointerEventKind::Leave { .. } => {
+                        if self.canvas_hovered.is_some() {
+                            self.canvas_hovered = None;
+                            self.canvas_pressed = None;
+                            self.draw_canvas_surface(c_idx);
+                        }
                     }
-                }
-                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    self.pressed_btn = hit.map(|b| (ev.surface.clone(), b));
-                }
-                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                    let pressed = self.pressed_btn.take();
-                    if let (Some((ps, pbtn)), Some(rbtn)) = (pressed, hit)
-                        && ps == ev.surface
-                        && pbtn == rbtn
-                    {
-                        self.handle_prompt_click(rbtn);
-                        return;
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.canvas_pressed = hit.map(|b| (ev.surface.clone(), b));
                     }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        let pressed = self.canvas_pressed.take();
+                        if let (Some((ps, pbtn)), Some(rbtn)) = (pressed, hit)
+                            && ps == ev.surface
+                            && pbtn == rbtn
+                        {
+                            self.handle_canvas_click(key, rbtn);
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -2017,6 +2814,15 @@ impl CompositorHandler for Overlay {
         {
             self.prompts[idx].scale = scale;
             self.draw_prompt(idx, now);
+        }
+        if let Some(idx) = self
+            .canvas_surfaces
+            .iter()
+            .position(|c| c.layer.wl_surface() == surface)
+            && self.canvas_surfaces[idx].scale != scale
+        {
+            self.canvas_surfaces[idx].scale = scale;
+            self.draw_canvas_surface(idx);
         }
     }
     fn transform_changed(
@@ -2062,6 +2868,9 @@ impl OutputHandler for Overlay {
         if let Some((prompt, _)) = self.active_prompt.as_ref().cloned() {
             self.update_prompt(Some(prompt), qh);
         }
+        if !self.canvas_items.is_empty() {
+            self.sync_canvas_surfaces(qh);
+        }
     }
 
     fn update_output(
@@ -2094,6 +2903,12 @@ impl OutputHandler for Overlay {
                 self.draw_prompt(i, now);
             }
         }
+        for i in 0..self.canvas_surfaces.len() {
+            if self.canvas_surfaces[i].output == output && self.canvas_surfaces[i].scale != scale {
+                self.canvas_surfaces[i].scale = scale;
+                self.draw_canvas_surface(i);
+            }
+        }
     }
 
     fn output_destroyed(
@@ -2105,6 +2920,7 @@ impl OutputHandler for Overlay {
         self.surfaces.retain(|s| s.output != output);
         self.badges.retain(|b| b.output != output);
         self.prompts.retain(|p| p.output != output);
+        self.canvas_surfaces.retain(|c| c.output != output);
         self.closed_outputs.remove(&output);
     }
 }
@@ -2115,6 +2931,8 @@ impl LayerShellHandler for Overlay {
             .retain(|b| b.layer.wl_surface() != layer.wl_surface());
         self.prompts
             .retain(|p| p.layer.wl_surface() != layer.wl_surface());
+        self.canvas_surfaces
+            .retain(|c| c.layer.wl_surface() != layer.wl_surface());
         if let Some(pos) = self
             .surfaces
             .iter()
@@ -2134,6 +2952,18 @@ impl LayerShellHandler for Overlay {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if let Some(ci) = self
+            .canvas_surfaces
+            .iter()
+            .position(|c| c.layer.wl_surface() == layer.wl_surface())
+        {
+            let (w, h) = configure.new_size;
+            if w > 0 && h > 0 {
+                self.canvas_surfaces[ci].size = Some((w, h));
+                self.draw_canvas_surface(ci);
+            }
+            return;
+        }
         if let Some(pi) = self
             .prompts
             .iter()
@@ -2500,5 +3330,47 @@ mod tests {
         drop(first);
         assert!(!overlay_running(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prompt_card_hides_every_canvas_item_and_lock_hides_its_connection() {
+        let keys: Vec<CanvasItemKey> = vec![
+            (1, 10, "bubble".into()),
+            (1, 10, "fake-steps".into()),
+            (2, 11, "other".into()),
+        ];
+        let mut locked = HashMap::new();
+        assert_eq!(
+            visible_canvas_keys(keys.iter(), &locked, false),
+            vec![0, 1, 2]
+        );
+        // A pending screen request's card: nothing of any session's canvas may cover it.
+        assert!(visible_canvas_keys(keys.iter(), &locked, true).is_empty());
+        locked.insert(1, true);
+        assert_eq!(visible_canvas_keys(keys.iter(), &locked, false), vec![2]);
+        assert!(visible_canvas_keys(keys.iter(), &locked, true).is_empty());
+    }
+
+    #[test]
+    fn canvas_redraw_coalescer_throttles_to_60fps() {
+        let t0 = Instant::now();
+        let mut c = CanvasRedrawCoalescer::new(CANVAS_FRAME_INTERVAL);
+        assert!(!c.take_due(t0));
+        assert!(c.time_until_due(t0).is_none());
+
+        // First mark draws immediately.
+        c.mark_dirty();
+        assert_eq!(c.time_until_due(t0), Some(Duration::ZERO));
+        assert!(c.take_due(t0));
+        assert!(!c.take_due(t0));
+
+        // Burst of streaming updates within 16 ms coalesces into a single future draw.
+        for ms in [2u64, 5, 10, 14] {
+            c.mark_dirty();
+            assert!(!c.take_due(t0 + Duration::from_millis(ms)));
+            assert!(c.time_until_due(t0 + Duration::from_millis(ms)).is_some());
+        }
+        assert!(c.take_due(t0 + CANVAS_FRAME_INTERVAL));
+        assert!(c.time_until_due(t0 + CANVAS_FRAME_INTERVAL).is_none());
     }
 }
