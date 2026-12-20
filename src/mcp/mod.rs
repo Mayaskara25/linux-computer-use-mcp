@@ -1985,8 +1985,14 @@ impl ClientSession {
         let result = self
             .exec_resolved_journaled(name, args, prefetched_windows, input)
             .await;
+        let mut result = result;
         if let Some(ctx) = journal_ctx {
             self.journal_end(ctx, &result);
+            if let Ok(content) = result.as_mut()
+                && self.journal.take_hint()
+            {
+                append_text(content, journal::REVIEW_HINT);
+            }
         }
         result
     }

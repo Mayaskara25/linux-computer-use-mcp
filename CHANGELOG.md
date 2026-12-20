@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format follows
   windows opened/closed/retitled after each action, which window keys went to, failures, and what appeared
   inside the window since the first reviewed action (an in-page panel, a message). One text call after a task
   instead of screenshots; it shows side effects such as an accidental "Bookmark this page" press.
+  After 3 input actions without a review, one reply carries a one-line hint naming it.
 - `target.near`: among several matches, pick the one closest to an element mentioning this text (same row
   first), e.g. `{name: "Details", role: "btn", near: "Order #4821"}`.
 - `serve --vision-only` (or `LINUX_DESKTOP_MCP_VISION_ONLY=1`): snapshots carry only a screenshot and input

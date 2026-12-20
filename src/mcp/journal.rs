@@ -80,7 +80,13 @@ pub(super) struct Journal {
     /// Sequence number of the first entry not yet reviewed.
     reviewed_to: usize,
     pub baseline: Option<Baseline>,
+    /// Whether this review period already carried the review hint.
+    hinted: bool,
 }
+
+/// Input actions after which a reply suggests `desktop_review` (once per review period).
+pub(super) const HINT_AFTER: usize = 3;
+pub(super) const REVIEW_HINT: &str = "(3+ input actions since the last check: when the task is done, desktop_review lists what each one changed, as text)";
 
 impl Journal {
     pub fn next_seq(&mut self) -> usize {
@@ -91,6 +97,15 @@ impl Journal {
     /// The sequence number the next recorded entry will get.
     pub fn upcoming_seq(&self) -> usize {
         self.next_seq + 1
+    }
+
+    /// Whether the reply to the action just pushed should carry the review hint (once per period).
+    pub fn take_hint(&mut self) -> bool {
+        if self.hinted || self.next_seq - self.reviewed_to < HINT_AFTER {
+            return false;
+        }
+        self.hinted = true;
+        true
     }
 
     pub fn push(&mut self, e: Entry) {
@@ -111,6 +126,7 @@ impl Journal {
             .cloned()
             .collect();
         self.reviewed_to = self.next_seq;
+        self.hinted = false;
         let skipped = picked.len().saturating_sub(MAX_REVIEW);
         (picked.into_iter().skip(skipped).collect(), skipped)
     }
@@ -538,7 +554,10 @@ mod tests {
                 windows: None,
             });
         }
+        assert!(j.take_hint());
+        assert!(!j.take_hint(), "once per review period");
         assert_eq!(j.take_for_review(false).0.len(), 3);
+        assert!(!j.take_hint(), "reset by a review");
         assert_eq!(j.take_for_review(false).0.len(), 0);
         assert_eq!(j.take_for_review(true).0.len(), 3);
         assert_eq!(
