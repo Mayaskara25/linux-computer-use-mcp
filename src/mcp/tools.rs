@@ -52,7 +52,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 17 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 19 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -326,6 +326,35 @@ pub fn tool_definitions() -> &'static Value {
                 "properties": { "ms": { "type": "integer" } },
                 "required": ["ms"]
             }
+        },
+        {
+            "name": "desktop_request_screen",
+            "description": "Ask user for a brief screen lease on a hidden window to run real-input steps; or poll/cancel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string", "description": "Hidden-workspace window ID or selector." },
+                    "reason": { "type": "string", "description": "Shown to the user on the prompt." },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "description": "Real-input steps (press/double_click/type/hotkey/scroll/drag).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" }
+                            },
+                            "required": ["tool"]
+                        }
+                    },
+                    "deadline_s": { "type": "number", "description": "Optional auto-deny seconds for time-bound tasks." },
+                    "wait_ms": { "type": "integer", "description": "Block up to ms for answer (default 0, max 30000)." },
+                    "request_id": { "type": "string", "description": "Poll or cancel an earlier request." },
+                    "cancel": { "type": "boolean", "description": "Cancel request_id." }
+                }
+            }
         }
     ])
     })
@@ -338,9 +367,9 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
-    /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor)
-    /// plus `desktop_review` (0.3.2).
-    const BYTES_BUDGET: usize = 12650;
+    /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
+    /// `desktop_review` (0.3.2), and `desktop_request_screen` (0.4 WP1).
+    const BYTES_BUDGET: usize = 13530;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -351,7 +380,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 19);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -371,6 +400,7 @@ mod tests {
             "desktop_ocr",
             "desktop_cursor",
             "desktop_review",
+            "desktop_request_screen",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }
