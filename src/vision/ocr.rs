@@ -261,6 +261,19 @@ fn tesseract_binary() -> &'static str {
 
 /// Run `tesseract <img> - -l eng --psm 11 tsv` on `img` and return its raw TSV stdout.
 pub async fn run_tesseract_tsv(img: &RgbImage) -> Result<String> {
+    run_tesseract(img, &["--psm", "11", "tsv"]).await
+}
+
+/// Run `tesseract <img> - -l eng --psm 13` (one raw line) and return its plain text: reads a
+/// short label in a tight crop, such as a pill button's, that page-layout modes miss.
+pub async fn run_tesseract_line(img: &RgbImage) -> Result<String> {
+    Ok(run_tesseract(img, &["--psm", "13"])
+        .await?
+        .trim()
+        .to_string())
+}
+
+async fn run_tesseract(img: &RgbImage, mode: &[&str]) -> Result<String> {
     let dir = crate::activity::state_dir();
     let img_clone = img.clone();
     let tmp = tokio::task::spawn_blocking(move || write_private_ppm(&dir, &img_clone))
@@ -270,7 +283,8 @@ pub async fn run_tesseract_tsv(img: &RgbImage) -> Result<String> {
     let mut cmd = tokio::process::Command::new(tesseract_binary());
     cmd.arg(&tmp.0)
         .arg("-")
-        .args(["-l", "eng", "--psm", "11", "tsv"])
+        .args(["-l", "eng"])
+        .args(mode)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

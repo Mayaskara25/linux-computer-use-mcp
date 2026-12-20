@@ -22,7 +22,7 @@ const POLL_MS: u64 = 120;
 const NAME_POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 8;
 /// Element cap of a name-target / wait walk (it also keeps off-screen page elements).
-const WALK_MAX_ELEMENTS: usize = 2000;
+pub(super) const WALK_MAX_ELEMENTS: usize = 2000;
 
 /// Parsed `target` object.
 #[derive(Debug, Clone)]

@@ -2640,7 +2640,7 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        input: Option<&mut InputState>,
+        mut input: Option<&mut InputState>,
         batch_activity: Option<&mut Option<activity::ActivityGuard>>,
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
@@ -2650,7 +2650,8 @@ impl ClientSession {
             }
             // Steps of an approved screen lease were shown to the user and allowed: not gated.
             if !self.in_screen_lease {
-                self.check_confirm_gate(name, args).await?;
+                self.check_confirm_gate(name, args, input.as_deref_mut())
+                    .await?;
             }
             self.check_shown_id(args)?;
             if !self.daemon.allowed_workspaces().is_empty() {
@@ -3478,7 +3479,12 @@ impl ClientSession {
     /// Save, ...) and say how to get it approved. The label is the element's name for
     /// `element_id`/`target`, and the OCR'd text under the point for raw coordinates (vision-only
     /// clients). Fails closed when coordinates can't be read. Keys are not gated.
-    async fn check_confirm_gate(&self, name: &str, args: &Value) -> Result<()> {
+    async fn check_confirm_gate(
+        &self,
+        name: &str,
+        args: &Value,
+        input: Option<&mut InputState>,
+    ) -> Result<()> {
         let labels = self.daemon.confirm_before();
         if labels.is_empty()
             || !matches!(
@@ -3504,21 +3510,33 @@ impl ClientSession {
             }
         } else if args.get("x").is_some() {
             let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
-            // The accessibility tree names the button under the point reliably (also for
-            // vision-only clients, which never see it); OCR covers apps without a tree.
-            if let Some(name) = self.a11y_name_at(x, y).await {
-                seen.push(name);
-            } else {
-                match self.ocr_text_at(x, y).await {
+            // The accessibility tree names the button under the point (also for vision-only
+            // clients, which never see it); OCR covers apps without a tree. When the tree names
+            // nothing gated, OCR still looks: a missed Save published a video.
+            #[cfg(debug_assertions)]
+            let skip_a11y = std::env::var_os("LINUX_DESKTOP_MCP_DEBUG_GATE_OCR_ONLY").is_some();
+            #[cfg(not(debug_assertions))]
+            let skip_a11y = false;
+            if !skip_a11y {
+                seen.extend(self.a11y_names_at(x, y).await);
+            }
+            if !seen
+                .iter()
+                .any(|t| confirm_gate_match(&labels, t).is_some())
+            {
+                match self.ocr_text_at(x, y, input).await {
                     Ok(lines) => seen.extend(lines),
-                    Err(e) => bail!(
+                    Err(e) if seen.is_empty() => bail!(
                         "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this \
                          click publishes, saves or posts, ask the user with desktop_request_screen \
                          instead."
                     ),
+                    Err(_) => {}
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        eprintln!("confirm gate: {name} saw {seen:?}");
         if let Some(text) = seen
             .iter()
             .find(|t| confirm_gate_match(&labels, t).is_some())
@@ -3570,7 +3588,14 @@ impl ClientSession {
 
     /// Name of the smallest named element under screen point `(x, y)` in the window there (the
     /// focused window when it contains the point), from a fresh accessibility walk.
-    async fn a11y_name_at(&self, x: i32, y: i32) -> Option<String> {
+    async fn a11y_names_at(&self, x: i32, y: i32) -> Vec<String> {
+        self.a11y_names_at_inner(x, y).await.unwrap_or_default()
+    }
+
+    /// Names of every on-screen element under `(x, y)` (a button, its label, its containers) in
+    /// the window a click there lands on. A full target walk: a big page (YouTube Studio) can
+    /// put the button past a display snapshot's element budget.
+    async fn a11y_names_at_inner(&self, x: i32, y: i32) -> Option<Vec<String>> {
         let a11y = self.daemon.ensure_a11y().await.ok()?;
         let ws = self.daemon.backend.list_windows().await.ok()?;
         // A click lands on a window of a visible workspace; hidden ones may cover the same point.
@@ -3590,21 +3615,46 @@ impl ClientSession {
             .find(|w| w.focused)
             .or_else(|| ws.iter().find(on_screen))?;
         let snap = a11y
-            .snapshot_window_in(Some(win), &ws, 2000, crate::a11y::DEFAULT_MAX_DEPTH)
+            .snapshot_window_opts(
+                Some(win),
+                &ws,
+                targets::WALK_MAX_ELEMENTS,
+                crate::a11y::DEFAULT_MAX_DEPTH,
+                true,
+            )
             .await
             .ok()?;
-        snap.elements
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "confirm gate: walk of `{}` visited={} elements={} at ({x}, {y})",
+            win.title,
+            snap.visited_nodes,
+            snap.elements.elements().len()
+        );
+        let mut hits: Vec<&crate::a11y::element_map::UiElement> = snap
+            .elements
             .elements()
             .iter()
             .filter(|e| !e.offscreen && !e.name.trim().is_empty() && e.rect.contains(x, y))
-            .min_by_key(|e| u64::from(e.rect.width) * u64::from(e.rect.height))
-            .map(|e| e.name.clone())
+            .collect();
+        // Smallest first: the button before the dialog around it.
+        hits.sort_by_key(|e| u64::from(e.rect.width) * u64::from(e.rect.height));
+        Some(hits.into_iter().map(|e| e.name.clone()).collect())
     }
 
     /// OCR the text lines under screen point `(x, y)` (a 320x48 box around it).
-    async fn ocr_text_at(&self, x: i32, y: i32) -> Result<Vec<String>> {
+    async fn ocr_text_at(
+        &self,
+        x: i32,
+        y: i32,
+        input: Option<&mut InputState>,
+    ) -> Result<Vec<String>> {
         let bounds = self.daemon.desktop_bounds_cached().await?;
         let rect = ocr_box(x, y, bounds);
+        #[cfg(not(test))]
+        self.park_pointer_off(rect, bounds, input).await;
+        #[cfg(test)]
+        let _ = input;
         let img = self.daemon.backend.capture_screen(Some(rect)).await?;
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 {
@@ -3634,7 +3684,8 @@ impl ClientSession {
                 ));
             }
         }
-        Ok(lines
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut texts: Vec<String> = lines
             .into_iter()
             .filter(|l| {
                 let r = l.rect;
@@ -3644,7 +3695,62 @@ impl ClientSession {
                     && y < r.y + r.height as i32 + 8
             })
             .map(|l| l.text)
-            .collect())
+            .collect();
+        // Page-layout OCR reads nothing on YouTube's dark-mode pill buttons (a gated Save went
+        // through): read the label in a tight box around the point as one line too.
+        #[cfg(not(test))]
+        {
+            let tight = Rect::new(x - 60, y - 20, 120, 40);
+            let (ox, oy) = (tight.x - rect.x, tight.y - rect.y);
+            let (x0, y0) = (ox.clamp(0, w as i32) as u32, oy.clamp(0, h as i32) as u32);
+            let x1 = ((ox + 120).clamp(0, w as i32) as u32).max(x0);
+            let y1 = ((oy + 40).clamp(0, h as i32) as u32).max(y0);
+            if x1 - x0 >= 16 && y1 - y0 >= 8 {
+                let crop = image::imageops::crop_imm(&img, x0, y0, x1 - x0, y1 - y0).to_image();
+                if let Ok(t) = ocr::run_tesseract_line(&ocr_point_pass(&crop)).await
+                    && !t.is_empty()
+                {
+                    texts.push(t);
+                }
+            }
+        }
+        Ok(texts)
+    }
+
+    /// Screenshots include the pointer, and a button under it changes colour: a pointer left on
+    /// a Save button (an agent clicking the same spot) made OCR read "k@h" instead of "Save".
+    /// Move it just outside `rect` and let the hover clear; the click moves it back.
+    #[cfg(not(test))]
+    async fn park_pointer_off(&self, rect: Rect, bounds: Rect, input: Option<&mut InputState>) {
+        let Ok(Some((px, py))) = self.daemon.backend.cursor_pos().await else {
+            return;
+        };
+        let near = Rect::new(rect.x - 24, rect.y - 24, rect.width + 48, rect.height + 48);
+        if !near.contains(px, py) {
+            return;
+        }
+        let above = rect.y - 32;
+        let below = rect.y + rect.height as i32 + 32;
+        let ty = if above >= bounds.y {
+            above
+        } else {
+            below.min(bounds.y + bounds.height as i32 - 1)
+        };
+        let moved = match input {
+            Some(inp) => inp.move_pointer_for_restore(&self.daemon, px, ty).await,
+            None => match tokio::time::timeout(
+                Duration::from_millis(500),
+                self.daemon.input_lock.lock(),
+            )
+            .await
+            {
+                Ok(mut inp) => inp.move_pointer_for_restore(&self.daemon, px, ty).await,
+                Err(_) => return,
+            },
+        };
+        if moved.is_ok() {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     pub(super) fn resolve_target(
@@ -4658,7 +4764,7 @@ impl ClientSession {
                     format!("desktop_{tool}")
                 };
                 if self
-                    .check_confirm_gate(&tool, args)
+                    .check_confirm_gate(&tool, args, None)
                     .await
                     .is_err_and(|e| e.to_string().contains("needs the user's approval"))
                 {
@@ -6991,6 +7097,29 @@ async fn run_session_writer<W: AsyncWriteExt + Unpin>(
             }
         }
     }
+}
+
+/// A tight crop around a click point, made legible for one-line OCR: grey, 3x Lanczos, and a
+/// 20 px border in the crop's corner colour (tesseract misreads text that touches the edge).
+#[cfg_attr(test, allow(dead_code))]
+fn ocr_point_pass(img: &image::RgbImage) -> image::RgbImage {
+    let gray = image::imageops::grayscale(img);
+    let big = image::imageops::resize(
+        &gray,
+        gray.width() * 3,
+        gray.height() * 3,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let bg = big.get_pixel(0, 0).0[0];
+    let pad = 20;
+    image::RgbImage::from_fn(big.width() + 2 * pad, big.height() + 2 * pad, |px, py| {
+        let v = if px < pad || py < pad || px >= big.width() + pad || py >= big.height() + pad {
+            bg
+        } else {
+            big.get_pixel(px - pad, py - pad).0[0]
+        };
+        image::Rgb([v, v, v])
+    })
 }
 
 /// A 3x enlarged black-on-white copy of `img` for OCR: pixels brighter than the threshold (light

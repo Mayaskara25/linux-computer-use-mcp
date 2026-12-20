@@ -89,6 +89,13 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **`--confirm-before` let a Save click through in vision mode:** the agent had clicked Next three
+  times at the same spot, so the pointer rested on the button when it became Save; screenshots include
+  the pointer and the button changes colour on hover, so OCR read "k@h". The gate now moves the pointer
+  just off the box it reads (the click moves it back), adds a one-line OCR pass of a tight crop around
+  the point (page-layout OCR reads nothing on YouTube's dark-mode pill buttons), checks every named
+  element under the point rather than the smallest one, and still runs OCR when the accessibility tree
+  names nothing gated. Reproduced and verified on YouTube Studio's Save button.
 - **Fewer, steadier screen leases:** a lease starts once the pointer has been still for 0.3 s after Allow
   (three leases of one run aborted on the hand still moving from the click); an element scrolled out of
   view is scrolled in through AT-SPI before the real click instead of refused (an agent had asked for a
