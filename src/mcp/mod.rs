@@ -3529,6 +3529,34 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Screen centre of `el` now: re-walk the session window (shown by a lease) and find the same
+    /// accessible object. Retries briefly while the page lays out after being shown.
+    async fn live_center(&self, el: &crate::a11y::element_map::UiElement) -> Option<(i32, i32)> {
+        let a11y = self.daemon.ensure_a11y().await.ok()?;
+        for _ in 0..4 {
+            let ws = self.daemon.backend.list_windows().await.ok()?;
+            let win = ws
+                .iter()
+                .find(|w| Some(w.id.as_str()) == self.window_key.as_deref())?;
+            if let Ok(snap) = a11y
+                .snapshot_window_in(Some(win), &ws, 2000, crate::a11y::DEFAULT_MAX_DEPTH)
+                .await
+                && let Some(now) = snap
+                    .elements
+                    .elements()
+                    .iter()
+                    .find(|e| e.bus == el.bus && e.path == el.path)
+                && !now.offscreen
+                && now.rect.width > 1
+                && now.rect.height > 1
+            {
+                return Some(now.rect.center());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        None
+    }
+
     /// OCR the text lines under screen point `(x, y)` (a 320x48 box around it).
     async fn ocr_text_at(&self, x: i32, y: i32) -> Result<Vec<String>> {
         let rect = Rect::new((x - 160).max(0), (y - 24).max(0), 320, 48);
@@ -5578,10 +5606,21 @@ impl ClientSession {
                 }
             }
 
-            if el.offscreen {
-                bail!("{}", offscreen_no_click(&el.name));
-            }
-            let (x, y) = el.rect.center();
+            // In an approved lease the user allowed a real click (file pickers and other
+            // user-activation gated actions ignore AT-SPI actions), and the snapshot was taken
+            // while the window was hidden: click where the element is now.
+            let (x, y) = if self.in_screen_lease {
+                match self.live_center(&el).await {
+                    Some(p) => p,
+                    None if el.offscreen => bail!("{}", offscreen_no_click(&el.name)),
+                    None => el.rect.center(),
+                }
+            } else {
+                if el.offscreen {
+                    bail!("{}", offscreen_no_click(&el.name));
+                }
+                el.rect.center()
+            };
             self.daemon.check_point_workspace(x, y, prefetched).await?;
 
             // Text fields get a real click (caret and keyboard focus for the typing that usually
@@ -5591,6 +5630,7 @@ impl ClientSession {
                 && !el.bus.is_empty()
                 && !click_field
                 && auto.is_none()
+                && !self.in_screen_lease
             {
                 let allow_sel = is_selectable_item_role(&el.role);
                 let pkey = self.profile_key_from_windows(prefetched);

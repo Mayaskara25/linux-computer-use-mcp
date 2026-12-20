@@ -88,6 +88,9 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Lease steps click for real:** a press on an element inside an approved screen lease is a real pointer
+  click at the element's position re-read after the window is shown, not its AT-SPI action (Firefox
+  opens file pickers only on a real click, and positions read while the window was hidden can be stale).
 - **Page text in snapshots:** leaf web `<div>`s are listed with their text on the cache path too, so
   confirmations and validation messages ("Your response has been recorded.") are readable without a
   screenshot.
