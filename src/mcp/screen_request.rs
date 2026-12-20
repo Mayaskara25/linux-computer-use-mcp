@@ -23,18 +23,28 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
 
+use super::events::{HandoverEvent, HandoverEventState};
 use super::{
     ClientSession, InputState, SharedDaemon, ShotTransform, USER_MOVED_THRESHOLD_PX,
     read_bounded_line_with_partial_timeout, remove_stale_socket, windows_matching,
 };
 use crate::a11y::element_map::ElementMap;
-use crate::activity::{self, ActiveLease, PendingPrompt};
+use crate::activity::{self, ActiveLease, HandoverCandidate, PendingPrompt, PromptKind};
 use crate::types::WindowInfo;
 
 pub const DEFAULT_LEASE_MAX_MS: u64 = 10_000;
 pub const HARD_LEASE_MAX_MS: u64 = 30_000;
 pub const MAX_SCREEN_REQUEST_STEPS: usize = 10;
 pub const MAX_WAIT_MS: u64 = 30_000;
+/// Grace period after a handover's stated estimate passes without an update before ending it.
+pub const HANDOVER_GRACE: Duration = Duration::from_secs(15);
+/// Maximum seconds allowed in a single handover estimate update (sanity bound, not a total cap).
+pub const MAX_HANDOVER_ESTIMATE_S: u64 = 1800;
+/// Time a user-offered handover waits for the agent's initial `estimate_s` before ending.
+pub const USER_OFFERED_ESTIMATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Window in which 2 approved step requests for the same window trigger the handover repetition nudge.
+pub const REPETITION_WINDOW: Duration = Duration::from_secs(5 * 60);
+pub const REPETITION_THRESHOLD: usize = 2;
 const MAX_STORED_REQUESTS: usize = 100;
 const MAX_REASON_CHARS: usize = 240;
 const MAX_APPROVE_LINE_BYTES: usize = 4096;
@@ -48,17 +58,20 @@ const LEASE_LINGER: Duration = Duration::from_millis(1500);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const PENDING_REAL_INPUT_BLOCK: &str = "Input blocked: a screen request is waiting for the user (real input is disabled until it is answered, expired, or cancelled; background AT-SPI calls stay allowed)";
+pub const HANDOVER_OTHER_SESSION_BLOCK: &str = "Input blocked: another session has an active screen handover (background AT-SPI calls stay allowed)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RequestStatus {
     Pending,
     Approved,
+    Active,
     Denied,
     Expired,
     Cancelled,
     Done,
     Aborted,
+    Ended,
 }
 
 impl RequestStatus {
@@ -66,18 +79,25 @@ impl RequestStatus {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
+            Self::Active => "active",
             Self::Denied => "denied",
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
             Self::Done => "done",
             Self::Aborted => "aborted",
+            Self::Ended => "ended",
         }
     }
 
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Denied | Self::Expired | Self::Cancelled | Self::Done | Self::Aborted
+            Self::Denied
+                | Self::Expired
+                | Self::Cancelled
+                | Self::Done
+                | Self::Aborted
+                | Self::Ended
         )
     }
 }
@@ -138,6 +158,12 @@ pub struct ScreenRequestSnapshot {
     pub window_label: String,
     #[serde(skip)]
     pub reason: String,
+    #[serde(default)]
+    pub mode: PromptKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
     pub status: RequestStatus,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub results: Vec<StepResult>,
@@ -152,7 +178,16 @@ impl ScreenRequestSnapshot {
     pub fn to_json_value(&self) -> Value {
         let mut obj = serde_json::Map::new();
         obj.insert("request_id".into(), json!(self.request_id));
+        if self.mode == PromptKind::Handover {
+            obj.insert("mode".into(), json!("handover"));
+        }
         obj.insert("status".into(), json!(self.status));
+        if let Some(est) = self.estimate_s {
+            obj.insert("estimate_s".into(), json!(est));
+        }
+        if let Some(ref why) = self.end_reason {
+            obj.insert("reason".into(), json!(why));
+        }
         if matches!(self.status, RequestStatus::Done | RequestStatus::Aborted)
             || !self.results.is_empty()
         {
@@ -169,11 +204,32 @@ impl ScreenRequestSnapshot {
     }
 }
 
-/// Wire payload written by the overlay or notification handler to `approve-<pid>.sock`.
+/// Wire payload written by the overlay, notification handler, or `takeback` CLI to
+/// `approve-<pid>.sock`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalDecision {
+    #[serde(default)]
     pub request_id: String,
+    /// `"allow"` | `"deny"` | `"handover"` | `"offer_handover"` | `"takeback"`.
     pub decision: String,
+    /// Target session ID for `"offer_handover"` (clicked on the overlay's session picker card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u64>,
+    /// Target window ID for `"offer_handover"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+}
+
+/// Lightweight snapshot of the currently active handover, used by `ClientSession` to confine
+/// real input to the handover window without holding `ScreenRequestManager`'s mutex.
+#[derive(Debug, Clone)]
+pub struct HandoverInfo {
+    pub request_id: String,
+    pub session_id: u64,
+    pub window_id: String,
+    pub window_class: String,
+    pub window_workspace: String,
+    pub window_pid: Option<i32>,
 }
 
 /// Only these real-input tools are permitted inside a `desktop_request_screen` lease.
@@ -457,6 +513,12 @@ struct RequestEntry {
     request_id: String,
     seed: SessionSeed,
     reason: String,
+    kind: PromptKind,
+    estimate_s: Option<u64>,
+    offer_handover: bool,
+    /// Set on the 2nd+ approved step request for the same window within 5 minutes so the
+    /// completed lease's result carries the repetition handover hint.
+    handover_nudge: bool,
     steps: Vec<StepSpec>,
     created_ms: u64,
     deadline_ms: Option<u64>,
@@ -465,6 +527,7 @@ struct RequestEntry {
     results: Vec<StepResult>,
     lease_ms: Option<u64>,
     aborted_at_step: Option<usize>,
+    end_reason: Option<String>,
     note: String,
     journaled: bool,
     notify: Arc<Notify>,
@@ -478,6 +541,9 @@ impl RequestEntry {
             window_id: self.seed.window_id.clone(),
             window_label: self.seed.window_label(),
             reason: self.reason.clone(),
+            mode: self.kind,
+            estimate_s: self.estimate_s,
+            end_reason: self.end_reason.clone(),
             status: self.status,
             results: self.results.clone(),
             lease_ms: self.lease_ms,
@@ -495,6 +561,54 @@ impl RequestEntry {
             created_ms: self.created_ms,
             deadline_ms: self.deadline_ms,
             daemon_pid,
+            kind: self.kind,
+            estimate_s: self.estimate_s,
+            offer_handover: self.offer_handover,
+        }
+    }
+}
+
+struct ActiveHandover {
+    request_id: String,
+    session_id: u64,
+    window_id: String,
+    window_class: String,
+    window_label: String,
+    window_workspace: String,
+    window_pid: Option<i32>,
+    started_at: tokio::time::Instant,
+    estimate_s: Option<u64>,
+    estimate_expires_at: tokio::time::Instant,
+    hard_ends_at: tokio::time::Instant,
+    estimate_expires_wall_ms: u64,
+    estimate_updated_wall_ms: Option<u64>,
+    hard_ends_wall_ms: u64,
+    awaiting_estimate: bool,
+    restore_guard: Option<RestoreGuard>,
+}
+
+impl ActiveHandover {
+    fn info(&self) -> HandoverInfo {
+        HandoverInfo {
+            request_id: self.request_id.clone(),
+            session_id: self.session_id,
+            window_id: self.window_id.clone(),
+            window_class: self.window_class.clone(),
+            window_workspace: self.window_workspace.clone(),
+            window_pid: self.window_pid,
+        }
+    }
+
+    fn to_active_lease(&self) -> ActiveLease {
+        ActiveLease {
+            request_id: self.request_id.clone(),
+            window_label: self.window_label.clone(),
+            ends_at_ms: self.estimate_expires_wall_ms,
+            handover: true,
+            daemon_pid: std::process::id(),
+            estimate_updated_ms: self.estimate_updated_wall_ms,
+            hard_ends_at_ms: Some(self.hard_ends_wall_ms),
+            awaiting_estimate: self.awaiting_estimate,
         }
     }
 }
@@ -507,6 +621,20 @@ struct ManagerState {
     pending_by_session: HashMap<u64, String>,
     active_lease_id: Option<String>,
     lease_cancel: Option<Arc<AtomicBool>>,
+    active_handover: Option<ActiveHandover>,
+    /// True while `start_handover` is focusing the window, preventing double-starts.
+    handover_starting: bool,
+    /// Reason the last handover ended per session (reported once on the session's next real-input
+    /// attempt as `Input blocked: handover ended (<reason>)`).
+    last_ended_handover: HashMap<u64, String>,
+    /// One-time note appended to the owning session's next tool result after a user-offered
+    /// handover (asks for `estimate_s` within 20 s).
+    pending_handover_note: HashMap<u64, String>,
+    /// Connected sessions that have a session window (published for `linux-desktop-mcp handover`).
+    session_candidates: HashMap<u64, HandoverCandidate>,
+    /// Timestamps of approved step requests per `(session_id, window_id)` for the 5-minute
+    /// repetition nudge.
+    approved_step_history: HashMap<(u64, String), Vec<tokio::time::Instant>>,
     approve_abort: Option<tokio::task::AbortHandle>,
     watcher_running: bool,
 }
@@ -514,7 +642,7 @@ struct ManagerState {
 impl ManagerState {
     fn oldest_pending_prompt(&self, daemon_pid: u32) -> Option<PendingPrompt> {
         if self.active_lease_id.is_some() {
-            // Never present a clickable Allow/Deny prompt while a lease is driving the pointer.
+            // Never present a clickable Allow/Deny prompt while a step lease is driving the pointer.
             return None;
         }
         self.order
@@ -525,19 +653,63 @@ impl ManagerState {
     }
 
     fn next_deadline(&self) -> Option<tokio::time::Instant> {
-        self.requests
+        let prompt_dl = self
+            .requests
             .values()
             .filter(|e| e.status == RequestStatus::Pending)
             .filter_map(|e| e.deadline_at)
-            .min()
+            .min();
+        let handover_dl = self.active_handover.as_ref().map(|h| h.hard_ends_at);
+        match (prompt_dl, handover_dl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn has_active_work(&self) -> bool {
         self.active_lease_id.is_some()
+            || self.active_handover.is_some()
+            || self.handover_starting
             || self
                 .requests
                 .values()
                 .any(|e| e.status == RequestStatus::Pending)
+    }
+
+    fn recent_approved_steps(
+        &mut self,
+        session_id: u64,
+        window_id: &str,
+        now: tokio::time::Instant,
+    ) -> usize {
+        let key = (session_id, window_id.to_string());
+        if let Some(times) = self.approved_step_history.get_mut(&key) {
+            times.retain(|t| now.saturating_duration_since(*t) <= REPETITION_WINDOW);
+            times.len()
+        } else {
+            0
+        }
+    }
+
+    fn record_approved_step(
+        &mut self,
+        session_id: u64,
+        window_id: &str,
+        now: tokio::time::Instant,
+    ) -> usize {
+        let key = (session_id, window_id.to_string());
+        let times = self.approved_step_history.entry(key).or_default();
+        times.retain(|t| now.saturating_duration_since(*t) <= REPETITION_WINDOW);
+        times.push(now);
+        times.len()
+    }
+
+    fn sorted_candidates(&self) -> Vec<HandoverCandidate> {
+        let mut out: Vec<HandoverCandidate> = self.session_candidates.values().cloned().collect();
+        out.sort_by_key(|c| (c.daemon_pid, c.session_id));
+        out
     }
 
     fn expire_due(&mut self, now: tokio::time::Instant) -> Vec<ScreenRequestSnapshot> {
@@ -618,6 +790,85 @@ impl ScreenRequestManager {
         daemon.activity.set_pending_prompt(prompt);
     }
 
+    fn sync_active_lease(&self, daemon: &SharedDaemon) {
+        let lease = {
+            let st = self.lock();
+            st.active_handover
+                .as_ref()
+                .map(ActiveHandover::to_active_lease)
+        };
+        daemon.activity.set_active_lease(lease);
+    }
+
+    /// Snapshot of the currently active handover, if any.
+    pub fn active_handover(&self) -> Option<HandoverInfo> {
+        let st = self.lock();
+        st.active_handover.as_ref().map(ActiveHandover::info)
+    }
+
+    /// True if `session_id` currently owns an active handover.
+    pub fn is_handover_owner(&self, session_id: u64) -> bool {
+        let st = self.lock();
+        st.active_handover
+            .as_ref()
+            .is_some_and(|h| h.session_id == session_id)
+    }
+
+    /// Check if `session_id`'s handover just ended and consume the reason once for reporting
+    /// `Input blocked: handover ended (<reason>)` on its next real-input attempt.
+    pub fn take_ended_handover_reason(&self, session_id: u64) -> Option<String> {
+        let mut st = self.lock();
+        st.last_ended_handover.remove(&session_id)
+    }
+
+    /// Check if a user-offered handover queued a one-time note for `session_id`'s next tool result.
+    pub fn take_pending_handover_note(&self, session_id: u64) -> Option<String> {
+        let mut st = self.lock();
+        st.pending_handover_note.remove(&session_id)
+    }
+
+    /// Register or update a connected session that has a session window (for the `handover`
+    /// picker card). Starts `approve-<pid>.sock` if activity publishing is enabled.
+    pub fn update_session_candidate(&self, daemon: &Arc<SharedDaemon>, cand: HandoverCandidate) {
+        let (candidates, need_listener) = {
+            let mut st = self.lock();
+            st.session_candidates.insert(cand.session_id, cand);
+            let need = daemon.activity.publishing() && st.approve_abort.is_none();
+            (st.sorted_candidates(), need)
+        };
+        daemon.activity.set_handover_candidates(candidates);
+        if need_listener {
+            self.ensure_approve_listener(daemon);
+        }
+    }
+
+    /// Start the `approve-<pid>.sock` listener if not already running (safe to call repeatedly).
+    pub fn start_approve_listener(&self, daemon: &Arc<SharedDaemon>) {
+        self.ensure_approve_listener(daemon);
+    }
+
+    /// Check whether an active handover has passed its hard end time (`estimate + HANDOVER_GRACE`,
+    /// or 20 s for an unacknowledged user-offered handover) and end it synchronously/async.
+    pub async fn expire_handover_if_due(&self, daemon: &Arc<SharedDaemon>) {
+        let reason = {
+            let st = self.lock();
+            st.active_handover.as_ref().and_then(|h| {
+                if tokio::time::Instant::now() >= h.hard_ends_at {
+                    Some(if h.awaiting_estimate {
+                        "no estimate received"
+                    } else {
+                        "estimate passed"
+                    })
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(why) = reason {
+            let _ = self.end_handover(daemon, why, None, false).await;
+        }
+    }
+
     /// True if any request is currently pending user approval (refreshes expired deadlines and
     /// panic stop first).
     pub fn has_pending(&self, daemon: &SharedDaemon) -> bool {
@@ -645,11 +896,14 @@ impl ScreenRequestManager {
 
     /// Create a new pending screen request (replacing any earlier pending request from the same
     /// session). Starts the `approve-<pid>.sock` listener and supervisor watcher if needed.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_request(
         &self,
         daemon: &Arc<SharedDaemon>,
         seed: SessionSeed,
         reason: String,
+        kind: PromptKind,
+        estimate_s: Option<u64>,
         steps: Vec<StepSpec>,
         deadline: Option<Duration>,
     ) -> ScreenRequestSnapshot {
@@ -675,17 +929,37 @@ impl ScreenRequestManager {
                 to_publish.push(old.snapshot());
             }
 
-            let note = match deadline {
-                Some(d) => format!(
+            // Repetition nudge: after 2 approved step requests for one window within 5 minutes,
+            // the next step request's card also shows "Let it finish" even without estimate_s.
+            let offer_handover = match kind {
+                PromptKind::Handover => false,
+                PromptKind::Steps => {
+                    estimate_s.is_some()
+                        || st.recent_approved_steps(seed.session_id, &seed.window_id, now_inst)
+                            >= REPETITION_THRESHOLD
+                }
+            };
+
+            let note = match (kind, deadline) {
+                (PromptKind::Handover, Some(d)) => format!(
+                    "Waiting for user handover approval (auto-expires in {} s). Continue background work or poll with request_id.",
+                    d.as_secs().max(1)
+                ),
+                (PromptKind::Handover, None) => "Waiting for user handover approval on the screen overlay. Continue background work or poll with request_id.".to_string(),
+                (PromptKind::Steps, Some(d)) => format!(
                     "Waiting for user approval (auto-expires in {} s). Continue background work or poll with request_id.",
                     d.as_secs().max(1)
                 ),
-                None => "Waiting for user approval on the screen overlay. Continue background work or poll with request_id.".to_string(),
+                (PromptKind::Steps, None) => "Waiting for user approval on the screen overlay. Continue background work or poll with request_id.".to_string(),
             };
             let entry = RequestEntry {
                 request_id: request_id.clone(),
                 seed: seed.clone(),
                 reason,
+                kind,
+                estimate_s,
+                offer_handover,
+                handover_nudge: false,
                 steps,
                 created_ms: now_wall,
                 deadline_ms,
@@ -694,6 +968,7 @@ impl ScreenRequestManager {
                 results: Vec::new(),
                 lease_ms: None,
                 aborted_at_step: None,
+                end_reason: None,
                 note,
                 journaled: false,
                 notify: Arc::new(Notify::new()),
@@ -796,27 +1071,86 @@ impl ScreenRequestManager {
         Ok(snap)
     }
 
-    /// Cancel any pending request belonging to a session that just disconnected.
+    /// Clean up a disconnecting session: remove it from handover candidates, cancel any pending
+    /// request, and end any active handover it owns (restoring the user's screen).
     pub fn cancel_session_pending(&self, daemon: &SharedDaemon, session_id: u64) {
-        let mut st = self.lock();
-        if let Some(req_id) = st.pending_by_session.remove(&session_id)
-            && let Some(entry) = st.requests.get_mut(&req_id)
-            && entry.status == RequestStatus::Pending
-        {
-            entry.status = RequestStatus::Cancelled;
-            entry.note = "Cancelled (client disconnected).".to_string();
-            entry.notify.notify_waiters();
-            self.sync_overlay_prompt(daemon, &st);
+        let (candidates, ended_event, dropped_guard) = {
+            let mut st = self.lock();
+            let cand_removed = st.session_candidates.remove(&session_id).is_some();
+            st.pending_handover_note.remove(&session_id);
+            st.last_ended_handover.remove(&session_id);
+            if let Some(req_id) = st.pending_by_session.remove(&session_id)
+                && let Some(entry) = st.requests.get_mut(&req_id)
+                && entry.status == RequestStatus::Pending
+            {
+                entry.status = RequestStatus::Cancelled;
+                entry.note = "Cancelled (client disconnected).".to_string();
+                entry.notify.notify_waiters();
+                self.sync_overlay_prompt(daemon, &st);
+            }
+            let mut ended_ev = None;
+            let mut guard = None;
+            if st
+                .active_handover
+                .as_ref()
+                .is_some_and(|h| h.session_id == session_id)
+                && let Some(mut h) = st.active_handover.take()
+            {
+                guard = h.restore_guard.take();
+                let elapsed_ms = h.started_at.elapsed().as_millis() as u64;
+                let reason = "session disconnected".to_string();
+                let note = format!("Handover ended ({reason}); screen restored.");
+                if let Some(entry) = st.requests.get_mut(&h.request_id) {
+                    entry.status = RequestStatus::Ended;
+                    entry.lease_ms = Some(elapsed_ms);
+                    entry.end_reason = Some(reason.clone());
+                    entry.note = note.clone();
+                    entry.notify.notify_waiters();
+                }
+                ended_ev = Some(HandoverEvent {
+                    session_id: h.session_id,
+                    request_id: h.request_id,
+                    window_id: h.window_id,
+                    state: HandoverEventState::Ended,
+                    estimate_s: h.estimate_s,
+                    reason: Some(reason),
+                    note,
+                });
+                self.sync_overlay_prompt(daemon, &st);
+            }
+            let cands = cand_removed.then(|| st.sorted_candidates());
+            (cands, ended_ev, guard)
+        };
+        if let Some(cands) = candidates {
+            daemon.activity.set_handover_candidates(cands);
         }
+        if let Some(ev) = ended_event {
+            daemon.activity.set_active_lease(None);
+            daemon.events.publish_handover_event(&ev);
+            self.watcher_notify.notify_one();
+        }
+        // Dropping `dropped_guard` spawns `restore_desktop` on the current tokio runtime.
+        drop(dropped_guard);
     }
 
-    /// Record a user's Allow/Deny decision (from the overlay or notification handler).
-    /// Idempotent if the request is no longer pending.
+    /// Record a user's Allow/Deny decision (backwards-compatible wrapper around `decide_action`).
     pub fn decide(
         &self,
         daemon: &Arc<SharedDaemon>,
         request_id: &str,
         allow: bool,
+    ) -> Result<RequestStatus> {
+        self.decide_action(daemon, request_id, if allow { "allow" } else { "deny" })
+    }
+
+    /// Record a user's decision from the overlay or notification handler:
+    /// `"allow"` (step lease), `"handover"` (Hand over / Let it finish), or `"deny"`.
+    /// Idempotent if the request is no longer pending.
+    pub fn decide_action(
+        &self,
+        daemon: &Arc<SharedDaemon>,
+        request_id: &str,
+        decision: &str,
     ) -> Result<RequestStatus> {
         if activity::stop_active(daemon.activity.dir()) {
             self.deny_all_for_stop(daemon);
@@ -828,39 +1162,93 @@ impl ScreenRequestManager {
                 .ok_or_else(|| anyhow!("Unknown screen request: `{request_id}`"));
         }
 
-        let (status, spawn_lease, to_publish) = {
+        enum SpawnKind {
+            None,
+            StepLease,
+            Handover { needs_estimate: bool },
+        }
+
+        let now_inst = tokio::time::Instant::now();
+        let (status, spawn_kind, to_publish) = {
             let mut st = self.lock();
-            let mut to_publish = st.expire_due(tokio::time::Instant::now());
-            let (sid, status, spawn, decided_snap) = {
-                let Some(entry) = st.requests.get_mut(request_id) else {
-                    drop(st);
-                    for ev in &to_publish {
-                        daemon.events.publish_screen_event(ev);
-                    }
-                    bail!("Unknown screen request: `{request_id}`");
-                };
-                if entry.status != RequestStatus::Pending {
-                    let s = entry.status;
-                    drop(st);
-                    for ev in &to_publish {
-                        daemon.events.publish_screen_event(ev);
-                    }
-                    return Ok(s);
+            let mut to_publish = st.expire_due(now_inst);
+            if decision == "handover" && (st.active_handover.is_some() || st.handover_starting) {
+                drop(st);
+                for ev in &to_publish {
+                    daemon.events.publish_screen_event(ev);
                 }
-                let sid = entry.seed.session_id;
-                let spawn = if allow {
-                    entry.status = RequestStatus::Approved;
-                    entry.note = "Approved by user; lease is running.".to_string();
-                    entry.notify.notify_waiters();
-                    true
-                } else {
-                    entry.status = RequestStatus::Denied;
-                    entry.note = "Denied by user.".to_string();
-                    entry.notify.notify_waiters();
-                    false
-                };
-                (sid, entry.status, spawn, entry.snapshot())
+                bail!("A handover is already active");
+            }
+            let Some(entry) = st.requests.get(request_id) else {
+                drop(st);
+                for ev in &to_publish {
+                    daemon.events.publish_screen_event(ev);
+                }
+                bail!("Unknown screen request: `{request_id}`");
             };
+            if entry.status != RequestStatus::Pending {
+                let s = entry.status;
+                drop(st);
+                for ev in &to_publish {
+                    daemon.events.publish_screen_event(ev);
+                }
+                return Ok(s);
+            }
+            if decision == "allow" && entry.kind == PromptKind::Handover {
+                drop(st);
+                for ev in &to_publish {
+                    daemon.events.publish_screen_event(ev);
+                }
+                bail!("Handover request `{request_id}` must be answered with `handover` or `deny`");
+            }
+            let sid = entry.seed.session_id;
+            let wid = entry.seed.window_id.clone();
+            let needs_est = entry.estimate_s.is_none();
+
+            let record_nudge = if decision == "allow" {
+                st.record_approved_step(sid, &wid, now_inst) >= REPETITION_THRESHOLD
+            } else {
+                false
+            };
+
+            let (status, spawn, decided_snap) = {
+                let entry = st.requests.get_mut(request_id).expect("checked above");
+                let spawn = match decision {
+                    "allow" => {
+                        entry.status = RequestStatus::Approved;
+                        entry.handover_nudge = record_nudge;
+                        entry.note = "Approved by user; lease is running.".to_string();
+                        entry.notify.notify_waiters();
+                        SpawnKind::StepLease
+                    }
+                    "handover" => {
+                        entry.kind = PromptKind::Handover;
+                        entry.status = RequestStatus::Approved;
+                        entry.note = "Handover approved by user; switching to window.".to_string();
+                        entry.notify.notify_waiters();
+                        SpawnKind::Handover {
+                            needs_estimate: needs_est,
+                        }
+                    }
+                    "deny" => {
+                        entry.status = RequestStatus::Denied;
+                        entry.note = "Denied by user.".to_string();
+                        entry.notify.notify_waiters();
+                        SpawnKind::None
+                    }
+                    _ => {
+                        drop(st);
+                        for ev in &to_publish {
+                            daemon.events.publish_screen_event(ev);
+                        }
+                        bail!("decision must be allow, handover, or deny");
+                    }
+                };
+                (entry.status, spawn, entry.snapshot())
+            };
+            if matches!(spawn, SpawnKind::Handover { .. }) {
+                st.handover_starting = true;
+            }
             to_publish.push(decided_snap);
             if st.pending_by_session.get(&sid).map(String::as_str) == Some(request_id) {
                 st.pending_by_session.remove(&sid);
@@ -873,21 +1261,281 @@ impl ScreenRequestManager {
             daemon.events.publish_screen_event(ev);
         }
 
-        if spawn_lease {
-            let d = Arc::clone(daemon);
-            let rid = request_id.to_string();
-            tokio::spawn(async move {
-                run_lease(d, rid).await;
-            });
+        match spawn_kind {
+            SpawnKind::StepLease => {
+                let d = Arc::clone(daemon);
+                let rid = request_id.to_string();
+                tokio::spawn(async move {
+                    run_lease(d, rid).await;
+                });
+            }
+            SpawnKind::Handover { needs_estimate } => {
+                let d = Arc::clone(daemon);
+                let rid = request_id.to_string();
+                tokio::spawn(async move {
+                    start_handover(d, rid, needs_estimate).await;
+                });
+            }
+            SpawnKind::None => {}
         }
         Ok(status)
     }
 
+    /// Start a user-offered handover triggered by clicking a session on the overlay's session
+    /// picker card (`approve-<pid>.sock` decision `"offer_handover"`).
+    pub async fn offer_handover(
+        &self,
+        daemon: &Arc<SharedDaemon>,
+        session_id: u64,
+        window_id: &str,
+    ) -> Result<ScreenRequestSnapshot> {
+        daemon.require_writable("handover").await?;
+
+        let windows = daemon.backend.list_windows().await?;
+        let win = windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("Window `{window_id}` is no longer open"))?;
+        let allowed = daemon.allowed_workspaces();
+        if !allowed.is_empty() && !allowed.contains(&win.workspace) {
+            bail!(
+                "Window `{}` is on workspace {} (allowed: {})",
+                win.class,
+                win.workspace,
+                allowed.join(", ")
+            );
+        }
+
+        let (request_id, start_watcher) = {
+            let mut st = self.lock();
+            if st.active_handover.is_some() || st.handover_starting {
+                bail!("A handover is already active");
+            }
+            let cand = st
+                .session_candidates
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("Session {session_id} is no longer connected"))?;
+            st.next_id += 1;
+            let request_id = format!("r{}", st.next_id);
+            let now_wall = activity::now_ms();
+            let seed = SessionSeed {
+                session_id,
+                client_name: cand.client,
+                elements: ElementMap::default(),
+                shown_ids: HashSet::new(),
+                last_shot: None,
+                window_id: win.id.clone(),
+                window_class: win.class.clone(),
+                window_title: win.title.clone(),
+                window_workspace: win.workspace.clone(),
+                window_pid: win.pid,
+            };
+            let entry = RequestEntry {
+                request_id: request_id.clone(),
+                seed,
+                reason: "User offered handover".to_string(),
+                kind: PromptKind::Handover,
+                estimate_s: None,
+                offer_handover: false,
+                handover_nudge: false,
+                steps: Vec::new(),
+                created_ms: now_wall,
+                deadline_ms: None,
+                deadline_at: None,
+                status: RequestStatus::Approved,
+                results: Vec::new(),
+                lease_ms: None,
+                aborted_at_step: None,
+                end_reason: None,
+                note: "User offered handover; switching to window.".to_string(),
+                journaled: false,
+                notify: Arc::new(Notify::new()),
+            };
+            st.order.push(request_id.clone());
+            st.requests.insert(request_id.clone(), entry);
+            st.prune_old();
+            st.handover_starting = true;
+            let start_w = !st.watcher_running;
+            if start_w {
+                st.watcher_running = true;
+            }
+            (request_id, start_w)
+        };
+
+        if start_watcher {
+            spawn_supervisor(Arc::clone(daemon), Arc::clone(&self.watcher_notify));
+        }
+
+        start_handover(Arc::clone(daemon), request_id.clone(), true).await;
+
+        let st = self.lock();
+        st.requests
+            .get(&request_id)
+            .map(RequestEntry::snapshot)
+            .ok_or_else(|| anyhow!("Handover `{request_id}` vanished"))
+    }
+
+    /// Replace the remaining estimate on an active handover owned by `session_id`.
+    /// Works even during the 15 s grace period; keeps the handover alive.
+    pub async fn update_handover_estimate(
+        &self,
+        daemon: &Arc<SharedDaemon>,
+        session_id: u64,
+        request_id: &str,
+        estimate_secs: f64,
+    ) -> Result<ScreenRequestSnapshot> {
+        if !estimate_secs.is_finite()
+            || estimate_secs <= 0.0
+            || estimate_secs > MAX_HANDOVER_ESTIMATE_S as f64
+        {
+            bail!("`estimate_s` must be between 1 and {MAX_HANDOVER_ESTIMATE_S} seconds");
+        }
+        // If grace already elapsed before this call arrived, end it cleanly rather than reviving.
+        self.expire_handover_if_due(daemon).await;
+
+        let est_dur = Duration::from_secs_f64(estimate_secs);
+        let est_u64 = estimate_secs.ceil().max(1.0) as u64;
+        let now_inst = tokio::time::Instant::now();
+        let now_wall = activity::now_ms();
+
+        let (snap, active_lease, event) = {
+            let mut st = self.lock();
+            let Some(h) = st.active_handover.as_mut() else {
+                bail!("Handover `{request_id}` is not active");
+            };
+            if h.request_id != request_id || h.session_id != session_id {
+                bail!("Unknown or inactive handover `{request_id}`");
+            }
+            h.estimate_s = Some(est_u64);
+            h.awaiting_estimate = false;
+            h.estimate_expires_at = now_inst + est_dur;
+            h.hard_ends_at = h.estimate_expires_at + HANDOVER_GRACE;
+            h.estimate_expires_wall_ms = now_wall.saturating_add(est_dur.as_millis() as u64);
+            h.estimate_updated_wall_ms = Some(now_wall);
+            h.hard_ends_wall_ms = h
+                .estimate_expires_wall_ms
+                .saturating_add(HANDOVER_GRACE.as_millis() as u64);
+            let lease = h.to_active_lease();
+            let wid = h.window_id.clone();
+
+            st.pending_handover_note.remove(&session_id);
+            let note = format!("Handover estimate updated to {est_u64} s.");
+            let snap = if let Some(entry) = st.requests.get_mut(request_id) {
+                entry.estimate_s = Some(est_u64);
+                entry.note = note.clone();
+                entry.snapshot()
+            } else {
+                bail!("Unknown screen request: `{request_id}`");
+            };
+            let ev = HandoverEvent {
+                session_id,
+                request_id: request_id.to_string(),
+                window_id: wid,
+                state: HandoverEventState::Estimate,
+                estimate_s: Some(est_u64),
+                reason: None,
+                note,
+            };
+            (snap, lease, ev)
+        };
+
+        daemon.activity.set_active_lease(Some(active_lease));
+        daemon.events.publish_handover_event(&event);
+        self.watcher_notify.notify_one();
+        Ok(snap)
+    }
+
+    /// End the active handover (if any), restore the user's focused window, workspace, and
+    /// pointer via [`RestoreGuard`], and emit `screen.handover` `ended`.
+    /// When `expected_owner` is `Some((session_id, request_id))`, verifies ownership (used by
+    /// `done: true`; idempotently returns the existing snapshot if already ended).
+    pub async fn end_handover(
+        &self,
+        daemon: &Arc<SharedDaemon>,
+        reason: &str,
+        expected_owner: Option<(u64, &str)>,
+        notify_finished: bool,
+    ) -> Result<Option<ScreenRequestSnapshot>> {
+        let taken = {
+            let mut st = self.lock();
+            if let Some((sid, rid)) = expected_owner {
+                let matches_active = st
+                    .active_handover
+                    .as_ref()
+                    .is_some_and(|h| h.session_id == sid && h.request_id == rid);
+                if !matches_active {
+                    let Some(entry) = st.requests.get(rid) else {
+                        bail!("Unknown screen request: `{rid}`");
+                    };
+                    if entry.seed.session_id != sid {
+                        bail!("Unknown screen request: `{rid}`");
+                    }
+                    if entry.status.is_terminal() {
+                        return Ok(Some(entry.snapshot()));
+                    }
+                    bail!(
+                        "Request `{rid}` is not an active handover (status: {})",
+                        entry.status.as_str()
+                    );
+                }
+            }
+            let Some(h) = st.active_handover.take() else {
+                return Ok(None);
+            };
+            st.pending_handover_note.remove(&h.session_id);
+            st.last_ended_handover
+                .insert(h.session_id, reason.to_string());
+            h
+        };
+
+        let mut taken = taken;
+        let elapsed_ms = taken.started_at.elapsed().as_millis() as u64;
+        if let Some(mut guard) = taken.restore_guard.take() {
+            guard.restore_now(None).await;
+        } else {
+            self.sync_active_lease(daemon);
+        }
+
+        let note = format!("Handover ended ({reason}); screen restored.");
+        let (snap, event) = {
+            let mut st = self.lock();
+            let snap = if let Some(entry) = st.requests.get_mut(&taken.request_id) {
+                entry.status = RequestStatus::Ended;
+                entry.lease_ms = Some(elapsed_ms);
+                entry.end_reason = Some(reason.to_string());
+                entry.note = note.clone();
+                entry.notify.notify_waiters();
+                Some(entry.snapshot())
+            } else {
+                None
+            };
+            self.sync_overlay_prompt(daemon, &st);
+            let ev = HandoverEvent {
+                session_id: taken.session_id,
+                request_id: taken.request_id.clone(),
+                window_id: taken.window_id.clone(),
+                state: HandoverEventState::Ended,
+                estimate_s: taken.estimate_s,
+                reason: Some(reason.to_string()),
+                note,
+            };
+            (snap, ev)
+        };
+
+        daemon.events.publish_handover_event(&event);
+        self.watcher_notify.notify_one();
+        notify_handover_ended(daemon, reason, notify_finished);
+        Ok(snap)
+    }
+
     /// Poll a request owned by `session_id`, optionally waiting up to `wait_ms` for it to reach
-    /// a terminal state (`denied`, `expired`, `cancelled`, `done`, `aborted`).
+    /// a terminal state (`denied`, `expired`, `cancelled`, `done`, `aborted`, `ended`) or
+    /// `active` (for handovers).
     pub async fn poll_or_wait(
         &self,
-        daemon: &SharedDaemon,
+        daemon: &Arc<SharedDaemon>,
         session_id: u64,
         request_id: &str,
         wait_ms: u64,
@@ -897,8 +1545,10 @@ impl ScreenRequestManager {
 
         loop {
             if activity::stop_active(daemon.activity.dir()) {
+                let _ = self.end_handover(daemon, "panic stop", None, false).await;
                 self.deny_all_for_stop(daemon);
             }
+            self.expire_handover_if_due(daemon).await;
 
             let (expired, res) = {
                 let mut st = self.lock();
@@ -921,7 +1571,7 @@ impl ScreenRequestManager {
             }
             let (snap, notify, req_deadline) = res?;
 
-            if snap.status.is_terminal() {
+            if snap.status.is_terminal() || snap.status == RequestStatus::Active {
                 return Ok(snap);
             }
             let Some(until) = wait_deadline else {
@@ -946,10 +1596,10 @@ impl ScreenRequestManager {
         }
     }
 
-    /// Deny every pending request and signal any active lease to abort because panic `STOP` is
-    /// engaged.
+    /// Deny every pending request, signal any active step lease to abort, and end any active
+    /// handover because panic `STOP` is engaged.
     pub fn deny_all_for_stop(&self, daemon: &SharedDaemon) {
-        let denied = {
+        let (denied, ended_ev, dropped_guard) = {
             let mut st = self.lock();
             let mut denied = Vec::new();
             for entry in st.requests.values_mut() {
@@ -964,14 +1614,45 @@ impl ScreenRequestManager {
             if let Some(flag) = &st.lease_cancel {
                 flag.store(true, Ordering::Release);
             }
-            if !denied.is_empty() {
+            let mut ended_ev = None;
+            let mut guard = None;
+            if let Some(mut h) = st.active_handover.take() {
+                guard = h.restore_guard.take();
+                let elapsed_ms = h.started_at.elapsed().as_millis() as u64;
+                let reason = "panic stop".to_string();
+                let note = format!("Handover ended ({reason}); screen restored.");
+                st.pending_handover_note.remove(&h.session_id);
+                st.last_ended_handover.insert(h.session_id, reason.clone());
+                if let Some(entry) = st.requests.get_mut(&h.request_id) {
+                    entry.status = RequestStatus::Ended;
+                    entry.lease_ms = Some(elapsed_ms);
+                    entry.end_reason = Some(reason.clone());
+                    entry.note = note.clone();
+                    entry.notify.notify_waiters();
+                }
+                ended_ev = Some(HandoverEvent {
+                    session_id: h.session_id,
+                    request_id: h.request_id,
+                    window_id: h.window_id,
+                    state: HandoverEventState::Ended,
+                    estimate_s: h.estimate_s,
+                    reason: Some(reason),
+                    note,
+                });
+            }
+            if !denied.is_empty() || ended_ev.is_some() {
                 self.sync_overlay_prompt(daemon, &st);
             }
-            denied
+            (denied, ended_ev, guard)
         };
         for ev in &denied {
             daemon.events.publish_screen_event(ev);
         }
+        if let Some(ev) = ended_ev {
+            daemon.activity.set_active_lease(None);
+            daemon.events.publish_handover_event(&ev);
+        }
+        drop(dropped_guard);
     }
 
     /// Drain newly-finished terminal requests for `session_id` so `desktop_review` lists them.
@@ -1001,22 +1682,27 @@ impl ScreenRequestManager {
 
     /// Abort the `approve-<pid>.sock` listener and unlink our socket file on daemon shutdown.
     pub fn shutdown(&self, state_dir: &Path) {
-        let mut st = self.lock();
-        if let Some(abort) = st.approve_abort.take() {
-            abort.abort();
-        }
-        if let Some(flag) = &st.lease_cancel {
-            flag.store(true, Ordering::Release);
-        }
-        for entry in st.requests.values_mut() {
-            if entry.status == RequestStatus::Pending {
-                entry.status = RequestStatus::Cancelled;
-                entry.note = "Cancelled (daemon shutting down).".to_string();
-                entry.notify.notify_waiters();
+        let dropped_guard = {
+            let mut st = self.lock();
+            if let Some(abort) = st.approve_abort.take() {
+                abort.abort();
             }
-        }
-        st.pending_by_session.clear();
-        drop(st);
+            if let Some(flag) = &st.lease_cancel {
+                flag.store(true, Ordering::Release);
+            }
+            for entry in st.requests.values_mut() {
+                if entry.status == RequestStatus::Pending {
+                    entry.status = RequestStatus::Cancelled;
+                    entry.note = "Cancelled (daemon shutting down).".to_string();
+                    entry.notify.notify_waiters();
+                }
+            }
+            st.pending_by_session.clear();
+            st.active_handover
+                .take()
+                .and_then(|mut h| h.restore_guard.take())
+        };
+        drop(dropped_guard);
         let sock = activity::approve_socket_path(state_dir, std::process::id());
         if std::fs::symlink_metadata(&sock).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = std::fs::remove_file(&sock);
@@ -1024,8 +1710,285 @@ impl ScreenRequestManager {
     }
 }
 
-/// Supervisor loop: wakes on deadline expiry or panic `STOP` while any request is pending or a
-/// lease is active; exits cleanly (0 Hz) when idle.
+/// Best-effort desktop notification when a handover ends (suppressed in unit tests and when
+/// activity publishing is disabled).
+#[cfg(not(test))]
+fn notify_handover_ended(daemon: &SharedDaemon, reason: &str, finished: bool) {
+    if !daemon.activity.publishing() {
+        return;
+    }
+    let msg = if finished {
+        "Agent finished — your screen is back".to_string()
+    } else {
+        format!("Handover ended ({reason}) — your screen is back")
+    };
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "-a",
+            "linux-desktop-mcp",
+            "-h",
+            "string:x-canonical-private-synchronous:linux-desktop-mcp-handover",
+            &msg,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+fn notify_handover_ended(_daemon: &SharedDaemon, _reason: &str, _finished: bool) {}
+
+/// Focus the handover window, arm [`RestoreGuard`], transition the request to `Active`, and emit
+/// `screen.handover` (`granted` or `offered`). Never moves the agent's window.
+async fn start_handover(daemon: Arc<SharedDaemon>, request_id: String, user_offered: bool) {
+    let (seed, initial_estimate_s) = {
+        let st = daemon.screen_requests.lock();
+        let Some(entry) = st.requests.get(&request_id) else {
+            drop(st);
+            let mut st = daemon.screen_requests.lock();
+            st.handover_starting = false;
+            return;
+        };
+        if entry.status != RequestStatus::Approved || entry.kind != PromptKind::Handover {
+            drop(st);
+            let mut st = daemon.screen_requests.lock();
+            st.handover_starting = false;
+            return;
+        }
+        (entry.seed.clone(), entry.estimate_s)
+    };
+
+    let mut fail_reason: Option<String> = None;
+    let mut restore_guard: Option<RestoreGuard> = None;
+
+    if let Err(err) = daemon.require_writable("desktop_request_screen").await {
+        fail_reason = Some(format!("{err:#}"));
+    }
+
+    if fail_reason.is_none() {
+        let windows_before = match daemon.backend.list_windows().await {
+            Ok(ws) => ws,
+            Err(err) => {
+                fail_reason = Some(format!("Failed to list windows before handover: {err:#}"));
+                Vec::new()
+            }
+        };
+
+        if fail_reason.is_none() {
+            let user_focused = windows_before.iter().find(|w| w.focused).cloned();
+            let user_workspace = match user_focused.as_ref().map(|w| w.workspace.clone()) {
+                Some(ws) => Some(ws),
+                None => daemon
+                    .backend
+                    .visible_workspaces()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.into_iter().next()),
+            };
+            let user_pointer = daemon.backend.cursor_pos().await.ok().flatten();
+
+            let target_now = windows_before.iter().find(|w| w.id == seed.window_id);
+            let allowed = daemon.allowed_workspaces();
+            if target_now.is_none() {
+                fail_reason = Some(format!(
+                    "Requested window `{}` ({}) closed before handover started",
+                    seed.window_class, seed.window_id
+                ));
+            } else if !allowed.is_empty()
+                && let Some(w) = target_now
+                && !allowed.contains(&w.workspace)
+            {
+                fail_reason = Some(format!(
+                    "Requested window `{}` moved to disallowed workspace {}",
+                    w.class, w.workspace
+                ));
+            } else {
+                // Arm restore guard BEFORE switching focus/workspace.
+                restore_guard = Some(RestoreGuard::new(
+                    Arc::clone(&daemon),
+                    user_focused.map(|w| w.id),
+                    user_workspace,
+                    user_pointer,
+                ));
+
+                // Switch to the agent's workspace by focusing its window (never move the window).
+                if let Err(err) = daemon.backend.focus_window(&seed.window_id).await {
+                    fail_reason = Some(format!("Failed to focus `{}`: {err:#}", seed.window_class));
+                } else {
+                    let mut focused_ok = false;
+                    for _ in 0..FOCUS_VERIFY_ATTEMPTS {
+                        if activity::stop_active(daemon.activity.dir()) {
+                            fail_reason = Some("panic stop".to_string());
+                            break;
+                        }
+                        if daemon.backend.list_windows().await.ok().is_some_and(|ws| {
+                            ws.iter().any(|w| w.id == seed.window_id && w.focused)
+                        }) {
+                            focused_ok = true;
+                            break;
+                        }
+                        tokio::time::sleep(FOCUS_VERIFY_DELAY).await;
+                    }
+                    if fail_reason.is_none() && !focused_ok {
+                        fail_reason =
+                            Some(format!("Focusing `{}` did not take", seed.window_class));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(why) = fail_reason {
+        if let Some(mut guard) = restore_guard {
+            guard.restore_now(None).await;
+        }
+        let ev = {
+            let mut st = daemon.screen_requests.lock();
+            st.handover_starting = false;
+            let note = format!("Handover could not start ({why}); screen restored.");
+            if let Some(entry) = st.requests.get_mut(&request_id) {
+                entry.status = RequestStatus::Ended;
+                entry.end_reason = Some(why.clone());
+                entry.note = note.clone();
+                entry.notify.notify_waiters();
+            }
+            daemon.screen_requests.sync_overlay_prompt(&daemon, &st);
+            HandoverEvent {
+                session_id: seed.session_id,
+                request_id,
+                window_id: seed.window_id,
+                state: HandoverEventState::Ended,
+                estimate_s: initial_estimate_s,
+                reason: Some(why),
+                note,
+            }
+        };
+        daemon.events.publish_handover_event(&ev);
+        daemon.screen_requests.watcher_notify.notify_one();
+        return;
+    }
+
+    let now_inst = tokio::time::Instant::now();
+    let now_wall = activity::now_ms();
+    let awaiting_estimate = user_offered || initial_estimate_s.is_none();
+    let (estimate_s, estimate_expires_at, hard_ends_at, est_exp_wall, est_upd_wall, hard_wall) =
+        if awaiting_estimate {
+            let hard_dur = USER_OFFERED_ESTIMATE_TIMEOUT;
+            let hard_wall = now_wall.saturating_add(hard_dur.as_millis() as u64);
+            (
+                None,
+                now_inst + hard_dur,
+                now_inst + hard_dur,
+                hard_wall,
+                None,
+                hard_wall,
+            )
+        } else {
+            let secs = initial_estimate_s
+                .unwrap_or(60)
+                .clamp(1, MAX_HANDOVER_ESTIMATE_S);
+            let est_dur = Duration::from_secs(secs);
+            let exp_inst = now_inst + est_dur;
+            let hard_inst = exp_inst + HANDOVER_GRACE;
+            let exp_wall = now_wall.saturating_add(est_dur.as_millis() as u64);
+            let hard_wall = exp_wall.saturating_add(HANDOVER_GRACE.as_millis() as u64);
+            (
+                Some(secs),
+                exp_inst,
+                hard_inst,
+                exp_wall,
+                Some(now_wall),
+                hard_wall,
+            )
+        };
+
+    let active = ActiveHandover {
+        request_id: request_id.clone(),
+        session_id: seed.session_id,
+        window_id: seed.window_id.clone(),
+        window_class: seed.window_class.clone(),
+        window_label: seed.window_class.clone(),
+        window_workspace: seed.window_workspace.clone(),
+        window_pid: seed.window_pid,
+        started_at: now_inst,
+        estimate_s,
+        estimate_expires_at,
+        hard_ends_at,
+        estimate_expires_wall_ms: est_exp_wall,
+        estimate_updated_wall_ms: est_upd_wall,
+        hard_ends_wall_ms: hard_wall,
+        awaiting_estimate,
+        restore_guard,
+    };
+    let active_lease = active.to_active_lease();
+
+    let (ev, start_watcher) = {
+        let mut st = daemon.screen_requests.lock();
+        st.handover_starting = false;
+        st.last_ended_handover.remove(&seed.session_id);
+        st.active_handover = Some(active);
+
+        let (ev_state, note) = if awaiting_estimate {
+            let offered_note = format!(
+                "Handover active for `{}` ({}) as `{request_id}`. Send `estimate_s` within {} s via desktop_request_screen {{\"request_id\": \"{request_id}\", \"estimate_s\": <seconds>}} (else the handover ends). Call with {{\"request_id\": \"{request_id}\", \"done\": true}} when finished.",
+                seed.window_class,
+                seed.window_id,
+                USER_OFFERED_ESTIMATE_TIMEOUT.as_secs()
+            );
+            st.pending_handover_note
+                .insert(seed.session_id, offered_note.clone());
+            (HandoverEventState::Offered, offered_note)
+        } else {
+            let secs = estimate_s.unwrap_or(60);
+            (
+                HandoverEventState::Granted,
+                format!(
+                    "Handover active for `{}` ({}) (~{secs} s estimated). Use real input directly; update with {{\"request_id\": \"{request_id}\", \"estimate_s\": <seconds>}}, and end with {{\"request_id\": \"{request_id}\", \"done\": true}}.",
+                    seed.window_class, seed.window_id
+                ),
+            )
+        };
+
+        if let Some(entry) = st.requests.get_mut(&request_id) {
+            entry.status = RequestStatus::Active;
+            entry.estimate_s = estimate_s;
+            entry.note = note.clone();
+            entry.notify.notify_waiters();
+        }
+        daemon.screen_requests.sync_overlay_prompt(&daemon, &st);
+        let start_w = !st.watcher_running;
+        if start_w {
+            st.watcher_running = true;
+        }
+        let ev = HandoverEvent {
+            session_id: seed.session_id,
+            request_id: request_id.clone(),
+            window_id: seed.window_id.clone(),
+            state: ev_state,
+            estimate_s,
+            reason: None,
+            note,
+        };
+        (ev, start_w)
+    };
+
+    daemon.activity.set_active_lease(Some(active_lease));
+    daemon.events.publish_handover_event(&ev);
+    if start_watcher {
+        spawn_supervisor(
+            Arc::clone(&daemon),
+            Arc::clone(&daemon.screen_requests.watcher_notify),
+        );
+    } else {
+        daemon.screen_requests.watcher_notify.notify_one();
+    }
+}
+
+/// Supervisor loop: wakes on deadline expiry, handover estimate+grace expiry, panic `STOP`,
+/// screen lock, or handover window close while any request, lease, or handover is active; exits
+/// cleanly (0 Hz) when idle.
 fn spawn_supervisor(daemon: Arc<SharedDaemon>, notify: Arc<Notify>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -1033,8 +1996,35 @@ fn spawn_supervisor(daemon: Arc<SharedDaemon>, notify: Arc<Notify>) {
     handle.spawn(async move {
         loop {
             if activity::stop_active(daemon.activity.dir()) {
+                let _ = daemon
+                    .screen_requests
+                    .end_handover(&daemon, "panic stop", None, false)
+                    .await;
                 daemon.screen_requests.deny_all_for_stop(&daemon);
             }
+
+            // Monitor active handover end conditions (never pointer movement!).
+            let active_info = daemon.screen_requests.active_handover();
+            if let Some(info) = active_info {
+                if daemon.lock_guard().check_unlocked().await.is_err() {
+                    let _ = daemon
+                        .screen_requests
+                        .end_handover(&daemon, "session locked", None, false)
+                        .await;
+                } else {
+                    daemon.screen_requests.expire_handover_if_due(&daemon).await;
+                    if daemon.screen_requests.active_handover().is_some()
+                        && let Ok(ws) = daemon.backend.list_windows().await
+                        && !ws.iter().any(|w| w.id == info.window_id)
+                    {
+                        let _ = daemon
+                            .screen_requests
+                            .end_handover(&daemon, "window closed", None, false)
+                            .await;
+                    }
+                }
+            }
+
             let (expired, next_wake) = {
                 let mut st = daemon.screen_requests.lock();
                 let expired = st.expire_due(tokio::time::Instant::now());
@@ -1070,8 +2060,8 @@ fn spawn_supervisor(daemon: Arc<SharedDaemon>, notify: Arc<Notify>) {
     });
 }
 
-/// Listen on `<state_dir>/approve-<pid>.sock` (`0600`, `SO_PEERCRED` same uid) for Allow/Deny
-/// messages from the overlay or notification handler.
+/// Listen on `<state_dir>/approve-<pid>.sock` (`0600`, `SO_PEERCRED` same uid) for Allow/Deny/
+/// Handover/Takeback messages from the overlay, notification handler, or `takeback` CLI.
 async fn run_approve_listener(daemon: Arc<SharedDaemon>) -> Result<()> {
     let dir = daemon.activity.dir().to_path_buf();
     activity::ensure_dir(&dir)?;
@@ -1118,20 +2108,52 @@ async fn run_approve_listener(daemon: Arc<SharedDaemon>) -> Result<()> {
             .await
             {
                 Ok(Some(line)) => match serde_json::from_str::<ApprovalDecision>(line.trim()) {
-                    Ok(dec) => {
-                        let allow = match dec.decision.as_str() {
-                            "allow" => Some(true),
-                            "deny" => Some(false),
-                            _ => None,
-                        };
-                        match allow {
-                            Some(a) => match d.screen_requests.decide(&d, &dec.request_id, a) {
+                    Ok(dec) => match dec.decision.as_str() {
+                        "allow" | "deny" | "handover" => {
+                            match d.screen_requests.decide_action(
+                                &d,
+                                &dec.request_id,
+                                &dec.decision,
+                            ) {
                                 Ok(status) => json!({"ok": true, "status": status}),
                                 Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
-                            },
-                            None => json!({"ok": false, "error": "decision must be allow or deny"}),
+                            }
                         }
-                    }
+                        "offer_handover" => match (dec.session_id, dec.window_id.as_deref()) {
+                            (Some(sid), Some(wid)) if !wid.is_empty() => {
+                                match d.screen_requests.offer_handover(&d, sid, wid).await {
+                                    Ok(snap) => json!({
+                                        "ok": true,
+                                        "request_id": snap.request_id,
+                                        "status": snap.status,
+                                    }),
+                                    Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
+                                }
+                            }
+                            _ => {
+                                json!({"ok": false, "error": "offer_handover requires session_id and window_id"})
+                            }
+                        },
+                        "takeback" => {
+                            match d
+                                .screen_requests
+                                .end_handover(&d, "user took back screen", None, false)
+                                .await
+                            {
+                                Ok(Some(snap)) => json!({
+                                    "ok": true,
+                                    "ended": true,
+                                    "request_id": snap.request_id,
+                                    "status": snap.status,
+                                }),
+                                Ok(None) => json!({"ok": true, "ended": false}),
+                                Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
+                            }
+                        }
+                        _ => {
+                            json!({"ok": false, "error": "decision must be allow, deny, handover, offer_handover, or takeback"})
+                        }
+                    },
                     Err(err) => json!({"ok": false, "error": format!("invalid JSON: {err}")}),
                 },
                 Ok(None) => return,
@@ -1145,26 +2167,108 @@ async fn run_approve_listener(daemon: Arc<SharedDaemon>) -> Result<()> {
     }
 }
 
-/// Synchronous client helper used by the overlay (and notification fallback) to send an
-/// Allow/Deny decision to the owning daemon over `approve-<daemon_pid>.sock`.
-pub fn send_approval(dir: &Path, daemon_pid: u32, request_id: &str, allow: bool) -> Result<()> {
+/// Send an [`ApprovalDecision`] synchronously to `approve-<daemon_pid>.sock` and parse its reply.
+pub fn send_approval_decision(
+    dir: &Path,
+    daemon_pid: u32,
+    msg: &ApprovalDecision,
+) -> Result<Value> {
     let sock_path = activity::approve_socket_path(dir, daemon_pid);
     let mut stream = StdUnixStream::connect(&sock_path)
         .with_context(|| format!("Failed to connect to {}", sock_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let msg = ApprovalDecision {
-        request_id: request_id.to_string(),
-        decision: if allow { "allow" } else { "deny" }.to_string(),
-    };
-    let mut payload = serde_json::to_vec(&msg)?;
+    let mut payload = serde_json::to_vec(msg)?;
     payload.push(b'\n');
     stream.write_all(&payload)?;
     stream.flush()?;
     let mut line = String::new();
     let mut reader = StdBufReader::new(stream);
     let _ = reader.read_line(&mut line);
+    if line.trim().is_empty() {
+        return Ok(json!({"ok": true}));
+    }
+    serde_json::from_str(line.trim()).context("Invalid JSON reply from approve socket")
+}
+
+/// Synchronous client helper used by the overlay (and notification fallback) to send an
+/// Allow/Deny decision to the owning daemon over `approve-<daemon_pid>.sock`.
+pub fn send_approval(dir: &Path, daemon_pid: u32, request_id: &str, allow: bool) -> Result<()> {
+    let decision = if allow { "allow" } else { "deny" };
+    send_prompt_action(dir, daemon_pid, request_id, decision)
+}
+
+/// Send `"allow"`, `"handover"`, or `"deny"` for `request_id` to `approve-<daemon_pid>.sock`.
+pub fn send_prompt_action(
+    dir: &Path,
+    daemon_pid: u32,
+    request_id: &str,
+    decision: &str,
+) -> Result<()> {
+    let msg = ApprovalDecision {
+        request_id: request_id.to_string(),
+        decision: decision.to_string(),
+        session_id: None,
+        window_id: None,
+    };
+    let _ = send_approval_decision(dir, daemon_pid, &msg)?;
     Ok(())
+}
+
+/// Send an overlay picker-card selection (`"offer_handover"`) to `approve-<daemon_pid>.sock`.
+pub fn send_offer_handover(
+    dir: &Path,
+    daemon_pid: u32,
+    session_id: u64,
+    window_id: &str,
+) -> Result<Value> {
+    let msg = ApprovalDecision {
+        request_id: String::new(),
+        decision: "offer_handover".to_string(),
+        session_id: Some(session_id),
+        window_id: Some(window_id.to_string()),
+    };
+    send_approval_decision(dir, daemon_pid, &msg)
+}
+
+/// Send `"takeback"` to one daemon's `approve-<daemon_pid>.sock` (ends an active handover only).
+pub fn send_takeback(dir: &Path, daemon_pid: u32) -> Result<bool> {
+    let msg = ApprovalDecision {
+        request_id: String::new(),
+        decision: "takeback".to_string(),
+        session_id: None,
+        window_id: None,
+    };
+    let reply = send_approval_decision(dir, daemon_pid, &msg)?;
+    Ok(reply.get("ended").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// Send `"takeback"` to every live daemon in `dir` that exposes `approve-<pid>.sock`.
+/// Returns how many daemons ended an active handover. Safe for anyone to call: never grants
+/// anything and never touches step leases.
+pub fn send_takeback_all(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut ended = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(pid) = name
+            .strip_prefix("approve-")
+            .and_then(|s| s.strip_suffix(".sock"))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !activity::pid_alive(pid) {
+            continue;
+        }
+        if send_takeback(dir, pid).unwrap_or(false) {
+            ended += 1;
+        }
+    }
+    ended
 }
 
 /// RAII guard that restores the user's focused window, pointer position, and visible workspace,
@@ -1204,7 +2308,7 @@ impl RestoreGuard {
             self.restore_pointer,
         )
         .await;
-        self.daemon.activity.set_active_lease(None);
+        self.daemon.screen_requests.sync_active_lease(&self.daemon);
         self.restored = true;
         ok
     }
@@ -1215,7 +2319,7 @@ impl Drop for RestoreGuard {
         if self.restored {
             return;
         }
-        self.daemon.activity.set_active_lease(None);
+        self.daemon.screen_requests.sync_active_lease(&self.daemon);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -1434,6 +2538,11 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
                     request_id: request_id.clone(),
                     window_label: seed.window_class.clone(),
                     ends_at_ms,
+                    handover: false,
+                    daemon_pid: std::process::id(),
+                    estimate_updated_ms: None,
+                    hard_ends_at_ms: None,
+                    awaiting_estimate: false,
                 }));
 
                 // 3. Focus the agent's window and verify it took focus.
@@ -1660,7 +2769,7 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     if let Some(mut guard) = restore_guard {
         guard.restore_now(Some(&mut input)).await;
     } else {
-        daemon.activity.set_active_lease(None);
+        daemon.screen_requests.sync_active_lease(&daemon);
     }
     // A dialog the app opens after the screen went back (a slow file picker) maps on the user's
     // workspace: move it to the agent's workspace and give the user their focus back.
@@ -1747,6 +2856,11 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
                          (dialogs such as file pickers accept background input)."
                     ));
                 }
+                if entry.handover_nudge {
+                    entry.note.push_str(
+                        " Hint: multiple screen requests for this window — next time, ask for a handover (desktop_request_screen with mode \"handover\", reason and estimate_s) if more real input is ahead.",
+                    );
+                }
             }
             entry.notify.notify_waiters();
             terminal_snap = Some(entry.snapshot());
@@ -1775,6 +2889,7 @@ mod tests {
         visible_workspaces: Vec<String>,
         cursor: Arc<Mutex<(i32, i32)>>,
         focus_log: Vec<String>,
+        move_log: Vec<(String, String)>,
     }
 
     struct LeaseMockBackend {
@@ -1807,6 +2922,7 @@ mod tests {
                 visible_workspaces: vec!["1".into()],
                 cursor: Arc::new(Mutex::new((900, 500))),
                 focus_log: Vec::new(),
+                move_log: Vec::new(),
             }));
             (
                 Self {
@@ -1857,6 +2973,17 @@ mod tests {
 
         async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
             Ok(Some(*self.state.lock().unwrap().cursor.lock().unwrap()))
+        }
+
+        async fn move_window_to_workspace(&self, window_id: &str, workspace: &str) -> Result<bool> {
+            let mut st = self.state.lock().unwrap();
+            st.move_log
+                .push((window_id.to_string(), workspace.to_string()));
+            if let Some(w) = st.windows.iter_mut().find(|w| w.id == window_id) {
+                w.workspace = workspace.to_string();
+                return Ok(true);
+            }
+            Ok(false)
         }
     }
 
@@ -2547,6 +3674,11 @@ mod tests {
             request_id: "r9".into(),
             window_label: "gtk4_app".into(),
             ends_at_ms: activity::now_ms() + 10_000,
+            handover: false,
+            daemon_pid: std::process::id(),
+            estimate_updated_ms: None,
+            hard_ends_at_ms: None,
+            awaiting_estimate: false,
         }));
 
         let d = Arc::clone(&daemon);
@@ -2662,6 +3794,1038 @@ mod tests {
                 .any(|w| w.id == "0xuser" && w.focused)
         );
         assert_eq!(*mock.lock().unwrap().cursor.lock().unwrap(), (900, 500));
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ToggleLockProbe(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl crate::session_lock::LockProbe for ToggleLockProbe {
+        async fn probe(&self) -> crate::session_lock::LockState {
+            if self.0.load(Ordering::Acquire) {
+                crate::session_lock::LockState::Locked
+            } else {
+                crate::session_lock::LockState::Unlocked
+            }
+        }
+    }
+
+    async fn wait_for_approve_sock(dir: &Path) {
+        let sock = activity::approve_socket_path(dir, std::process::id());
+        for _ in 0..100 {
+            if sock.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("approve socket was not bound at {}", sock.display());
+    }
+
+    async fn wait_for_handover_active(daemon: &SharedDaemon) {
+        for _ in 0..100 {
+            if daemon.screen_requests.active_handover().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("handover did not become active");
+    }
+
+    async fn wait_for_handover_ended(daemon: &SharedDaemon) {
+        for _ in 0..100 {
+            if daemon.screen_requests.active_handover().is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("handover did not end");
+    }
+
+    #[tokio::test]
+    async fn handover_validation_rejects_missing_estimate_steps_disallowed_ws_and_huge_estimate() {
+        let dir = tmp_state_dir("ho-validate");
+        let (backend, _mock) = LeaseMockBackend::new();
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.set_allowed_workspaces(vec!["9".into()]);
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+
+        // Missing estimate_s
+        let missing_est = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({"mode": "handover", "window_id": "0xagent", "reason": "web editor"}),
+        )
+        .await;
+        assert_eq!(missing_est["isError"], true);
+        assert!(result_text(&missing_est).contains("estimate_s"));
+
+        // steps given with mode: "handover"
+        let with_steps = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({
+                "mode": "handover",
+                "window_id": "0xagent",
+                "reason": "web editor",
+                "estimate_s": 60,
+                "steps": [{"tool": "desktop_press", "args": {"x": 10, "y": 10}}]
+            }),
+        )
+        .await;
+        assert_eq!(with_steps["isError"], true);
+        assert!(result_text(&with_steps).contains("steps"));
+
+        // Disallowed workspace (0xuser is on ws 1, only 9 allowed)
+        let bad_ws = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({
+                "mode": "handover",
+                "window_id": "0xuser",
+                "reason": "wrong workspace",
+                "estimate_s": 60
+            }),
+        )
+        .await;
+        assert_eq!(bad_ws["isError"], true);
+        assert!(result_text(&bad_ws).contains("allowed:"));
+
+        // estimate_s > 1800
+        let too_big = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({
+                "mode": "handover",
+                "window_id": "0xagent",
+                "reason": "too long",
+                "estimate_s": 1801
+            }),
+        )
+        .await;
+        assert_eq!(too_big["isError"], true);
+        assert!(result_text(&too_big).contains("1800"));
+
+        // estimate_s <= 0
+        let zero = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({
+                "mode": "handover",
+                "window_id": "0xagent",
+                "reason": "zero",
+                "estimate_s": 0
+            }),
+        )
+        .await;
+        assert_eq!(zero["isError"], true);
+
+        // Valid handover request -> pending with Handover kind
+        let ok = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "mode": "handover",
+                    "window_id": "0xagent",
+                    "reason": "multi-step form",
+                    "estimate_s": 120
+                }),
+            )
+            .await,
+        );
+        assert_eq!(ok["status"], "pending");
+        assert_eq!(ok["mode"], "handover");
+        assert_eq!(ok["estimate_s"], 120);
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_grant_via_socket_confinement_pointer_movement_and_done_restore() {
+        let dir = tmp_state_dir("ho-grant-done");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_allowed_workspaces(vec!["9".into()]);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(Arc::clone(&cursor_arc)),
+        });
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "owner");
+        let mut s2 = ClientSession::new(Arc::clone(&daemon), "other");
+
+        let created = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "mode": "handover",
+                    "window_id": "0xagent",
+                    "reason": "edit web form",
+                    "estimate_s": 120
+                }),
+            )
+            .await,
+        );
+        let req_id = created["request_id"].as_str().unwrap().to_string();
+        assert_eq!(created["status"], "pending");
+
+        // Approve as handover via the real approve-<pid>.sock.
+        wait_for_approve_sock(&dir).await;
+        let dir_c = dir.clone();
+        let rid_c = req_id.clone();
+        tokio::task::spawn_blocking(move || {
+            send_prompt_action(&dir_c, std::process::id(), &rid_c, "handover").unwrap();
+        })
+        .await
+        .unwrap();
+
+        let active = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": req_id, "wait_ms": 5000}),
+            )
+            .await,
+        );
+        assert_eq!(active["status"], "active", "{active}");
+        assert_eq!(active["mode"], "handover");
+
+        // Screen switched to agent's workspace (9); agent's window was NEVER moved.
+        {
+            let st = mock.lock().unwrap();
+            assert_eq!(st.focus_log, vec!["0xagent"]);
+            assert_eq!(st.visible_workspaces, vec!["9"]);
+            assert!(st.move_log.is_empty(), "window must never be moved");
+        }
+
+        // Owning session real input inside 0xagent passes without a screen request.
+        let click_ok = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"x": 200, "y": 150, "observe": "none"}),
+        )
+        .await;
+        assert_ne!(click_ok["isError"], true, "{click_ok}");
+
+        // Moving the mouse does NOT end a handover!
+        *cursor_arc.lock().unwrap() = (420, 310);
+        let hk_ok = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["a"], "observe": "none"}),
+        )
+        .await;
+        assert_ne!(hk_ok["isError"], true, "{hk_ok}");
+        assert!(daemon.screen_requests.active_handover().is_some());
+
+        // Confinement: owning session clicking outside 0xagent (800x600) is refused.
+        let outside = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"x": 950, "y": 100, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(outside["isError"], true);
+        assert!(result_text(&outside).contains("outside handover window"));
+
+        // Confinement: owning session focusing another window is refused.
+        let focus_other = call_tool(
+            &mut s1,
+            "desktop_focus",
+            json!({"window_id": "0xuser", "observe": "none"}),
+        )
+        .await;
+        assert_eq!(focus_other["isError"], true);
+
+        // Another session attempting real input during s1's handover is refused.
+        let other_click = call_tool(
+            &mut s2,
+            "desktop_press",
+            json!({"x": 100, "y": 100, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(other_click["isError"], true);
+        assert!(
+            result_text(&other_click).contains("another session has an active screen handover"),
+            "{other_click}"
+        );
+
+        // Agent ends handover with done: true -> restores user's window, workspace, and pointer.
+        let ended = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": req_id, "done": true}),
+            )
+            .await,
+        );
+        assert_eq!(ended["status"], "ended", "{ended}");
+        assert_eq!(ended["reason"], "agent finished");
+        {
+            let st = mock.lock().unwrap();
+            assert_eq!(st.focus_log, vec!["0xagent", "0xuser"]);
+            assert_eq!(st.visible_workspaces, vec!["1"]);
+            assert!(st.windows.iter().any(|w| w.id == "0xuser" && w.focused));
+            assert_eq!(*st.cursor.lock().unwrap(), (900, 500));
+            assert!(st.move_log.is_empty());
+        }
+
+        // Next real-input call gets `Input blocked: handover ended (...)`.
+        let after = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["a"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(after["isError"], true);
+        assert!(
+            result_text(&after).contains("Input blocked: handover ended (agent finished)"),
+            "{after}"
+        );
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handover_estimate_update_grace_and_exact_15s_expiry() {
+        let dir = tmp_state_dir("ho-grace");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+
+        let created = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "mode": "handover",
+                    "window_id": "0xagent",
+                    "reason": "long form",
+                    "estimate_s": 30
+                }),
+            )
+            .await,
+        );
+        let req_id = created["request_id"].as_str().unwrap().to_string();
+        daemon
+            .screen_requests
+            .decide_action(&daemon, &req_id, "handover")
+            .unwrap();
+        wait_for_handover_active(&daemon).await;
+
+        // Replace remaining time with 10 s after 20 s have elapsed.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(daemon.screen_requests.active_handover().is_some());
+        let upd1 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": req_id, "estimate_s": 10}),
+            )
+            .await,
+        );
+        assert_eq!(upd1["status"], "active");
+        assert_eq!(upd1["estimate_s"], 10);
+
+        // Advance 15 s (10 s estimate + 5 s into the 15 s grace): still active!
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(
+            daemon.screen_requests.active_handover().is_some(),
+            "must stay active inside 15 s grace"
+        );
+
+        // Update inside the grace keeps it alive for another 10 s + 15 s grace!
+        let upd2 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": req_id, "estimate_s": 10}),
+            )
+            .await,
+        );
+        assert_eq!(upd2["status"], "active");
+
+        // Advance 10 s (estimate expires) + 14 s (1 s before grace ends): still active!
+        tokio::time::advance(Duration::from_secs(24)).await;
+        assert!(
+            daemon.screen_requests.active_handover().is_some(),
+            "must still be active at estimate + 14 s"
+        );
+
+        // Advance 1 more second (exactly estimate + HANDOVER_GRACE = 15 s): ends with "estimate passed"!
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        let ended = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": req_id}),
+            )
+            .await,
+        );
+        assert_eq!(ended["status"], "ended", "{ended}");
+        assert_eq!(ended["reason"], "estimate passed");
+        // Restored user window, workspace, and pointer.
+        {
+            let st = mock.lock().unwrap();
+            assert_eq!(st.visible_workspaces, vec!["1"]);
+            assert!(st.windows.iter().any(|w| w.id == "0xuser" && w.focused));
+            assert_eq!(*st.cursor.lock().unwrap(), (900, 500));
+        }
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_ends_and_restores_on_takeback_stop_lock_disconnect_and_window_close() {
+        let dir = tmp_state_dir("ho-end-paths");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let lock_probe = Arc::new(ToggleLockProbe(AtomicBool::new(false)));
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_lock_guard(crate::session_lock::SessionLockGuard::with_probe(
+            lock_probe.clone(),
+            Duration::ZERO,
+        ));
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(Arc::clone(&cursor_arc)),
+        });
+
+        let assert_restored = |mock: &Arc<Mutex<LeaseMockState>>, label: &str| {
+            let st = mock.lock().unwrap();
+            assert_eq!(st.visible_workspaces, vec!["1"], "{label}");
+            assert!(
+                st.windows.iter().any(|w| w.id == "0xuser" && w.focused),
+                "{label}"
+            );
+            assert_eq!(*st.cursor.lock().unwrap(), (900, 500), "{label}");
+            assert!(st.move_log.is_empty(), "{label}");
+        };
+
+        async fn start_ho(s: &mut ClientSession, d: &Arc<SharedDaemon>) -> String {
+            let c = result_json(
+                &call_tool(
+                    s,
+                    "desktop_request_screen",
+                    json!({"mode": "handover", "window_id": "0xagent", "reason": "work", "estimate_s": 60}),
+                )
+                .await,
+            );
+            let rid = c["request_id"].as_str().unwrap().to_string();
+            d.screen_requests
+                .decide_action(d, &rid, "handover")
+                .unwrap();
+            wait_for_handover_active(d).await;
+            rid
+        }
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+
+        // 1. Take back via CLI (`send_takeback_all`)
+        let rid1 = start_ho(&mut s1, &daemon).await;
+        wait_for_approve_sock(&dir).await;
+        let dir_c = dir.clone();
+        let count = tokio::task::spawn_blocking(move || send_takeback_all(&dir_c))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        wait_for_handover_ended(&daemon).await;
+        assert_eq!(
+            daemon.screen_requests.get_snapshot(&rid1).unwrap().status,
+            RequestStatus::Ended
+        );
+        assert_restored(&mock, "takeback CLI");
+
+        // 2. Take back button (`send_takeback`)
+        let rid2 = start_ho(&mut s1, &daemon).await;
+        let dir_c = dir.clone();
+        let ended_btn =
+            tokio::task::spawn_blocking(move || send_takeback(&dir_c, std::process::id()).unwrap())
+                .await
+                .unwrap();
+        assert!(ended_btn);
+        wait_for_handover_ended(&daemon).await;
+        assert_eq!(
+            daemon.screen_requests.get_snapshot(&rid2).unwrap().status,
+            RequestStatus::Ended
+        );
+        assert_restored(&mock, "takeback button");
+
+        // 3. Panic stop
+        let rid3 = start_ho(&mut s1, &daemon).await;
+        activity::engage_stop(&dir).unwrap();
+        wait_for_handover_ended(&daemon).await;
+        assert_eq!(
+            daemon
+                .screen_requests
+                .get_snapshot(&rid3)
+                .unwrap()
+                .end_reason
+                .as_deref(),
+            Some("panic stop")
+        );
+        assert_restored(&mock, "panic stop");
+        activity::release_stop(&dir).unwrap();
+
+        // 4. Screen lock
+        let rid4 = start_ho(&mut s1, &daemon).await;
+        lock_probe.0.store(true, Ordering::Release);
+        wait_for_handover_ended(&daemon).await;
+        assert_eq!(
+            daemon
+                .screen_requests
+                .get_snapshot(&rid4)
+                .unwrap()
+                .end_reason
+                .as_deref(),
+            Some("session locked")
+        );
+        assert_restored(&mock, "screen lock");
+        lock_probe.0.store(false, Ordering::Release);
+
+        // 5. Owning session disconnect (Drop)
+        {
+            let mut ephemeral = ClientSession::new(Arc::clone(&daemon), "ephemeral");
+            let _rid5 = start_ho(&mut ephemeral, &daemon).await;
+            drop(ephemeral);
+        }
+        wait_for_handover_ended(&daemon).await;
+        // Wait briefly for Drop restore task to complete.
+        for _ in 0..50 {
+            if *mock.lock().unwrap().cursor.lock().unwrap() == (900, 500)
+                && mock.lock().unwrap().visible_workspaces == vec!["1"]
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_restored(&mock, "session disconnect");
+
+        // 6. Handover window closes
+        let rid6 = start_ho(&mut s1, &daemon).await;
+        mock.lock().unwrap().windows.retain(|w| w.id != "0xagent");
+        wait_for_handover_ended(&daemon).await;
+        assert_eq!(
+            daemon
+                .screen_requests
+                .get_snapshot(&rid6)
+                .unwrap()
+                .end_reason
+                .as_deref(),
+            Some("window closed")
+        );
+        assert_restored(&mock, "window closed");
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn confirm_before_still_refuses_gated_click_during_handover() {
+        let dir = tmp_state_dir("ho-confirm-gate");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_confirm_before("Publish|Save|Post");
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+        s1.window_key = Some("0xagent".into());
+        s1.elements = ElementMap::from_elements(vec![
+            UiElement {
+                id: "e1".into(),
+                bus: String::new(),
+                path: String::new(),
+                role: "push button".into(),
+                name: "Next".into(),
+                rect: Rect::new(100, 100, 80, 30),
+                depth: 1,
+                focused: false,
+                enabled: true,
+                checked: false,
+                expanded: None,
+                value: None,
+                parent: None,
+                modal: None,
+                offscreen: false,
+                full_name: None,
+            },
+            UiElement {
+                id: "e2".into(),
+                bus: String::new(),
+                path: String::new(),
+                role: "push button".into(),
+                name: "Publish".into(),
+                rect: Rect::new(200, 100, 80, 30),
+                depth: 1,
+                focused: false,
+                enabled: true,
+                checked: false,
+                expanded: None,
+                value: None,
+                parent: None,
+                modal: None,
+                offscreen: false,
+                full_name: None,
+            },
+        ]);
+        s1.shown_ids.insert("e1".into());
+        s1.shown_ids.insert("e2".into());
+
+        // Start handover on 0xagent.
+        let ho = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"mode": "handover", "window_id": "0xagent", "reason": "finish upload", "estimate_s": 120}),
+            )
+            .await,
+        );
+        let ho_id = ho["request_id"].as_str().unwrap().to_string();
+        daemon
+            .screen_requests
+            .decide_action(&daemon, &ho_id, "handover")
+            .unwrap();
+        wait_for_handover_active(&daemon).await;
+
+        // Non-gated click passes during handover.
+        let next_res = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"element_id": "e1", "pointer": true, "observe": "none"}),
+        )
+        .await;
+        assert_ne!(next_res["isError"], true, "{next_res}");
+
+        // Gated click ("Publish") is STILL refused during handover!
+        let pub_res = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"element_id": "e2", "pointer": true, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(pub_res["isError"], true, "{pub_res}");
+        assert!(
+            result_text(&pub_res).contains("Clicking `Publish` needs the user's approval first"),
+            "{pub_res}"
+        );
+
+        // Requesting a 1-step approval for Publish during the handover succeeds & runs when approved.
+        let gate_req = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "window_id": "0xagent",
+                    "reason": "click Publish",
+                    "steps": [{"tool": "desktop_press", "args": {"element_id": "e2"}}]
+                }),
+            )
+            .await,
+        );
+        let gate_id = gate_req["request_id"].as_str().unwrap().to_string();
+        assert_eq!(gate_req["status"], "pending");
+
+        // While the gated request is pending, real input is blocked even for the handover owner!
+        let blocked = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"element_id": "e1", "pointer": true, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(blocked["isError"], true);
+        assert!(result_text(&blocked).contains("screen request is waiting for the user"));
+
+        // Approve the 1-step gated request -> Publish runs, and handover stays active afterwards!
+        daemon
+            .screen_requests
+            .decide(&daemon, &gate_id, true)
+            .unwrap();
+        let gate_done = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": gate_id, "wait_ms": 5000}),
+            )
+            .await,
+        );
+        assert_eq!(gate_done["status"], "done", "{gate_done}");
+        assert!(
+            daemon.screen_requests.active_handover().is_some(),
+            "handover should remain active after gated 1-step lease"
+        );
+        assert!(
+            activity::aggregate(&dir)
+                .active_lease
+                .is_some_and(|l| l.handover),
+            "handover badge should be restored after gated 1-step lease"
+        );
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_offered_handover_without_estimate_ends_after_20s_and_cli_never_grants() {
+        let dir = tmp_state_dir("ho-offered-20s");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "saathi");
+        s1.window_key = Some("0xagent".into());
+        s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
+
+        // Running the `handover` CLI helper only writes HANDOVER_PICKER; it NEVER grants!
+        activity::request_handover_picker(&dir).unwrap();
+        assert!(activity::read_handover_picker(&dir).is_some());
+        assert!(daemon.screen_requests.active_handover().is_none());
+        assert!(mock.lock().unwrap().focus_log.is_empty());
+
+        // Only the overlay click (`offer_handover`) grants it.
+        let offered = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent")
+            .await
+            .unwrap();
+        assert_eq!(offered.status, RequestStatus::Active);
+        assert!(daemon.screen_requests.active_handover().is_some());
+
+        // Owning session receives the note asking for estimate_s within 20 s on its next tool call.
+        let next_res = call_tool(&mut s1, "desktop_list_windows", json!({})).await;
+        let combined: String = next_res["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            combined.contains("estimate_s") && combined.contains("20 s"),
+            "{combined}"
+        );
+
+        // At 19 s: still active.
+        tokio::time::advance(Duration::from_secs(19)).await;
+        assert!(daemon.screen_requests.active_handover().is_some());
+
+        // At 20 s without an estimate: ends and restores!
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        let snap = daemon
+            .screen_requests
+            .get_snapshot(&offered.request_id)
+            .unwrap();
+        assert_eq!(snap.status, RequestStatus::Ended);
+        assert_eq!(snap.end_reason.as_deref(), Some("no estimate received"));
+        assert_eq!(mock.lock().unwrap().visible_workspaces, vec!["1"]);
+        assert_eq!(*mock.lock().unwrap().cursor.lock().unwrap(), (900, 500));
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn escalation_radio_hint_and_repetition_nudge_after_two_step_requests() {
+        let dir = tmp_state_dir("ho-escalation");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+        let mut fake = FakeAtspi::default();
+        fake.nodes.insert(
+            "/radio/public".into(),
+            FakeAtspiNode {
+                actions: vec!["click".into()],
+                action_succeeds: true,
+                checked: Some(false),
+                ..Default::default()
+            },
+        );
+        daemon.set_fake_atspi(fake);
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+        s1.window_key = Some("0xagent".into());
+        s1.elements = ElementMap::from_elements(vec![UiElement {
+            id: "e1".into(),
+            bus: ":1.9".into(),
+            path: "/radio/public".into(),
+            role: "radio button".into(),
+            name: "Public".into(),
+            rect: Rect::new(40, 40, 20, 20),
+            depth: 1,
+            focused: false,
+            enabled: true,
+            checked: false,
+            expanded: None,
+            value: None,
+            parent: None,
+            modal: None,
+            offscreen: false,
+            full_name: None,
+        }]);
+        s1.shown_ids.insert("e1".into());
+
+        // 1. Background radio press that does not take returns handover hint on hidden window.
+        let radio_bg = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"element_id": "e1", "pointer": false, "action_settle_ms": 0, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(radio_bg["isError"], true, "{radio_bg}");
+        let msg = result_text(&radio_bg);
+        assert!(
+            msg.contains("desktop_request_screen") && msg.contains("handover"),
+            "{msg}"
+        );
+
+        // Auto mode on hidden workspace also returns the handover hint.
+        let radio_auto = call_tool(
+            &mut s1,
+            "desktop_press",
+            json!({"element_id": "e1", "action_settle_ms": 0, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(radio_auto["isError"], true, "{radio_auto}");
+        let msg_auto = result_text(&radio_auto);
+        assert!(
+            msg_auto.contains("hidden workspace 9") && msg_auto.contains("handover"),
+            "{msg_auto}"
+        );
+
+        // 2. Repetition nudge: 2 approved step requests for 0xagent within 5 minutes ->
+        //    2nd lease result carries the handover hint; 3rd card carries Let it finish!
+        let r1 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "window_id": "0xagent",
+                    "reason": "step 1",
+                    "steps": [{"tool": "desktop_hotkey", "args": {"keys": ["a"]}}]
+                }),
+            )
+            .await,
+        );
+        let id1 = r1["request_id"].as_str().unwrap().to_string();
+        assert!(
+            !activity::aggregate(&dir)
+                .pending_prompt
+                .unwrap()
+                .offer_handover
+        );
+        daemon.screen_requests.decide(&daemon, &id1, true).unwrap();
+        let done1 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": id1, "wait_ms": 5000}),
+            )
+            .await,
+        );
+        assert_eq!(done1["status"], "done");
+        assert!(
+            !done1["note"].as_str().unwrap().contains("handover"),
+            "1st lease should not nudge yet: {done1}"
+        );
+
+        let r2 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "window_id": "0xagent",
+                    "reason": "step 2",
+                    "steps": [{"tool": "desktop_hotkey", "args": {"keys": ["b"]}}]
+                }),
+            )
+            .await,
+        );
+        let id2 = r2["request_id"].as_str().unwrap().to_string();
+        assert!(
+            !activity::aggregate(&dir)
+                .pending_prompt
+                .unwrap()
+                .offer_handover
+        );
+        daemon.screen_requests.decide(&daemon, &id2, true).unwrap();
+        let done2 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"request_id": id2, "wait_ms": 5000}),
+            )
+            .await,
+        );
+        assert_eq!(done2["status"], "done");
+        assert!(
+            done2["note"].as_str().unwrap().contains("handover"),
+            "2nd approved lease must carry handover hint: {done2}"
+        );
+
+        // 3rd step request (without estimate_s) carries offer_handover = true ("Let it finish").
+        let r3 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "window_id": "0xagent",
+                    "reason": "step 3",
+                    "steps": [{"tool": "desktop_hotkey", "args": {"keys": ["c"]}}]
+                }),
+            )
+            .await,
+        );
+        let id3 = r3["request_id"].as_str().unwrap().to_string();
+        assert!(
+            activity::aggregate(&dir)
+                .pending_prompt
+                .unwrap()
+                .offer_handover,
+            "3rd step card must carry Let it finish"
+        );
+        let _ = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({"request_id": id3, "cancel": true}),
+        )
+        .await;
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_events_reach_owning_session_only() {
+        let dir = tmp_state_dir("ho-events");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "owner");
+        let s2 = ClientSession::new(Arc::clone(&daemon), "bystander");
+        daemon
+            .events
+            .subscribe(&daemon, s1.session_id(), &["screen".into()]);
+        daemon
+            .events
+            .subscribe(&daemon, s2.session_id(), &["screen".into()]);
+        let ch1 = s1.event_channel.clone().unwrap();
+        let ch2 = s2.event_channel.clone().unwrap();
+
+        let next_handover = |ch: Arc<super::super::events::SessionEventChannel>| async move {
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(2), ch.next())
+                    .await
+                    .expect("timed out waiting for event")
+                    .expect("channel closed");
+                if ev["params"]["type"] == "screen.handover" {
+                    return ev;
+                }
+            }
+        };
+
+        // 1. Agent-requested handover: granted -> estimate -> ended.
+        let r1 = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"mode": "handover", "window_id": "0xagent", "reason": "task", "estimate_s": 60}),
+            )
+            .await,
+        );
+        let id1 = r1["request_id"].as_str().unwrap().to_string();
+        daemon
+            .screen_requests
+            .decide_action(&daemon, &id1, "handover")
+            .unwrap();
+        let ev_granted = next_handover(Arc::clone(&ch1)).await;
+        assert_eq!(ev_granted["params"]["state"], "granted");
+        assert_eq!(ev_granted["params"]["request_id"], id1);
+
+        let _ = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({"request_id": id1, "estimate_s": 90}),
+        )
+        .await;
+        let ev_est = next_handover(Arc::clone(&ch1)).await;
+        assert_eq!(ev_est["params"]["state"], "estimate");
+        assert_eq!(ev_est["params"]["estimate_s"], 90);
+
+        let _ = call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({"request_id": id1, "done": true}),
+        )
+        .await;
+        let ev_ended = next_handover(Arc::clone(&ch1)).await;
+        assert_eq!(ev_ended["params"]["state"], "ended");
+        assert_eq!(ev_ended["params"]["reason"], "agent finished");
+
+        // 2. User-offered handover: offered -> ended.
+        s1.window_key = Some("0xagent".into());
+        s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
+        let off = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent")
+            .await
+            .unwrap();
+        let ev_offered = next_handover(Arc::clone(&ch1)).await;
+        assert_eq!(ev_offered["params"]["state"], "offered");
+        assert_eq!(ev_offered["params"]["request_id"], off.request_id);
+
+        let _ = daemon
+            .screen_requests
+            .end_handover(&daemon, "user took back screen", None, false)
+            .await;
+        let ev_ended2 = next_handover(Arc::clone(&ch1)).await;
+        assert_eq!(ev_ended2["params"]["state"], "ended");
+
+        // Bystander session s2 must NEVER receive any of s1's handover events.
+        let s2_got = tokio::time::timeout(Duration::from_millis(80), ch2.next()).await;
+        assert!(s2_got.is_err(), "bystander received event: {s2_got:?}");
 
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

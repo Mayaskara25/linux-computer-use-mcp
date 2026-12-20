@@ -48,8 +48,13 @@ use self::protocol::{
     CanvasItemSpec, MAX_CANVAS_LINE_BYTES, OverlaySocketGuard, bind_overlay_listener,
     verify_peer_uid,
 };
-use self::render::{CanvasButton, CanvasLayout, CanvasRenderer, PromptButton, PromptLayout};
-use crate::activity::{self, Aggregate, PendingPrompt, State};
+use self::render::{
+    CanvasButton, CanvasLayout, CanvasRenderer, HandoverBadgeLayout, PickerButton, PickerLayout,
+    PromptButton, PromptLayout, format_estimate_duration,
+};
+use crate::activity::{
+    self, ActiveLease, Aggregate, HandoverCandidate, PendingPrompt, PromptKind, State,
+};
 
 /// Environment variable that disables auto-starting the border overlay when set to `"1"`.
 pub const NO_OVERLAY_ENV: &str = "LINUX_DESKTOP_MCP_NO_OVERLAY";
@@ -108,6 +113,35 @@ impl Edge {
 pub struct BadgeSpec {
     pub rgb: [u8; 3],
     pub text: String,
+    /// When `Some(daemon_pid)`, this is an active handover badge with a clickable Take back button
+    /// routing `"takeback"` to `approve-<daemon_pid>.sock`.
+    pub handover_daemon_pid: Option<u32>,
+}
+
+/// Format the handover badge's estimate status text (no draining bar; text only).
+pub fn format_handover_badge_text(lease: &ActiveLease, now_wall_ms: u64) -> String {
+    if lease.awaiting_estimate {
+        return "AGENT HAS THE SCREEN · waiting for estimate".to_string();
+    }
+    if now_wall_ms >= lease.ends_at_ms {
+        return "AGENT HAS THE SCREEN · agent's estimate passed".to_string();
+    }
+    let rem_s = lease.ends_at_ms.saturating_sub(now_wall_ms).div_ceil(1000);
+    let rem = format_estimate_duration(rem_s);
+    let upd = match lease.estimate_updated_ms {
+        Some(ts) => {
+            let ago = now_wall_ms.saturating_sub(ts) / 1000;
+            if ago < 5 {
+                ", just updated".to_string()
+            } else if ago < 60 {
+                format!(", updated {ago} s ago")
+            } else {
+                format!(", updated {} min ago", ago / 60)
+            }
+        }
+        None => String::new(),
+    };
+    format!("AGENT HAS THE SCREEN · agent estimates {rem} left{upd}")
 }
 
 /// Compute the corner badge for `agg` at wall-clock time `now_wall_ms`, if any should show.
@@ -119,21 +153,32 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
         State::Background => Some(BadgeSpec {
             rgb: BADGE_RGB,
             text: BADGE_TEXT.to_string(),
+            handover_daemon_pid: None,
         }),
         State::Asking => Some(BadgeSpec {
             rgb: ASKING_BADGE_RGB,
             text: ASKING_BADGE_TEXT.to_string(),
+            handover_daemon_pid: None,
         }),
         State::Lease => {
-            let secs = agg
-                .active_lease
-                .as_ref()
-                .map(|l| l.ends_at_ms.saturating_sub(now_wall_ms).div_ceil(1000))
-                .unwrap_or(0);
-            Some(BadgeSpec {
-                rgb: LEASE_BADGE_RGB,
-                text: format!("Agent using your screen: {secs} s"),
-            })
+            if let Some(l) = agg.active_lease.as_ref().filter(|l| l.handover) {
+                Some(BadgeSpec {
+                    rgb: LEASE_BADGE_RGB,
+                    text: format_handover_badge_text(l, now_wall_ms),
+                    handover_daemon_pid: Some(l.daemon_pid),
+                })
+            } else {
+                let secs = agg
+                    .active_lease
+                    .as_ref()
+                    .map(|l| l.ends_at_ms.saturating_sub(now_wall_ms).div_ceil(1000))
+                    .unwrap_or(0);
+                Some(BadgeSpec {
+                    rgb: LEASE_BADGE_RGB,
+                    text: format!("Agent using your screen: {secs} s"),
+                    handover_daemon_pid: None,
+                })
+            }
         }
         State::Idle | State::Observing | State::Controlling => None,
     }
@@ -717,9 +762,11 @@ impl Drop for Notifier {
     }
 }
 
+const PICKER_TIMEOUT_MS: u64 = 60_000;
+
 enum PromptNotifyEvent {
     NotifId(String),
-    Decision(bool),
+    Decision(String),
 }
 
 struct ActivePromptNotify {
@@ -785,7 +832,9 @@ impl PromptNotifier {
             .is_some_and(|a| a.prompt.request_id == prompt.request_id);
         if !same {
             self.clear_active();
-            let summary = if prompt.deadline_ms.is_some() {
+            let summary = if prompt.kind == PromptKind::Handover {
+                "Screen handover requested"
+            } else if prompt.deadline_ms.is_some() {
                 "Screen access requested (time-bound)"
             } else {
                 "Screen access requested"
@@ -796,7 +845,21 @@ impl PromptNotifier {
             if prompt.deadline_ms.is_some() {
                 cmd.args(["--print-id", "-u", "critical", "-h", "int:value:100"]);
             }
-            cmd.args(["-A", "allow=Allow", "-A", "deny=Deny", summary, &body])
+            if prompt.kind == PromptKind::Handover {
+                cmd.args(["-A", "handover=Hand over", "-A", "deny=Deny"]);
+            } else if prompt.offer_handover {
+                cmd.args([
+                    "-A",
+                    "allow=Allow",
+                    "-A",
+                    "handover=Let it finish",
+                    "-A",
+                    "deny=Deny",
+                ]);
+            } else {
+                cmd.args(["-A", "allow=Allow", "-A", "deny=Deny"]);
+            }
+            cmd.args([summary, &body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
@@ -819,12 +882,8 @@ impl PromptNotifier {
                                     continue;
                                 }
                                 match t {
-                                    "allow" => {
-                                        let _ = tx.send(PromptNotifyEvent::Decision(true));
-                                        break;
-                                    }
-                                    "deny" => {
-                                        let _ = tx.send(PromptNotifyEvent::Decision(false));
+                                    "allow" | "handover" | "deny" => {
+                                        let _ = tx.send(PromptNotifyEvent::Decision(t.to_string()));
                                         break;
                                     }
                                     _ => {}
@@ -906,8 +965,8 @@ impl PromptNotifier {
                 }
             }
         }
-        if let Some((pid, req_id, allow)) = decision {
-            let _ = crate::mcp::screen_request::send_approval(&self.dir, pid, &req_id, allow);
+        if let Some((pid, req_id, dec)) = decision {
+            let _ = crate::mcp::screen_request::send_prompt_action(&self.dir, pid, &req_id, &dec);
             self.clear_active();
         } else if finished {
             self.active = None;
@@ -1500,12 +1559,21 @@ struct Overlay {
     surfaces: Vec<Surf>,
     closed_outputs: HashSet<wl_output::WlOutput>,
     anim: BorderAnim,
-    /// Corner badges (one per output) for Background / Asking / Lease.
+    /// Corner badges (one per output) for Background / Asking / Lease / Handover.
     badges: Vec<Surf>,
     badge_spec: Option<BadgeSpec>,
-    /// Interactive Allow/Deny prompt card (one per output) while a screen request is pending.
+    /// Layout for an active handover badge (when `badge_spec.handover_daemon_pid.is_some()`).
+    handover_badge_layout: Option<HandoverBadgeLayout>,
+    badge_hovered: Option<wl_surface::WlSurface>,
+    badge_pressed: Option<wl_surface::WlSurface>,
+    /// Interactive prompt card (one per output) while a screen request is pending.
     prompts: Vec<PromptSurf>,
     active_prompt: Option<(PendingPrompt, PromptLayout)>,
+    /// Interactive session-picker card (one per output) for `linux-desktop-mcp handover`.
+    pickers: Vec<PromptSurf>,
+    active_picker: Option<(Vec<HandoverCandidate>, PickerLayout)>,
+    picker_hovered: Option<(wl_surface::WlSurface, PickerButton)>,
+    picker_pressed: Option<(wl_surface::WlSurface, PickerButton)>,
     /// Request IDs already clicked locally so we never double-send before state refreshes.
     answered_request_id: Option<String>,
     /// Pointer hover and press state on the prompt surface.
@@ -1560,8 +1628,15 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         anim: BorderAnim::Idle,
         badges: Vec::new(),
         badge_spec: None,
+        handover_badge_layout: None,
+        badge_hovered: None,
+        badge_pressed: None,
         prompts: Vec::new(),
         active_prompt: None,
+        pickers: Vec::new(),
+        active_picker: None,
+        picker_hovered: None,
+        picker_pressed: None,
         answered_request_id: None,
         hovered_btn: None,
         pressed_btn: None,
@@ -1802,8 +1877,12 @@ impl Overlay {
         self.update_badge(spec, qh);
 
         let prompt = if !self.last_agg.stopped
-            && self.last_agg.active_lease.is_none()
-            && self.last_agg.state == State::Asking
+            && !self
+                .last_agg
+                .active_lease
+                .as_ref()
+                .is_some_and(|l| !l.handover)
+            && self.last_agg.pending_prompt.is_some()
         {
             self.last_agg
                 .pending_prompt
@@ -1813,13 +1892,35 @@ impl Overlay {
         } else {
             None
         };
-        let prompt_was_showing = self.active_prompt.is_some();
+        let card_was_showing = self.active_prompt.is_some() || self.active_picker.is_some();
         self.update_prompt(prompt, qh);
-        if self.active_prompt.is_some() != prompt_was_showing {
-            // Hide canvas items under a new prompt card / bring them back when it closes.
+
+        let picker_candidates = self.resolve_picker_candidates(now_wall);
+        self.update_picker(picker_candidates, qh);
+
+        let card_is_showing = self.active_prompt.is_some() || self.active_picker.is_some();
+        if card_is_showing != card_was_showing {
+            // Hide canvas items under any prompt/picker card / bring them back when it closes.
             self.canvas_coalescer.mark_dirty();
             self.sync_canvas_surfaces(qh);
         }
+    }
+
+    fn resolve_picker_candidates(&self, now_wall: u64) -> Option<Vec<HandoverCandidate>> {
+        let ts = activity::read_handover_picker(&self.dir)?;
+        if now_wall.saturating_sub(ts) > PICKER_TIMEOUT_MS
+            || self.last_agg.stopped
+            || self.last_agg.active_lease.is_some()
+            || self.active_prompt.is_some()
+        {
+            activity::clear_handover_picker(&self.dir);
+            return None;
+        }
+        if self.last_agg.handover_candidates.is_empty() {
+            activity::clear_handover_picker(&self.dir);
+            return None;
+        }
+        Some(self.last_agg.handover_candidates.clone())
     }
 
     fn has_configured_surface(&self) -> bool {
@@ -1883,6 +1984,7 @@ impl Overlay {
         self.clear_surfaces();
         self.clear_badges();
         self.clear_prompts();
+        self.clear_pickers();
         self.clear_canvas_surfaces();
     }
 
@@ -1902,6 +2004,22 @@ impl Overlay {
             wl.commit();
         }
         self.badges.clear();
+        self.handover_badge_layout = None;
+        self.badge_hovered = None;
+        self.badge_pressed = None;
+    }
+
+    fn clear_pickers(&mut self) {
+        for p in &self.pickers {
+            let wl = p.layer.wl_surface();
+            wl.attach(None, 0, 0);
+            wl.commit();
+        }
+        self.pickers.clear();
+        self.active_picker = None;
+        self.picker_hovered = None;
+        self.picker_pressed = None;
+        self.canvas_coalescer.mark_dirty();
     }
 
     fn clear_prompts(&mut self) {
@@ -2034,11 +2152,11 @@ impl Overlay {
     }
 
     fn sync_canvas_surfaces(&mut self, qh: &QueueHandle<Self>) {
-        // Determine visible items (none while a prompt card shows; not those of locked connections).
+        // Determine visible items (none while a prompt or picker card shows; not those of locked connections).
         let visible_indices = visible_canvas_keys(
             self.canvas_items.iter().map(|e| &e.key),
             &self.canvas_locked,
-            self.active_prompt.is_some(),
+            self.active_prompt.is_some() || self.active_picker.is_some(),
         );
 
         if visible_indices.is_empty() {
@@ -2448,17 +2566,40 @@ impl Overlay {
             self.clear_badges();
             return;
         };
-        let (w, h) = self.renderer.measure_badge(&spec.text);
-        let changed = self.badge_spec.as_ref() != Some(&spec);
+        let (w, h, ho_layout) = if spec.handover_daemon_pid.is_some() {
+            let layout = self.renderer.layout_handover_badge(&spec.text);
+            (layout.width, layout.height, Some(layout))
+        } else {
+            let (w, h) = self.renderer.measure_badge(&spec.text);
+            (w, h, None)
+        };
+        let changed =
+            self.badge_spec.as_ref() != Some(&spec) || self.handover_badge_layout != ho_layout;
         self.badge_spec = Some(spec);
+        self.handover_badge_layout = ho_layout.clone();
 
         let outputs: Vec<_> = self.output_state.outputs().collect();
         for output in outputs {
             if self.closed_outputs.contains(&output) {
                 continue;
             }
+            let Ok(region) = Region::new(&self.compositor) else {
+                return;
+            };
+            // Input region = Take back button ONLY during handover; completely click-through otherwise.
+            if let Some(ref hl) = ho_layout {
+                region.add(
+                    hl.takeback_rect.x,
+                    hl.takeback_rect.y,
+                    hl.takeback_rect.width,
+                    hl.takeback_rect.height,
+                );
+            }
             if let Some(idx) = self.badges.iter().position(|b| b.output == output) {
                 if changed {
+                    self.badges[idx]
+                        .layer
+                        .set_input_region(Some(region.wl_region()));
                     let prev_size = self.badges[idx].size;
                     if prev_size != Some((w, h)) {
                         self.badges[idx].layer.set_size(w, h);
@@ -2469,9 +2610,6 @@ impl Overlay {
                 }
                 continue;
             }
-            let Ok(region) = Region::new(&self.compositor) else {
-                return;
-            };
             let scale = self
                 .output_state
                 .info(&output)
@@ -2523,14 +2661,35 @@ impl Overlay {
         else {
             return;
         };
-        self.renderer
-            .render_badge(canvas, bw, bh, scale, spec.rgb, &spec.text);
+        if let Some(ref hl) = self.handover_badge_layout
+            && w == hl.width
+            && h == hl.height
+        {
+            let hovered = self
+                .badge_hovered
+                .as_ref()
+                .is_some_and(|s| s == self.badges[idx].layer.wl_surface());
+            self.renderer
+                .render_handover_badge(canvas, hl, scale, spec.rgb, &spec.text, hovered);
+        } else {
+            self.renderer
+                .render_badge(canvas, bw, bh, scale, spec.rgb, &spec.text);
+        }
         let b = &mut self.badges[idx];
         let wl = b.layer.wl_surface();
         wl.damage_buffer(0, 0, bw_i, bh_i);
         if buffer.attach_to(wl).is_ok() {
             b.layer.commit();
             b.drawn = Some((spec.rgb, 0, (w, h), scale));
+        }
+    }
+
+    fn handle_takeback_click(&mut self) {
+        let Some(daemon_pid) = self.badge_spec.as_ref().and_then(|s| s.handover_daemon_pid) else {
+            return;
+        };
+        if let Err(err) = crate::mcp::screen_request::send_takeback(&self.dir, daemon_pid) {
+            eprintln!("linux-desktop-mcp overlay: failed sending takeback: {err:#}");
         }
     }
 
@@ -2552,6 +2711,12 @@ impl Overlay {
             return;
         };
 
+        let top_margin = if self.handover_badge_layout.is_some() {
+            88
+        } else {
+            PROMPT_TOP_MARGIN
+        };
+
         let outputs: Vec<_> = self.output_state.outputs().collect();
         for output in outputs {
             if self.closed_outputs.contains(&output)
@@ -2559,22 +2724,13 @@ impl Overlay {
             {
                 continue;
             }
-            // Input region covers ONLY the Allow and Deny buttons; the rest is click-through.
+            // Input region covers ONLY the buttons; the rest is click-through.
             let Ok(region) = Region::new(&self.compositor) else {
                 return;
             };
-            region.add(
-                layout.allow_rect.x,
-                layout.allow_rect.y,
-                layout.allow_rect.width,
-                layout.allow_rect.height,
-            );
-            region.add(
-                layout.deny_rect.x,
-                layout.deny_rect.y,
-                layout.deny_rect.width,
-                layout.deny_rect.height,
-            );
+            for r in layout.input_rects() {
+                region.add(r.x, r.y, r.width, r.height);
+            }
             let scale = self
                 .output_state
                 .info(&output)
@@ -2589,7 +2745,7 @@ impl Overlay {
             );
             layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
             layer.set_size(layout.width, layout.height);
-            layer.set_margin(PROMPT_TOP_MARGIN, BADGE_MARGIN, 0, 0);
+            layer.set_margin(top_margin, BADGE_MARGIN, 0, 0);
             layer.set_exclusive_zone(-1);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_input_region(Some(region.wl_region()));
@@ -2654,16 +2810,140 @@ impl Overlay {
         let Some((prompt, _)) = self.active_prompt.clone() else {
             return;
         };
-        let allow = button == PromptButton::Allow;
+        let decision = match button {
+            PromptButton::Allow => "allow",
+            PromptButton::Handover => "handover",
+            PromptButton::Deny => "deny",
+        };
         self.answered_request_id = Some(prompt.request_id.clone());
         self.clear_prompts();
-        if let Err(err) = crate::mcp::screen_request::send_approval(
+        if let Err(err) = crate::mcp::screen_request::send_prompt_action(
             &self.dir,
             prompt.daemon_pid,
             &prompt.request_id,
-            allow,
+            decision,
         ) {
             eprintln!("linux-desktop-mcp overlay: failed sending screen approval: {err:#}");
+        }
+    }
+
+    fn update_picker(
+        &mut self,
+        candidates: Option<Vec<HandoverCandidate>>,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(candidates) = candidates else {
+            self.clear_pickers();
+            return;
+        };
+        let same = self
+            .active_picker
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == &candidates);
+        if !same {
+            self.clear_pickers();
+            let layout = self.renderer.layout_picker(&candidates);
+            self.active_picker = Some((candidates, layout));
+        }
+        let Some((_, layout)) = self.active_picker.as_ref().cloned() else {
+            return;
+        };
+
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        for output in outputs {
+            if self.closed_outputs.contains(&output)
+                || self.pickers.iter().any(|p| p.output == output)
+            {
+                continue;
+            }
+            let Ok(region) = Region::new(&self.compositor) else {
+                return;
+            };
+            for r in layout.input_rects() {
+                region.add(r.x, r.y, r.width, r.height);
+            }
+            let scale = self
+                .output_state
+                .info(&output)
+                .map_or(1, |i| i.scale_factor.max(1));
+            let surface = self.compositor.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                surface,
+                Layer::Overlay,
+                Some("linux-desktop-mcp-picker"),
+                Some(&output),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+            layer.set_size(layout.width, layout.height);
+            layer.set_margin(PROMPT_TOP_MARGIN, BADGE_MARGIN, 0, 0);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_input_region(Some(region.wl_region()));
+            layer.commit();
+            self.pickers.push(PromptSurf {
+                output,
+                layer,
+                size: None,
+                scale,
+            });
+        }
+    }
+
+    fn draw_picker(&mut self, idx: usize) {
+        let Some((candidates, layout)) = self.active_picker.clone() else {
+            return;
+        };
+        let p = &self.pickers[idx];
+        let Some((w, h)) = p.size else { return };
+        if w != layout.width || h != layout.height {
+            return;
+        }
+        let scale = if p.scale > 1 && p.layer.set_buffer_scale(p.scale as u32).is_ok() {
+            p.scale as u32
+        } else {
+            1
+        };
+        let (bw, bh) = (w * scale, h * scale);
+        let (Ok(bw_i), Ok(bh_i)) = (i32::try_from(bw), i32::try_from(bh)) else {
+            return;
+        };
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(bw_i, bh_i, bw_i * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+        let hovered = self
+            .picker_hovered
+            .as_ref()
+            .and_then(|(s, btn)| (s == self.pickers[idx].layer.wl_surface()).then_some(*btn));
+        self.renderer
+            .render_picker(canvas, &layout, scale, &candidates, hovered);
+        let p = &self.pickers[idx];
+        let wl = p.layer.wl_surface();
+        wl.damage_buffer(0, 0, bw_i, bh_i);
+        if buffer.attach_to(wl).is_ok() {
+            p.layer.commit();
+        }
+    }
+
+    fn handle_picker_click(&mut self, button: PickerButton) {
+        let Some((candidates, _)) = self.active_picker.clone() else {
+            return;
+        };
+        activity::clear_handover_picker(&self.dir);
+        self.clear_pickers();
+        if let PickerButton::Select(idx) = button
+            && let Some(cand) = candidates.get(idx)
+            && let Err(err) = crate::mcp::screen_request::send_offer_handover(
+                &self.dir,
+                cand.daemon_pid,
+                cand.session_id,
+                &cand.window_id,
+            )
+        {
+            eprintln!("linux-desktop-mcp overlay: failed offering handover: {err:#}");
         }
     }
 
@@ -2865,6 +3145,87 @@ impl PointerHandler for Overlay {
                 continue;
             }
 
+            // 1b. Handover badge Take back button.
+            if let Some(b_idx) = self
+                .badges
+                .iter()
+                .position(|b| b.layer.wl_surface() == &ev.surface)
+                && let Some(ref hl) = self.handover_badge_layout
+            {
+                let hit = hl.takeback_rect.contains(ev.position.0, ev.position.1);
+                match ev.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let next = hit.then(|| ev.surface.clone());
+                        if self.badge_hovered != next {
+                            self.badge_hovered = next;
+                            self.draw_badge(b_idx);
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if self.badge_hovered.is_some() {
+                            self.badge_hovered = None;
+                            self.badge_pressed = None;
+                            self.draw_badge(b_idx);
+                        }
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.badge_pressed = hit.then(|| ev.surface.clone());
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        let pressed = self.badge_pressed.take();
+                        if hit && pressed.as_ref() == Some(&ev.surface) {
+                            self.handle_takeback_click();
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // 1c. Handover session-picker card (`linux-desktop-mcp handover`).
+            if let Some(pk_idx) = self
+                .pickers
+                .iter()
+                .position(|p| p.layer.wl_surface() == &ev.surface)
+            {
+                let Some((_, layout)) = self.active_picker.clone() else {
+                    continue;
+                };
+                let hit = layout.hit_test(ev.position.0, ev.position.1);
+                match ev.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let next = hit.map(|b| (ev.surface.clone(), b));
+                        if self.picker_hovered != next {
+                            self.picker_hovered = next;
+                            self.draw_picker(pk_idx);
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if self.picker_hovered.is_some() {
+                            self.picker_hovered = None;
+                            self.picker_pressed = None;
+                            self.draw_picker(pk_idx);
+                        }
+                    }
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        self.picker_pressed = hit.map(|b| (ev.surface.clone(), b));
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        let pressed = self.picker_pressed.take();
+                        if let (Some((ps, pbtn)), Some(rbtn)) = (pressed, hit)
+                            && ps == ev.surface
+                            && pbtn == rbtn
+                        {
+                            self.handle_picker_click(rbtn);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             // 2. WP5 companion-canvas surfaces (events go ONLY over overlay.sock).
             if let Some(c_idx) = self
                 .canvas_surfaces
@@ -2955,6 +3316,15 @@ impl CompositorHandler for Overlay {
             self.draw_prompt(idx, now);
         }
         if let Some(idx) = self
+            .pickers
+            .iter()
+            .position(|p| p.layer.wl_surface() == surface)
+            && self.pickers[idx].scale != scale
+        {
+            self.pickers[idx].scale = scale;
+            self.draw_picker(idx);
+        }
+        if let Some(idx) = self
             .canvas_surfaces
             .iter()
             .position(|c| c.layer.wl_surface() == surface)
@@ -3007,6 +3377,9 @@ impl OutputHandler for Overlay {
         if let Some((prompt, _)) = self.active_prompt.as_ref().cloned() {
             self.update_prompt(Some(prompt), qh);
         }
+        if let Some((cands, _)) = self.active_picker.as_ref().cloned() {
+            self.update_picker(Some(cands), qh);
+        }
         if !self.canvas_items.is_empty() {
             self.sync_canvas_surfaces(qh);
         }
@@ -3042,6 +3415,12 @@ impl OutputHandler for Overlay {
                 self.draw_prompt(i, now);
             }
         }
+        for i in 0..self.pickers.len() {
+            if self.pickers[i].output == output && self.pickers[i].scale != scale {
+                self.pickers[i].scale = scale;
+                self.draw_picker(i);
+            }
+        }
         for i in 0..self.canvas_surfaces.len() {
             if self.canvas_surfaces[i].output == output && self.canvas_surfaces[i].scale != scale {
                 self.canvas_surfaces[i].scale = scale;
@@ -3059,6 +3438,7 @@ impl OutputHandler for Overlay {
         self.surfaces.retain(|s| s.output != output);
         self.badges.retain(|b| b.output != output);
         self.prompts.retain(|p| p.output != output);
+        self.pickers.retain(|p| p.output != output);
         self.canvas_surfaces.retain(|c| c.output != output);
         self.closed_outputs.remove(&output);
     }
@@ -3069,6 +3449,8 @@ impl LayerShellHandler for Overlay {
         self.badges
             .retain(|b| b.layer.wl_surface() != layer.wl_surface());
         self.prompts
+            .retain(|p| p.layer.wl_surface() != layer.wl_surface());
+        self.pickers
             .retain(|p| p.layer.wl_surface() != layer.wl_surface());
         self.canvas_surfaces
             .retain(|c| c.layer.wl_surface() != layer.wl_surface());
@@ -3112,6 +3494,18 @@ impl LayerShellHandler for Overlay {
             if w > 0 && h > 0 {
                 self.prompts[pi].size = Some((w, h));
                 self.draw_prompt(pi, Instant::now());
+            }
+            return;
+        }
+        if let Some(pki) = self
+            .pickers
+            .iter()
+            .position(|p| p.layer.wl_surface() == layer.wl_surface())
+        {
+            let (w, h) = configure.new_size;
+            if w > 0 && h > 0 {
+                self.pickers[pki].size = Some((w, h));
+                self.draw_picker(pki);
             }
             return;
         }
@@ -3175,6 +3569,7 @@ mod tests {
             live: 1,
             pending_prompt: None,
             active_lease: None,
+            handover_candidates: Vec::new(),
         }
     }
 
@@ -3228,6 +3623,11 @@ mod tests {
             request_id: "r1".into(),
             window_label: "gtk4_app".into(),
             ends_at_ms: 4200,
+            handover: false,
+            daemon_pid: 42,
+            estimate_updated_ms: None,
+            hard_ends_at_ms: None,
+            awaiting_estimate: false,
         });
         let lease = badge_spec_for(&lease_agg, 1500).unwrap();
         assert_eq!(lease.text, "Agent using your screen: 3 s");
@@ -3548,5 +3948,40 @@ mod tests {
         }
         assert!(c.take_due(t0 + CANVAS_FRAME_INTERVAL));
         assert!(c.time_until_due(t0 + CANVAS_FRAME_INTERVAL).is_none());
+    }
+
+    #[test]
+    fn handover_badge_text_covers_estimate_updated_passed_and_waiting() {
+        let base = crate::activity::ActiveLease {
+            request_id: "r1".into(),
+            window_label: "firefox".into(),
+            ends_at_ms: 200_000,
+            handover: true,
+            daemon_pid: 42,
+            estimate_updated_ms: Some(10_000),
+            hard_ends_at_ms: Some(215_000),
+            awaiting_estimate: false,
+        };
+        // 170 s remaining (~3 min), updated 20 s ago.
+        let txt = format_handover_badge_text(&base, 30_000);
+        assert!(txt.contains("AGENT HAS THE SCREEN"), "{txt}");
+        assert!(txt.contains("~3 min left"), "{txt}");
+        assert!(txt.contains("updated 20 s ago"), "{txt}");
+
+        // Estimate passed (inside 15 s grace).
+        let passed = format_handover_badge_text(&base, 205_000);
+        assert!(passed.contains("agent's estimate passed"), "{passed}");
+
+        // Waiting for initial estimate on user-offered handover.
+        let mut waiting = base.clone();
+        waiting.awaiting_estimate = true;
+        let wtxt = format_handover_badge_text(&waiting, 12_000);
+        assert!(wtxt.contains("waiting for estimate"), "{wtxt}");
+
+        // badge_spec_for sets handover_daemon_pid = Some(42) for handovers, None for step leases.
+        let mut ho_agg = agg(State::Lease, false);
+        ho_agg.active_lease = Some(base);
+        let spec = badge_spec_for(&ho_agg, 30_000).unwrap();
+        assert_eq!(spec.handover_daemon_pid, Some(42));
     }
 }

@@ -363,6 +363,13 @@ pub(super) fn entry_from_screen_request(
         .map_or_else(String::new, |ms| format!(" ({ms} ms lease)"));
     let outcome = match snap.status {
         RequestStatus::Done => Ok(format!("done{lease_part} — {}", snap.note)),
+        RequestStatus::Ended => {
+            if snap.end_reason.as_deref() == Some("agent finished") {
+                Ok(format!("ended{lease_part} — {}", snap.note))
+            } else {
+                Err(format!("ended{lease_part} — {}", snap.note))
+            }
+        }
         RequestStatus::Cancelled => Ok(format!("cancelled — {}", snap.note)),
         RequestStatus::Denied => Err(format!("denied — {}", snap.note)),
         RequestStatus::Expired => Err(format!("expired — {}", snap.note)),

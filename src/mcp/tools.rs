@@ -333,12 +333,14 @@ pub fn tool_definitions() -> &'static Value {
         },
         {
             "name": "desktop_request_screen",
-            "description": "Ask user for a brief screen lease on a hidden window to run real-input steps; or poll/cancel.",
+            "description": "Ask for a lease or handover; poll/update/end. Try background input once; if it does not take, use real input: a step request for a click or two, a handover for more.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "window_id": { "type": "string", "description": "Hidden-workspace window ID or selector." },
+                    "window_id": { "type": "string", "description": "Window ID or selector." },
+                    "mode": { "type": "string", "enum": ["steps", "handover"], "description": "steps (default) or handover." },
                     "reason": { "type": "string", "description": "Shown to the user on the prompt." },
+                    "estimate_s": { "type": "number", "description": "Estimated seconds for handover (1-1800); also enables Let it finish or updates active handover." },
                     "steps": {
                         "type": "array",
                         "minItems": 1,
@@ -355,8 +357,9 @@ pub fn tool_definitions() -> &'static Value {
                     },
                     "deadline_s": { "type": "number", "description": "Optional auto-deny seconds for time-bound tasks." },
                     "wait_ms": { "type": "integer", "description": "Block up to ms for answer (default 0, max 30000)." },
-                    "request_id": { "type": "string", "description": "Poll or cancel an earlier request." },
-                    "cancel": { "type": "boolean", "description": "Cancel request_id." }
+                    "request_id": { "type": "string", "description": "Poll, update estimate, cancel, or end an earlier request." },
+                    "cancel": { "type": "boolean", "description": "Cancel pending request_id." },
+                    "done": { "type": "boolean", "description": "End active handover request_id and restore screen." }
                 }
             }
         },
@@ -467,8 +470,9 @@ mod tests {
 
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
     /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3),
-    /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), and `overlay_text`/`overlay_image`/`overlay_draw` (WP5b).
-    const BYTES_BUDGET: usize = 16721;
+    /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), `overlay_text`/`overlay_image`/`overlay_draw` (WP5b),
+    /// and handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`).
+    const BYTES_BUDGET: usize = 17150;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -484,6 +488,8 @@ mod tests {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
                 420
+            } else if t["name"] == "desktop_request_screen" {
+                180
             } else {
                 100
             };

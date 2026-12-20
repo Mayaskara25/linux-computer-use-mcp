@@ -83,7 +83,8 @@ Fields that depend on the machine are `"*"` here (it matches anything, see §7).
     "serverInfo": {
       "name": "linux-desktop-mcp",
       "version": "*"
-    }
+    },
+    "instructions": "*"
   }
 }
 ```
@@ -111,6 +112,8 @@ Tool execution or safety-guard rejections return a normal MCP tool result with `
 | Session limit reached (sent as a JSON-RPC error before closing) | `Too many sessions` | `[0.3]` |
 | `element_id` from another session or an old snapshot | `Unknown element:` | `[0.3]` |
 | Real input attempted while a screen request awaits user approval | `Input blocked: a screen request is waiting for the user` | `[0.4]` |
+| Real input attempted by a session after its handover ended | `Input blocked: handover ended (` | `[0.4]` |
+| Real input attempted by another session while a handover is active | `Input blocked: another session has an active screen handover` | `[0.4]` |
 | Canvas unavailable on this desktop | result `{ "supported": false }` (not an error) | `[0.4]` |
 | `--confirm-before` label on the clicked button (element name, or OCR under raw coordinates); approve it as a `desktop_request_screen` step. Keys are not gated | `Clicking ` … ` needs the user's approval first` | `[0.4]` |
 | `desktop_launch` command not allowed | `Launch blocked:` | `[0.5]` |
@@ -182,7 +185,7 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 | `desktop_type` | `text`, `use_clipboard?`, `restore_clipboard?`, `paste_keys?`; `[0.3]` adds `element_id`/`target`, `replace?: bool`, `pointer?: bool`. | `[0.2.1 live]` + additions in `[0.3]` |
 | `desktop_hotkey` | `keys: ["ctrl", "s"]`. | `[0.2.1 live]` |
 | `desktop_batch` | Up to 20 ordered `{ tool, args, expect? }` steps with `step_delay_ms` and single trailing observation. | `[0.2.1 live]` |
-| `desktop_request_screen` | Ask user for a short screen lease on a hidden window (`window_id`, `reason`, `steps`, `deadline_s?`, `wait_ms?`), or poll/cancel (`request_id`, `cancel?`). | `[0.4]` |
+| `desktop_request_screen` | Ask user for a short screen lease (`steps`) or interactive handover (`mode: "handover"`, `estimate_s`) on an allowed window; poll/cancel, update `estimate_s`, or end (`done: true`) via `request_id`. | `[0.4]` |
 | `desktop_launch` | `argv: ["firefox", "--new-window"]`, `wait_window?: bool`, `timeout_ms?`. | `[0.5]` |
 
 **Input modes `[0.3.1]`:** `desktop_press`, `desktop_type` and element `desktop_focus` take `pointer?: bool`.
@@ -207,6 +210,13 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 - Optional `deadline_s` (for time-bound tasks) drains a progress bar to auto-deny and reports `status: "expired"` (`"note": "not approved in time"`).
 - **Approval:** the overlay displays a pulsing amber border, an amber badge, and an interactive **Allow / Deny** prompt card whose Wayland input region covers only the two buttons (on desktops without layer-shell, `notify-send --wait -A allow=Allow -A deny=Deny` is used when supported). Decisions travel over `approve-<pid>.sock` (`0600`, `SO_PEERCRED` same uid). While any request is pending, the daemon refuses all real (`/dev/uinput`) input from every session (`Input blocked: a screen request is waiting for the user`) while background AT-SPI calls stay allowed, so no MCP client can click Allow itself. *Threat-model note:* `approve-<pid>.sock` accepts any process running as the same user, so an agent that also has a shell could send itself an Allow (and could bypass any desktop-level guard anyway); this guarantee covers the MCP surface.
 - **Lease:** on Allow, the server records the user's focused window, pointer position and visible workspace, shows a solid orange border and countdown badge, focuses `window_id`, runs the declared steps (capped by `--lease-max-ms`, default 10 s, hard max 30 s), and always restores focus, pointer and visible workspace via a drop guard. Moving the pointer, changing focus away from the target app, or engaging the panic stop aborts the lease (`status: "aborted"`, `aborted_at_step`) and restores immediately. Finished requests are recorded in `desktop_review`.
+
+**Handover mode `[0.4]`:** when a hidden-workspace task needs ongoing real input (a web editor ignoring accessibility actions, a file picker, a multi-step dialog), either side can initiate a handover, where the user pauses their own work and lets the agent drive its window directly without per-step prompts:
+- **Agent asks:** call `desktop_request_screen` with `"mode": "handover"`, `window_id` (must be on an allowed workspace), `reason`, and `estimate_s` (1..=1800 s, no `steps`). The amber card shows **Hand over / Deny**. A normal step request that also carries `estimate_s` — or the next step request after 2 approved step requests for the same window within 5 minutes — shows a third button, **Let it finish**, upgrading the approval to a handover.
+- **User offers:** `linux-desktop-mcp handover` shows a session-picker card on the overlay listing connected sessions with a window; clicking one grants it a handover (the CLI command itself never grants). The agent learns of the offer via `screen.handover` (`state: "offered"`) and a one-time note on its next tool result, and must send `estimate_s` within 20 s or the handover ends.
+- **Estimates & grace (no fixed cap):** the agent updates the remaining estimate with `desktop_request_screen { "request_id", "estimate_s" }` (each value ≤ 1800 s; replaces remaining time). The overlay shows the estimate as text (not a draining bar) plus a clickable **Take back** button (sole input region on the badge). If an estimate passes without an update, the badge shows `"agent's estimate passed"` for a 15 s grace period (`HANDOVER_GRACE`), after which the handover ends (`reason: "estimate passed"`). An update inside the grace keeps it active.
+- **During a handover:** the screen switches to the agent's workspace and focuses `window_id` (the window is never moved). Real input from the owning session passes without screen requests, confined to `window_id` (other windows, focus changes, workspace switches, and real input from other sessions are refused). `--confirm-before` still applies: gated clicks need their own approved one-step `desktop_request_screen` request. Background (`pointer: false`) calls keep working. **Pointer movement does not end a handover.**
+- **Ending & restore:** ends when the agent calls `desktop_request_screen { "request_id", "done": true }`, the user clicks **Take back** or runs `linux-desktop-mcp takeback` (safe for anyone to run; only ends handovers), the estimate + 15 s grace passes (or 20 s initial window passes), or on panic stop, screen lock, session disconnect, or window close. Every end path restores the user's workspace, focused window, and pointer via `RestoreGuard`. The agent's next real-input call receives `Input blocked: handover ended (<reason>)`.
 
 ```json
 {"request_id": "r3", "status": "done", "results": [{"step": 1, "tool": "desktop_press", "ok": true, "output": "Clicked Left at (120, 45)"}], "lease_ms": 640, "note": "Lease completed and screen restored."}
@@ -287,6 +297,7 @@ Server-to-client JSON-RPC notifications (no `id`), interleaved with responses on
 | `overlay` | `overlay.expired` | `id` (TTL ran out) | owning session | `[0.4]` |
 | `window` | `window.opened` / `window.closed` / `window.focused` | `window_id`, `class`, `title`, `workspace` | all subscribed sessions | `[0.4]` (Hyprland, Sway; KDE/GNOME in 0.6) |
 | `screen` | `screen.request` | `request_id`, `window_id`, `status`, `note`, optional `lease_ms`, `aborted_at_step`, `results` | owning session | `[0.4]` |
+| `screen` | `screen.handover` | `request_id`, `window_id`, `state` (`offered` \| `granted` \| `estimate` \| `ended`), `note`, optional `estimate_s`, `reason` | owning session | `[0.4]` |
 
 Events are best-effort: a slow client whose send buffer is full loses events rather than blocking the daemon, and receives `{"type":"events.dropped","count":N}` once it catches up.
 
