@@ -12,7 +12,9 @@ All notable changes to this project are documented here. The format follows
   accessibility tree), it declares the reason and up to 10 real-input steps up front (with optional
   `deadline_s` for time-bound tasks). The call returns `pending` immediately so background work continues,
   and while any request is pending the daemon refuses all real (`/dev/uinput`) input from every session
-  while background AT-SPI calls stay allowed.
+  while background AT-SPI calls stay allowed. Steps are confined to the requested window: steps aimed at
+  another window, element IDs from another window's snapshot, and raw coordinates outside its rect are
+  refused.
 - **Interactive overlay prompt & shared `cosmic-text` + `tiny-skia` renderer:** the overlay now renders
   status badges and the Allow/Deny prompt card with `cosmic-text` + `tiny-skia` (shared base for the
   0.4 companion canvas), pulsing amber border + amber badge while asking, input region restricted to the

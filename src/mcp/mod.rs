@@ -2986,7 +2986,7 @@ impl ClientSession {
         }
     }
 
-    fn resolve_target(
+    pub(super) fn resolve_target(
         &self,
         args: &Value,
         id_key: &str,

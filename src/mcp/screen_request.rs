@@ -401,6 +401,34 @@ pub(super) fn validate_steps(
             }
         }
 
+        // Raw coordinates must land inside the requested window: once the lease has focused it,
+        // a point elsewhere would click the bar, the user's windows or anything else on screen.
+        for (id_key, x_key, y_key) in [
+            ("element_id", "x", "y"),
+            ("from_id", "x1", "y1"),
+            ("to_id", "x2", "y2"),
+        ] {
+            if args.get(id_key).is_some_and(|v| !v.is_null())
+                || (args.get(x_key).is_none() && args.get(y_key).is_none())
+            {
+                continue;
+            }
+            let (x, y) = session
+                .resolve_target(&args, id_key, x_key, y_key)
+                .map_err(|e| anyhow!("step {step_num}: {e:#}"))?;
+            if !target_window.rect.contains(x, y) {
+                let r = target_window.rect;
+                bail!(
+                    "step {step_num}: point ({x}, {y}) is outside the requested window `{}` (x {}..{}, y {}..{} on screen); a lease only acts inside that window",
+                    target_window.class,
+                    r.x,
+                    r.x + r.width as i32,
+                    r.y,
+                    r.y + r.height as i32
+                );
+            }
+        }
+
         let summary = summarize_step(tool, &args, &session.elements);
         out.push(StepSpec {
             tool: tool.to_string(),
@@ -2177,6 +2205,46 @@ mod tests {
             result_text(&bad_win).contains("not the requested window"),
             "{bad_win}"
         );
+
+        // Raw coordinates outside the requested window (0,0 800x600) -> refused, press and drag.
+        for steps in [
+            json!([{"tool": "desktop_press", "args": {"x": 900, "y": 50}}]),
+            json!([{"tool": "desktop_drag", "args": {"x1": 10, "y1": 10, "x2": 10, "y2": 700}}]),
+            json!([{"tool": "desktop_scroll", "args": {"x": -5, "y": 10, "dy": 3}}]),
+        ] {
+            let outside = call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"window_id": "0xagent", "reason": "stray click", "steps": steps}),
+            )
+            .await;
+            assert_eq!(outside["isError"], true, "{steps}");
+            assert!(
+                result_text(&outside).contains("outside the requested window"),
+                "{outside}"
+            );
+        }
+        // Inside the window: accepted (pending).
+        let inside = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({
+                    "window_id": "0xagent",
+                    "reason": "inside",
+                    "steps": [{"tool": "desktop_drag", "args": {"x1": 10, "y1": 10, "x2": 700, "y2": 500}}]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(inside["status"], "pending", "{inside}");
+        let id = inside["request_id"].as_str().unwrap().to_string();
+        call_tool(
+            &mut s1,
+            "desktop_request_screen",
+            json!({"request_id": id, "cancel": true}),
+        )
+        .await;
 
         // Step with disallowed tool (desktop_focus) -> refused.
         let bad_tool = call_tool(
