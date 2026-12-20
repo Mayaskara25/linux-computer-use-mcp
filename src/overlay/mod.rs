@@ -2,15 +2,21 @@
 //!
 //! Draws a click-through border on every output via 4 separate thin edge `wlr-layer-shell`
 //! surfaces (`Top`, `Bottom`, `Left`, `Right`) with a simultaneous 4-side emerge/retract
-//! animation while an agent is observing (blue), controlling (orange), or while the panic
-//! stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
+//! animation while an agent is observing (blue), controlling (orange), asking for screen access
+//! (pulsing amber + interactive Allow/Deny card), running a screen lease (solid orange +
+//! countdown badge), working in the background (teal corner badge, no border), or while the
+//! panic stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
 //! unavailable (GNOME, X11).
+
+pub mod render;
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,6 +25,10 @@ use rustix::fs::{FlockOperation, flock, inotify};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -28,10 +38,11 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy as _, QueueHandle};
 
-use crate::activity::{self, Aggregate, State};
+use self::render::{CanvasRenderer, PromptButton, PromptLayout};
+use crate::activity::{self, Aggregate, PendingPrompt, State};
 
 /// Environment variable that disables auto-starting the border overlay when set to `"1"`.
 pub const NO_OVERLAY_ENV: &str = "LINUX_DESKTOP_MCP_NO_OVERLAY";
@@ -44,6 +55,10 @@ const EMERGE_DURATION: Duration = Duration::from_millis(110);
 const RETRACT_DURATION: Duration = Duration::from_millis(100);
 /// Frame pacing interval used *only* while an emerge/retract animation is active.
 const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Frame pacing while pulsing the amber asking border / draining deadline bar (~30 fps).
+const PULSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Refresh interval while showing the lease countdown badge.
+const LEASE_TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// Coarse heartbeat while steady/idle with `inotify` active (for dead-PID pruning & auto-exit).
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Polling interval used only if `inotify` fails to initialize.
@@ -73,6 +88,42 @@ impl Edge {
     pub const ALL: [Edge; 4] = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right];
 }
 
+/// Corner badge content and fill colour for the current aggregate state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeSpec {
+    pub rgb: [u8; 3],
+    pub text: String,
+}
+
+/// Compute the corner badge for `agg` at wall-clock time `now_wall_ms`, if any should show.
+pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
+    if agg.stopped {
+        return None;
+    }
+    match agg.state {
+        State::Background => Some(BadgeSpec {
+            rgb: BADGE_RGB,
+            text: BADGE_TEXT.to_string(),
+        }),
+        State::Asking => Some(BadgeSpec {
+            rgb: ASKING_BADGE_RGB,
+            text: ASKING_BADGE_TEXT.to_string(),
+        }),
+        State::Lease => {
+            let secs = agg
+                .active_lease
+                .as_ref()
+                .map(|l| l.ends_at_ms.saturating_sub(now_wall_ms).div_ceil(1000))
+                .unwrap_or(0);
+            Some(BadgeSpec {
+                rgb: LEASE_BADGE_RGB,
+                text: format!("Agent using your screen: {secs} s"),
+            })
+        }
+        State::Idle | State::Observing | State::Controlling => None,
+    }
+}
+
 /// Whether the background-work badge shows: only background work (a border state wins).
 pub fn badge_for(agg: &Aggregate) -> bool {
     !agg.stopped && agg.state == State::Background
@@ -87,20 +138,50 @@ pub fn color_for(agg: &Aggregate) -> Option<[u8; 3]> {
         // Background work leaves the user's screen alone: a corner badge, no border.
         State::Idle | State::Background => None,
         State::Observing => Some([0x3B, 0x82, 0xF6]),
-        State::Controlling => Some([0xF9, 0x73, 0x16]),
+        State::Controlling | State::Lease => Some([0xF9, 0x73, 0x16]),
+        State::Asking => Some([0xF5, 0x9E, 0x0B]),
     }
+}
+
+/// Smooth pulsing amber RGB colour while waiting for the user to approve/deny a screen request.
+pub fn pulse_amber(elapsed_secs: f32) -> [u8; 3] {
+    // Smooth sine pulse (~1.4 s period) between bright amber #F59E0B and warm amber #B45309.
+    let phase = (elapsed_secs * std::f32::consts::TAU / 1.4).sin() * 0.5 + 0.5;
+    let lerp = |a: u8, b: u8| -> u8 {
+        (f32::from(a) + (f32::from(b) - f32::from(a)) * phase)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [lerp(0xB4, 0xFB), lerp(0x53, 0xBF), lerp(0x09, 0x24)]
+}
+
+/// Remaining fraction (`0.0..=1.0`) and whole seconds left for a prompt with `deadline_ms`.
+pub fn deadline_progress(prompt: &PendingPrompt, now_wall_ms: u64) -> Option<(f32, u64)> {
+    let dl = prompt.deadline_ms?;
+    let total = dl.saturating_sub(prompt.created_ms).max(1);
+    let rem_ms = dl.saturating_sub(now_wall_ms);
+    let frac = (rem_ms as f32 / total as f32).clamp(0.0, 1.0);
+    let secs = rem_ms.div_ceil(1000);
+    Some((frac, secs))
 }
 
 /// Text of the background-work badge (the font below covers these characters).
 pub const BADGE_TEXT: &str = "AGENT WORKING IN BACKGROUND";
+/// Text of the pending screen-request badge.
+pub const ASKING_BADGE_TEXT: &str = "AGENT WAITING FOR YOUR SCREEN";
 /// Badge fill: teal, distinct from the observing blue and controlling orange borders.
 const BADGE_RGB: [u8; 3] = [0x0F, 0x76, 0x6E];
-/// Glyph scale, padding and corner radius of the badge, in logical pixels.
+/// Badge fill while waiting for user approval: amber.
+const ASKING_BADGE_RGB: [u8; 3] = [0xD9, 0x77, 0x06];
+/// Badge fill during an active screen lease: orange.
+const LEASE_BADGE_RGB: [u8; 3] = [0xEA, 0x58, 0x0C];
+/// Glyph scale, padding and corner radius of the legacy bitmap badge, in logical pixels.
 const BADGE_GLYPH_SCALE: u32 = 2;
 const BADGE_PAD_X: u32 = 12;
 const BADGE_PAD_Y: u32 = 7;
 const BADGE_DOT: u32 = 8;
 const BADGE_MARGIN: i32 = 12;
+const PROMPT_TOP_MARGIN: i32 = 52;
 
 /// 5x7 glyphs (one byte per row, low 5 bits, MSB = leftmost) for the badge text.
 fn glyph(c: char) -> [u8; 7] {
@@ -123,7 +204,7 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-/// Logical size of the badge for `text`.
+/// Logical size of the bitmap badge for `text`.
 pub fn badge_size(text: &str) -> (u32, u32) {
     let n = text.chars().count() as u32;
     let text_w = n * 6 * BADGE_GLYPH_SCALE - BADGE_GLYPH_SCALE;
@@ -146,7 +227,6 @@ pub fn paint_badge(buf: &mut [u8], width: u32, height: u32, scale: u32, text: &s
     let s = scale.max(1);
     let fill = [BADGE_RGB[2], BADGE_RGB[1], BADGE_RGB[0], 0xFF];
     let white = [0xFF, 0xFF, 0xFF, 0xFF];
-    // A pill: a rectangle with half-circle ends of radius h/2 (pixel centres tested).
     let r = height as f32 / 2.0;
     let inside_pill = |x: i64, y: i64| {
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -167,7 +247,6 @@ pub fn paint_badge(buf: &mut [u8], width: u32, height: u32, scale: u32, text: &s
             buf[i..i + 4].copy_from_slice(&white);
         }
     };
-    // Dot.
     let d = BADGE_DOT * s;
     let (dx0, dy0) = (BADGE_PAD_X * s, (height - d) / 2);
     let r = (d / 2) as i64;
@@ -179,7 +258,6 @@ pub fn paint_badge(buf: &mut [u8], width: u32, height: u32, scale: u32, text: &s
             }
         }
     }
-    // Text.
     let gs = BADGE_GLYPH_SCALE * s;
     let mut x0 = dx0 + d + BADGE_PAD_X / 2 * s;
     let y0 = BADGE_PAD_Y * s;
@@ -528,6 +606,8 @@ impl NotifyTracker {
             State::Background => "Agent is working in the background: keep using your screen",
             State::Observing => "Agent is observing the screen",
             State::Controlling => "Agent is controlling the screen",
+            State::Asking => "Agent is waiting for your screen",
+            State::Lease => "Agent is using your screen (approved lease)",
         }
     }
 
@@ -589,7 +669,6 @@ impl Notifier {
             return;
         }
         if self.children.len() >= 4 {
-            // Avoid unbounded child accumulation if the notification daemon is wedged.
             return;
         }
         match Command::new("notify-send")
@@ -623,13 +702,223 @@ impl Drop for Notifier {
     }
 }
 
+enum PromptNotifyEvent {
+    NotifId(String),
+    Decision(bool),
+}
+
+struct ActivePromptNotify {
+    prompt: PendingPrompt,
+    child: Child,
+    rx: mpsc::Receiver<PromptNotifyEvent>,
+    notif_id: Option<String>,
+    last_refresh: Instant,
+    update_children: Vec<Child>,
+}
+
+/// Secondary notification-action prompt (`notify-send --wait -A allow=Allow -A deny=Deny`) for
+/// setups without `wlr-layer-shell`. Silently skips when actions are unsupported or `notify-send`
+/// is missing. Refreshes `-h int:value:<percent>` once per second for time-bound requests.
+struct PromptNotifier {
+    dir: PathBuf,
+    missing: bool,
+    active: Option<ActivePromptNotify>,
+}
+
+impl PromptNotifier {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            missing: false,
+            active: None,
+        }
+    }
+
+    fn format_body(prompt: &PendingPrompt) -> String {
+        let mut body = format!("{}\n{}", prompt.window_label, prompt.reason);
+        for (i, s) in prompt.steps.iter().take(5).enumerate() {
+            body.push_str(&format!("\n{}. {s}", i + 1));
+        }
+        if prompt.steps.len() > 5 {
+            body.push_str(&format!("\n+{} more step(s)", prompt.steps.len() - 5));
+        }
+        body
+    }
+
+    fn clear_active(&mut self) {
+        if let Some(mut act) = self.active.take() {
+            let _ = act.child.kill();
+            let _ = act.child.wait();
+            for mut c in act.update_children {
+                let _ = c.try_wait();
+            }
+        }
+    }
+
+    fn update(&mut self, prompt: Option<&PendingPrompt>, now: Instant) {
+        if self.missing {
+            return;
+        }
+        let Some(prompt) = prompt else {
+            self.clear_active();
+            return;
+        };
+
+        let same = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.prompt.request_id == prompt.request_id);
+        if !same {
+            self.clear_active();
+            let summary = if prompt.deadline_ms.is_some() {
+                "Screen access requested (time-bound)"
+            } else {
+                "Screen access requested"
+            };
+            let body = Self::format_body(prompt);
+            let mut cmd = Command::new("notify-send");
+            cmd.args(["-a", "linux-desktop-mcp", "--wait"]);
+            if prompt.deadline_ms.is_some() {
+                cmd.args(["--print-id", "-u", "critical", "-h", "int:value:100"]);
+            }
+            cmd.args(["-A", "allow=Allow", "-A", "deny=Deny", summary, &body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let (tx, rx) = mpsc::channel();
+                    let has_deadline = prompt.deadline_ms.is_some();
+                    if let Some(stdout) = child.stdout.take() {
+                        std::thread::spawn(move || {
+                            let reader = BufReader::new(stdout);
+                            let mut saw_id = !has_deadline;
+                            for line in reader.lines().map_while(Result::ok) {
+                                let t = line.trim();
+                                if t.is_empty() {
+                                    continue;
+                                }
+                                if !saw_id && t.chars().all(|c| c.is_ascii_digit()) {
+                                    saw_id = true;
+                                    let _ = tx.send(PromptNotifyEvent::NotifId(t.to_string()));
+                                    continue;
+                                }
+                                match t {
+                                    "allow" => {
+                                        let _ = tx.send(PromptNotifyEvent::Decision(true));
+                                        break;
+                                    }
+                                    "deny" => {
+                                        let _ = tx.send(PromptNotifyEvent::Decision(false));
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                    self.active = Some(ActivePromptNotify {
+                        prompt: prompt.clone(),
+                        child,
+                        rx,
+                        notif_id: None,
+                        last_refresh: now,
+                        update_children: Vec::new(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.missing = true;
+                }
+                Err(_) => {}
+            }
+            return;
+        }
+
+        // Poll stdout events and refresh deadline progress bar once a second.
+        let mut decision = None;
+        let mut finished = false;
+        if let Some(act) = self.active.as_mut() {
+            act.update_children
+                .retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_)) | Err(_)));
+            while let Ok(ev) = act.rx.try_recv() {
+                match ev {
+                    PromptNotifyEvent::NotifId(id) => act.notif_id = Some(id),
+                    PromptNotifyEvent::Decision(allow) => {
+                        decision =
+                            Some((act.prompt.daemon_pid, act.prompt.request_id.clone(), allow));
+                    }
+                }
+            }
+            if matches!(act.child.try_wait(), Ok(Some(_))) {
+                finished = true;
+            }
+            if !finished
+                && decision.is_none()
+                && let (Some(notif_id), Some((frac, secs))) = (
+                    act.notif_id.as_deref(),
+                    deadline_progress(&act.prompt, activity::now_ms()),
+                )
+                && now.duration_since(act.last_refresh) >= Duration::from_secs(1)
+                && act.update_children.len() < 4
+            {
+                act.last_refresh = now;
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+                let summary = format!("Screen access requested ({secs} s left)");
+                let body = Self::format_body(&act.prompt);
+                if let Ok(c) = Command::new("notify-send")
+                    .args([
+                        "-a",
+                        "linux-desktop-mcp",
+                        "-r",
+                        notif_id,
+                        "-u",
+                        "critical",
+                        "-h",
+                        &format!("int:value:{pct}"),
+                        "-A",
+                        "allow=Allow",
+                        "-A",
+                        "deny=Deny",
+                        &summary,
+                        &body,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    act.update_children.push(c);
+                }
+            }
+        }
+        if let Some((pid, req_id, allow)) = decision {
+            let _ = crate::mcp::screen_request::send_approval(&self.dir, pid, &req_id, allow);
+            self.clear_active();
+        } else if finished {
+            self.active = None;
+        }
+    }
+
+    fn has_active_prompt(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
+impl Drop for PromptNotifier {
+    fn drop(&mut self) {
+        self.clear_active();
+    }
+}
+
 /// Notification-only mode (GNOME, X11): tracks `(stopped, state)` transitions with 10 s idle
-/// release debounce, periodic dead-PID pruning, and `inotify` event-driven sleeping.
+/// release debounce, periodic dead-PID pruning, `notify-send` action prompts for screen requests,
+/// and `inotify` event-driven sleeping.
 fn notify_loop(dir: PathBuf) -> Result<()> {
     let watcher = DirWatcher::new(&dir);
     let mut watch = Watch::new(dir.clone());
     let mut tracker = NotifyTracker::new();
     let mut notifier = Notifier::new();
+    let mut prompt_notifier = PromptNotifier::new(dir.clone());
     let mut last_prune = Instant::now();
 
     loop {
@@ -642,11 +931,18 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             activity::prune_dead(&dir);
             last_prune = now;
         }
+        let active_prompt = (!agg.stopped && agg.active_lease.is_none())
+            .then_some(agg.pending_prompt.as_ref())
+            .flatten();
+        prompt_notifier.update(active_prompt, now);
+
         if let Some(msg) = tracker.update(&agg, now) {
             notifier.send(msg);
         }
 
-        let wait = if watcher.is_active() {
+        let wait = if prompt_notifier.has_active_prompt() {
+            Duration::from_millis(200)
+        } else if watcher.is_active() {
             match tracker.pending_debounce_remaining(now) {
                 Some(rem) => rem.min(IDLE_POLL_INTERVAL).max(Duration::from_millis(50)),
                 None => IDLE_POLL_INTERVAL,
@@ -836,19 +1132,42 @@ struct Surf {
     drawn: Option<DrawnKey>,
 }
 
+struct PromptSurf {
+    output: wl_output::WlOutput,
+    layer: LayerSurface,
+    size: Option<(u32, u32)>,
+    scale: i32,
+}
+
 struct Overlay {
+    dir: PathBuf,
     registry_state: RegistryState,
     output_state: OutputState,
+    seat_state: SeatState,
+    pointer: Option<wl_pointer::WlPointer>,
     compositor: CompositorState,
     layer_shell: LayerShell,
     shm: Shm,
     pool: SlotPool,
+    renderer: CanvasRenderer,
     surfaces: Vec<Surf>,
     closed_outputs: HashSet<wl_output::WlOutput>,
     anim: BorderAnim,
-    /// Background-work badges (one per output) while `badge_on`.
+    /// Corner badges (one per output) for Background / Asking / Lease.
     badges: Vec<Surf>,
-    badge_on: bool,
+    badge_spec: Option<BadgeSpec>,
+    /// Interactive Allow/Deny prompt card (one per output) while a screen request is pending.
+    prompts: Vec<PromptSurf>,
+    active_prompt: Option<(PendingPrompt, PromptLayout)>,
+    /// Request IDs already clicked locally so we never double-send before state refreshes.
+    answered_request_id: Option<String>,
+    /// Pointer hover and press state on the prompt surface.
+    hovered_btn: Option<(wl_surface::WlSurface, PromptButton)>,
+    pressed_btn: Option<(wl_surface::WlSurface, PromptButton)>,
+    /// Last aggregate state (used for pulsing amber border & lease countdown ticks).
+    last_agg: Aggregate,
+    pulse_origin: Instant,
+    last_prompt_draw: Instant,
 }
 
 fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
@@ -862,20 +1181,33 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         .map_err(|_| Fallback::Unsupported("compositor lacks wlr-layer-shell".to_string()))?;
     let shm = Shm::bind(&globals, &qh)
         .map_err(|e| Fallback::Unsupported(format!("wl_shm unavailable: {e}")))?;
-    let pool = SlotPool::new(4096, &shm).context("shm pool")?;
+    let pool = SlotPool::new(64 * 1024, &shm).context("shm pool")?;
 
+    let now = Instant::now();
     let mut state = Overlay {
+        dir: dir.to_path_buf(),
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        pointer: None,
         compositor,
         layer_shell,
         shm,
         pool,
+        renderer: CanvasRenderer::new(),
         surfaces: Vec::new(),
         closed_outputs: HashSet::new(),
         anim: BorderAnim::Idle,
         badges: Vec::new(),
-        badge_on: false,
+        badge_spec: None,
+        prompts: Vec::new(),
+        active_prompt: None,
+        answered_request_id: None,
+        hovered_btn: None,
+        pressed_btn: None,
+        last_agg: Aggregate::idle(),
+        pulse_origin: now,
+        last_prompt_draw: now,
     };
 
     let watcher = DirWatcher::new(dir);
@@ -886,8 +1218,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
     // Prime initial output list & immediately evaluate state so startup animation begins on frame 0.
     queue.dispatch_pending(&mut state).context("dispatch")?;
     if let Some(agg) = watch.poll() {
-        state.update_target(color_for(&agg), Instant::now(), &qh);
-        state.update_badge(badge_for(&agg), &qh);
+        state.apply_aggregate(agg, Instant::now(), &qh);
     } else {
         return Ok(());
     }
@@ -908,6 +1239,10 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
 
         let timeout = if state.anim.is_animating() {
             ANIM_FRAME_INTERVAL
+        } else if state.is_pulsing() {
+            PULSE_FRAME_INTERVAL
+        } else if state.has_lease_countdown() {
+            LEASE_TICK_INTERVAL
         } else if watcher.is_active() {
             IDLE_POLL_INTERVAL
         } else {
@@ -982,7 +1317,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         if poll_due {
             last_state_check = now;
             let Some(agg) = watch.poll() else {
-                state.clear_surfaces();
+                state.clear_all_surfaces();
                 let _ = queue.flush();
                 return Ok(());
             };
@@ -990,8 +1325,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
                 activity::prune_dead(dir);
                 last_prune = now;
             }
-            state.update_target(color_for(&agg), now, &qh);
-            state.update_badge(badge_for(&agg), &qh);
+            state.apply_aggregate(agg, now, &qh);
         }
 
         state.tick(Instant::now(), &qh);
@@ -999,6 +1333,64 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
 }
 
 impl Overlay {
+    fn is_pulsing(&self) -> bool {
+        !self.last_agg.stopped && self.last_agg.state == State::Asking
+    }
+
+    fn has_lease_countdown(&self) -> bool {
+        !self.last_agg.stopped && self.last_agg.state == State::Lease
+    }
+
+    fn current_border_color(&self, now: Instant) -> Option<[u8; 3]> {
+        if self.is_pulsing() {
+            Some(pulse_amber(
+                now.duration_since(self.pulse_origin).as_secs_f32(),
+            ))
+        } else {
+            color_for(&self.last_agg)
+        }
+    }
+
+    fn apply_aggregate(&mut self, agg: Aggregate, now: Instant, qh: &QueueHandle<Self>) {
+        let was_asking = self.is_pulsing();
+        self.last_agg = agg;
+        if self.is_pulsing() && !was_asking {
+            self.pulse_origin = now;
+        }
+        // Reset optimistic answer tracking once the daemon moves past that request.
+        if let Some(ref answered) = self.answered_request_id {
+            let still_same = self
+                .last_agg
+                .pending_prompt
+                .as_ref()
+                .is_some_and(|p| &p.request_id == answered);
+            if !still_same {
+                self.answered_request_id = None;
+            }
+        }
+
+        let border_color = self.current_border_color(now);
+        self.update_target(border_color, now, qh);
+
+        let now_wall = activity::now_ms();
+        let spec = badge_spec_for(&self.last_agg, now_wall);
+        self.update_badge(spec, qh);
+
+        let prompt = if !self.last_agg.stopped
+            && self.last_agg.active_lease.is_none()
+            && self.last_agg.state == State::Asking
+        {
+            self.last_agg
+                .pending_prompt
+                .as_ref()
+                .filter(|p| self.answered_request_id.as_deref() != Some(p.request_id.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        self.update_prompt(prompt, qh);
+    }
+
     fn has_configured_surface(&self) -> bool {
         self.surfaces.iter().any(|s| s.size.is_some())
     }
@@ -1020,6 +1412,23 @@ impl Overlay {
     }
 
     fn tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        if self.is_pulsing() {
+            let amber = pulse_amber(now.duration_since(self.pulse_origin).as_secs_f32());
+            let had_configured = self.has_configured_surface();
+            self.anim.set_target(Some(amber), now, had_configured);
+        }
+        if self.has_lease_countdown() {
+            let spec = badge_spec_for(&self.last_agg, activity::now_ms());
+            if spec != self.badge_spec {
+                self.update_badge(spec, qh);
+            }
+        }
+        if self.active_prompt.is_some()
+            && now.duration_since(self.last_prompt_draw) >= PULSE_FRAME_INTERVAL
+        {
+            self.last_prompt_draw = now;
+            self.redraw_all_prompts(now);
+        }
         if self.anim.advance(now) {
             self.clear_surfaces();
             return;
@@ -1027,12 +1436,17 @@ impl Overlay {
         if !self.anim.is_active() {
             return;
         }
-        // Ensure any newly arrived outputs also have all 4 edge surfaces.
         let outputs: Vec<_> = self.output_state.outputs().collect();
         for out in outputs {
             self.ensure_output_surfaces(&out, qh);
         }
         self.redraw_all(now);
+    }
+
+    fn clear_all_surfaces(&mut self) {
+        self.clear_surfaces();
+        self.clear_badges();
+        self.clear_prompts();
     }
 
     fn clear_surfaces(&mut self) {
@@ -1042,6 +1456,27 @@ impl Overlay {
             wl.commit();
         }
         self.surfaces.clear();
+    }
+
+    fn clear_badges(&mut self) {
+        for b in &self.badges {
+            let wl = b.layer.wl_surface();
+            wl.attach(None, 0, 0);
+            wl.commit();
+        }
+        self.badges.clear();
+    }
+
+    fn clear_prompts(&mut self) {
+        for p in &self.prompts {
+            let wl = p.layer.wl_surface();
+            wl.attach(None, 0, 0);
+            wl.commit();
+        }
+        self.prompts.clear();
+        self.active_prompt = None;
+        self.hovered_btn = None;
+        self.pressed_btn = None;
     }
 
     fn ensure_output_surfaces(&mut self, output: &wl_output::WlOutput, qh: &QueueHandle<Self>) {
@@ -1061,8 +1496,6 @@ impl Overlay {
             {
                 continue;
             }
-            // Empty input region MUST succeed before creating/committing Layer::Overlay;
-            // otherwise we would block all pointer/touch input across the screen edge.
             let region = match Region::new(&self.compositor) {
                 Ok(r) => r,
                 Err(err) => {
@@ -1119,22 +1552,31 @@ impl Overlay {
         }
     }
 
-    fn update_badge(&mut self, on: bool, qh: &QueueHandle<Self>) {
-        self.badge_on = on;
-        if !on {
-            for b in &self.badges {
-                let wl = b.layer.wl_surface();
-                wl.attach(None, 0, 0);
-                wl.commit();
-            }
-            self.badges.clear();
+    fn update_badge(&mut self, spec: Option<BadgeSpec>, qh: &QueueHandle<Self>) {
+        let Some(spec) = spec else {
+            self.badge_spec = None;
+            self.clear_badges();
             return;
-        }
+        };
+        let (w, h) = self.renderer.measure_badge(&spec.text);
+        let changed = self.badge_spec.as_ref() != Some(&spec);
+        self.badge_spec = Some(spec);
+
         let outputs: Vec<_> = self.output_state.outputs().collect();
         for output in outputs {
-            if self.closed_outputs.contains(&output)
-                || self.badges.iter().any(|b| b.output == output)
-            {
+            if self.closed_outputs.contains(&output) {
+                continue;
+            }
+            if let Some(idx) = self.badges.iter().position(|b| b.output == output) {
+                if changed {
+                    let prev_size = self.badges[idx].size;
+                    if prev_size != Some((w, h)) {
+                        self.badges[idx].layer.set_size(w, h);
+                        self.badges[idx].layer.commit();
+                    } else {
+                        self.draw_badge(idx);
+                    }
+                }
                 continue;
             }
             let Ok(region) = Region::new(&self.compositor) else {
@@ -1152,7 +1594,6 @@ impl Overlay {
                 Some("linux-desktop-mcp-badge"),
                 Some(&output),
             );
-            let (w, h) = badge_size(BADGE_TEXT);
             layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
             layer.set_size(w, h);
             layer.set_margin(BADGE_MARGIN, BADGE_MARGIN, 0, 0);
@@ -1172,6 +1613,9 @@ impl Overlay {
     }
 
     fn draw_badge(&mut self, idx: usize) {
+        let Some(spec) = self.badge_spec.clone() else {
+            return;
+        };
         let b = &self.badges[idx];
         let Some((w, h)) = b.size else { return };
         let scale = if b.scale > 1 && b.layer.set_buffer_scale(b.scale as u32).is_ok() {
@@ -1189,13 +1633,147 @@ impl Overlay {
         else {
             return;
         };
-        paint_badge(canvas, bw, bh, scale, BADGE_TEXT);
+        self.renderer
+            .render_badge(canvas, bw, bh, scale, spec.rgb, &spec.text);
         let b = &mut self.badges[idx];
         let wl = b.layer.wl_surface();
         wl.damage_buffer(0, 0, bw_i, bh_i);
         if buffer.attach_to(wl).is_ok() {
             b.layer.commit();
-            b.drawn = Some((BADGE_RGB, 0, (w, h), scale));
+            b.drawn = Some((spec.rgb, 0, (w, h), scale));
+        }
+    }
+
+    fn update_prompt(&mut self, prompt: Option<PendingPrompt>, qh: &QueueHandle<Self>) {
+        let Some(prompt) = prompt else {
+            self.clear_prompts();
+            return;
+        };
+        let same_prompt = self
+            .active_prompt
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == &prompt);
+        if !same_prompt {
+            self.clear_prompts();
+            let layout = self.renderer.layout_prompt(&prompt);
+            self.active_prompt = Some((prompt, layout));
+        }
+        let Some((_, layout)) = self.active_prompt.as_ref().cloned() else {
+            return;
+        };
+
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        for output in outputs {
+            if self.closed_outputs.contains(&output)
+                || self.prompts.iter().any(|p| p.output == output)
+            {
+                continue;
+            }
+            // Input region covers ONLY the Allow and Deny buttons; the rest is click-through.
+            let Ok(region) = Region::new(&self.compositor) else {
+                return;
+            };
+            region.add(
+                layout.allow_rect.x,
+                layout.allow_rect.y,
+                layout.allow_rect.width,
+                layout.allow_rect.height,
+            );
+            region.add(
+                layout.deny_rect.x,
+                layout.deny_rect.y,
+                layout.deny_rect.width,
+                layout.deny_rect.height,
+            );
+            let scale = self
+                .output_state
+                .info(&output)
+                .map_or(1, |i| i.scale_factor.max(1));
+            let surface = self.compositor.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                surface,
+                Layer::Overlay,
+                Some("linux-desktop-mcp-prompt"),
+                Some(&output),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+            layer.set_size(layout.width, layout.height);
+            layer.set_margin(PROMPT_TOP_MARGIN, BADGE_MARGIN, 0, 0);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_input_region(Some(region.wl_region()));
+            layer.commit();
+            self.prompts.push(PromptSurf {
+                output,
+                layer,
+                size: None,
+                scale,
+            });
+        }
+    }
+
+    fn redraw_all_prompts(&mut self, now: Instant) {
+        for i in 0..self.prompts.len() {
+            self.draw_prompt(i, now);
+        }
+    }
+
+    fn draw_prompt(&mut self, idx: usize, now: Instant) {
+        let Some((prompt, layout)) = self.active_prompt.clone() else {
+            return;
+        };
+        let p = &self.prompts[idx];
+        let Some((w, h)) = p.size else { return };
+        if w != layout.width || h != layout.height {
+            return;
+        }
+        let scale = if p.scale > 1 && p.layer.set_buffer_scale(p.scale as u32).is_ok() {
+            p.scale as u32
+        } else {
+            1
+        };
+        let (bw, bh) = (w * scale, h * scale);
+        let (Ok(bw_i), Ok(bh_i)) = (i32::try_from(bw), i32::try_from(bh)) else {
+            return;
+        };
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(bw_i, bh_i, bw_i * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+        let hovered = self
+            .hovered_btn
+            .as_ref()
+            .and_then(|(s, btn)| (s == self.prompts[idx].layer.wl_surface()).then_some(*btn));
+        let remaining = deadline_progress(&prompt, activity::now_ms());
+        let border_rgb = pulse_amber(now.duration_since(self.pulse_origin).as_secs_f32());
+        self.renderer.render_prompt(
+            canvas, &layout, scale, &prompt, remaining, hovered, border_rgb,
+        );
+        let p = &self.prompts[idx];
+        let wl = p.layer.wl_surface();
+        wl.damage_buffer(0, 0, bw_i, bh_i);
+        if buffer.attach_to(wl).is_ok() {
+            p.layer.commit();
+        }
+    }
+
+    fn handle_prompt_click(&mut self, button: PromptButton) {
+        let Some((prompt, _)) = self.active_prompt.clone() else {
+            return;
+        };
+        let allow = button == PromptButton::Allow;
+        self.answered_request_id = Some(prompt.request_id.clone());
+        self.clear_prompts();
+        if let Err(err) = crate::mcp::screen_request::send_approval(
+            &self.dir,
+            prompt.daemon_pid,
+            &prompt.request_id,
+            allow,
+        ) {
+            eprintln!("linux-desktop-mcp overlay: failed sending screen approval: {err:#}");
         }
     }
 
@@ -1242,7 +1820,6 @@ impl Overlay {
             return;
         }
 
-        // Only scale the SHM buffer when `set_buffer_scale` actually succeeded on this surface.
         let effective_scale = if requested_scale > 1 {
             if self.surfaces[idx]
                 .layer
@@ -1306,6 +1883,100 @@ impl Overlay {
     }
 }
 
+impl SeatHandler for Overlay {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(ptr) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.pointer = Some(ptr);
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Some(ptr) = self.pointer.take()
+        {
+            ptr.release();
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for Overlay {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let Some((_, layout)) = self.active_prompt.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        for ev in events {
+            let Some(p_idx) = self
+                .prompts
+                .iter()
+                .position(|p| p.layer.wl_surface() == &ev.surface)
+            else {
+                continue;
+            };
+            let hit = layout.hit_test(ev.position.0, ev.position.1);
+            match ev.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    let next = hit.map(|b| (ev.surface.clone(), b));
+                    if self.hovered_btn != next {
+                        self.hovered_btn = next;
+                        self.draw_prompt(p_idx, now);
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self.hovered_btn.is_some() {
+                        self.hovered_btn = None;
+                        self.pressed_btn = None;
+                        self.draw_prompt(p_idx, now);
+                    }
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    self.pressed_btn = hit.map(|b| (ev.surface.clone(), b));
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    let pressed = self.pressed_btn.take();
+                    if let (Some((ps, pbtn)), Some(rbtn)) = (pressed, hit)
+                        && ps == ev.surface
+                        && pbtn == rbtn
+                    {
+                        self.handle_prompt_click(rbtn);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl CompositorHandler for Overlay {
     fn scale_factor_changed(
         &mut self,
@@ -1325,6 +1996,24 @@ impl CompositorHandler for Overlay {
             self.surfaces[idx].scale = scale;
             self.surfaces[idx].drawn = None;
             self.draw(idx, now);
+        }
+        if let Some(idx) = self
+            .badges
+            .iter()
+            .position(|b| b.layer.wl_surface() == surface)
+            && self.badges[idx].scale != scale
+        {
+            self.badges[idx].scale = scale;
+            self.draw_badge(idx);
+        }
+        if let Some(idx) = self
+            .prompts
+            .iter()
+            .position(|p| p.layer.wl_surface() == surface)
+            && self.prompts[idx].scale != scale
+        {
+            self.prompts[idx].scale = scale;
+            self.draw_prompt(idx, now);
         }
     }
     fn transform_changed(
@@ -1364,6 +2053,12 @@ impl OutputHandler for Overlay {
         if self.anim.is_active() {
             self.ensure_output_surfaces(&output, qh);
         }
+        if let Some(spec) = self.badge_spec.clone() {
+            self.update_badge(Some(spec), qh);
+        }
+        if let Some((prompt, _)) = self.active_prompt.as_ref().cloned() {
+            self.update_prompt(Some(prompt), qh);
+        }
     }
 
     fn update_output(
@@ -1384,6 +2079,18 @@ impl OutputHandler for Overlay {
                 self.draw(i, now);
             }
         }
+        for i in 0..self.badges.len() {
+            if self.badges[i].output == output && self.badges[i].scale != scale {
+                self.badges[i].scale = scale;
+                self.draw_badge(i);
+            }
+        }
+        for i in 0..self.prompts.len() {
+            if self.prompts[i].output == output && self.prompts[i].scale != scale {
+                self.prompts[i].scale = scale;
+                self.draw_prompt(i, now);
+            }
+        }
     }
 
     fn output_destroyed(
@@ -1393,6 +2100,8 @@ impl OutputHandler for Overlay {
         output: wl_output::WlOutput,
     ) {
         self.surfaces.retain(|s| s.output != output);
+        self.badges.retain(|b| b.output != output);
+        self.prompts.retain(|p| p.output != output);
         self.closed_outputs.remove(&output);
     }
 }
@@ -1401,6 +2110,8 @@ impl LayerShellHandler for Overlay {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         self.badges
             .retain(|b| b.layer.wl_surface() != layer.wl_surface());
+        self.prompts
+            .retain(|p| p.layer.wl_surface() != layer.wl_surface());
         if let Some(pos) = self
             .surfaces
             .iter()
@@ -1420,6 +2131,18 @@ impl LayerShellHandler for Overlay {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if let Some(pi) = self
+            .prompts
+            .iter()
+            .position(|p| p.layer.wl_surface() == layer.wl_surface())
+        {
+            let (w, h) = configure.new_size;
+            if w > 0 && h > 0 {
+                self.prompts[pi].size = Some((w, h));
+                self.draw_prompt(pi, Instant::now());
+            }
+            return;
+        }
         if let Some(bi) = self
             .badges
             .iter()
@@ -1461,7 +2184,7 @@ impl ProvidesRegistryState for Overlay {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_registry!(Overlay);
@@ -1478,6 +2201,8 @@ mod tests {
             client: String::new(),
             stopped,
             live: 1,
+            pending_prompt: None,
+            active_lease: None,
         }
     }
 
@@ -1497,11 +2222,47 @@ mod tests {
             color_for(&agg(State::Controlling, false)),
             Some([0xF9, 0x73, 0x16])
         );
+        assert_eq!(
+            color_for(&agg(State::Asking, false)),
+            Some([0xF5, 0x9E, 0x0B])
+        );
+        assert_eq!(
+            color_for(&agg(State::Lease, false)),
+            Some([0xF9, 0x73, 0x16])
+        );
         assert_eq!(color_for(&agg(State::Idle, true)), Some([0xEF, 0x44, 0x44]));
         assert_eq!(
             color_for(&agg(State::Controlling, true)),
             Some([0xEF, 0x44, 0x44])
         );
+        assert_eq!(
+            color_for(&agg(State::Asking, true)),
+            Some([0xEF, 0x44, 0x44])
+        );
+    }
+
+    #[test]
+    fn badge_spec_covers_background_asking_and_lease_countdown() {
+        let bg = badge_spec_for(&agg(State::Background, false), 1000).unwrap();
+        assert_eq!(bg.text, BADGE_TEXT);
+        assert_eq!(bg.rgb, BADGE_RGB);
+
+        let ask = badge_spec_for(&agg(State::Asking, false), 1000).unwrap();
+        assert_eq!(ask.text, ASKING_BADGE_TEXT);
+        assert_eq!(ask.rgb, ASKING_BADGE_RGB);
+
+        let mut lease_agg = agg(State::Lease, false);
+        lease_agg.active_lease = Some(crate::activity::ActiveLease {
+            request_id: "r1".into(),
+            window_label: "gtk4_app".into(),
+            ends_at_ms: 4200,
+        });
+        let lease = badge_spec_for(&lease_agg, 1500).unwrap();
+        assert_eq!(lease.text, "Agent using your screen: 3 s");
+        assert_eq!(lease.rgb, LEASE_BADGE_RGB);
+
+        assert!(badge_spec_for(&agg(State::Asking, true), 1000).is_none());
+        assert!(badge_spec_for(&agg(State::Controlling, false), 1000).is_none());
     }
 
     #[test]
@@ -1517,7 +2278,6 @@ mod tests {
         let (w, h) = badge_size(BADGE_TEXT);
         let mut buf = vec![0u8; (w * h * 4) as usize];
         paint_badge(&mut buf, w, h, 1, BADGE_TEXT);
-        // Corners transparent, centre filled, and some white text pixels.
         assert_eq!(px_at(&buf, w, 0, 0)[3], 0);
         assert_eq!(px_at(&buf, w, w / 2, 1)[3], 0xFF);
         let white = buf
@@ -1540,7 +2300,11 @@ mod tests {
             .chunks(4)
             .flat_map(|p| [p[2], p[1], p[0], p[3]])
             .collect();
-        std::fs::write(&path, [&w.to_le_bytes()[..], &h.to_le_bytes(), &rgba].concat()).unwrap();
+        std::fs::write(
+            &path,
+            [&w.to_le_bytes()[..], &h.to_le_bytes(), &rgba].concat(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1568,14 +2332,12 @@ mod tests {
         let bgra = [0x30, 0x20, 0x10, 0xFF];
         let clear = [0, 0, 0, 0];
 
-        // Top edge (20x6) at visible = 2: rows 0..2 full width + left/right 2px corner columns on rows 2..6.
         let mut top = vec![0xAA; (20 * 6 * 4) as usize];
         paint_edge(&mut top, Edge::Top, 20, 6, 2, rgb);
         assert_eq!(px_at(&top, 20, 10, 0), bgra);
         assert_eq!(px_at(&top, 20, 10, 1), bgra);
         assert_eq!(px_at(&top, 20, 10, 2), clear);
         assert_eq!(px_at(&top, 20, 10, 5), clear);
-        // Seamless corner columns connect down to Left/Right edge strips.
         assert_eq!(px_at(&top, 20, 0, 5), bgra);
         assert_eq!(px_at(&top, 20, 1, 5), bgra);
         assert_eq!(px_at(&top, 20, 2, 5), clear);
@@ -1583,7 +2345,6 @@ mod tests {
         assert_eq!(px_at(&top, 20, 19, 5), bgra);
         assert_eq!(px_at(&top, 20, 17, 5), clear);
 
-        // Bottom edge (20x6) at visible = 2: rows 4..6 full width + left/right 2px corner columns on rows 0..4.
         let mut bottom = vec![0xAA; (20 * 6 * 4) as usize];
         paint_edge(&mut bottom, Edge::Bottom, 20, 6, 2, rgb);
         assert_eq!(px_at(&bottom, 20, 10, 5), bgra);
@@ -1595,7 +2356,6 @@ mod tests {
         assert_eq!(px_at(&bottom, 20, 2, 0), clear);
         assert_eq!(px_at(&bottom, 20, 19, 0), bgra);
 
-        // Left edge (6x10) at visible = 2: columns 0..2 solid, 2..6 transparent.
         let mut left = vec![0xAA; (6 * 10 * 4) as usize];
         paint_edge(&mut left, Edge::Left, 6, 10, 2, rgb);
         assert_eq!(px_at(&left, 6, 0, 5), bgra);
@@ -1603,7 +2363,6 @@ mod tests {
         assert_eq!(px_at(&left, 6, 2, 5), clear);
         assert_eq!(px_at(&left, 6, 5, 5), clear);
 
-        // Right edge (6x10) at visible = 2: columns 4..6 solid, 0..4 transparent.
         let mut right = vec![0xAA; (6 * 10 * 4) as usize];
         paint_edge(&mut right, Edge::Right, 6, 10, 2, rgb);
         assert_eq!(px_at(&right, 6, 5, 5), bgra);
@@ -1611,11 +2370,9 @@ mod tests {
         assert_eq!(px_at(&right, 6, 3, 5), clear);
         assert_eq!(px_at(&right, 6, 0, 5), clear);
 
-        // visible = 0 clears completely.
         paint_edge(&mut left, Edge::Left, 6, 10, 0, rgb);
         assert!(left.iter().all(|&b| b == 0));
 
-        // visible = full fills completely.
         paint_edge(&mut right, Edge::Right, 6, 10, 6, rgb);
         for y in 0..10 {
             for x in 0..6 {
@@ -1634,7 +2391,6 @@ mod tests {
         assert!(!anim.is_active());
         assert!(!anim.is_animating());
 
-        // Idle -> Emerging (awaiting initial configure)
         anim.set_target(Some(blue), t0, false);
         assert!(anim.is_active());
         assert!(anim.is_animating());
@@ -1642,11 +2398,9 @@ mod tests {
         assert_eq!(c, blue);
         assert_eq!(visible_pixels(p, BORDER_PX, emerging), 1);
 
-        // First configure starts the emerge clock cleanly.
         let t_cfg = t0 + Duration::from_millis(5);
         anim.on_first_configure(t_cfg);
 
-        // Mid-emerge grows monotonically from 1 -> BORDER_PX.
         let mut prev_vis = 0;
         for ms in [0, 16, 32, 48, 64, 80, 96, 110] {
             let t = t_cfg + Duration::from_millis(ms);
@@ -1657,18 +2411,15 @@ mod tests {
         }
         assert_eq!(prev_vis, BORDER_PX);
 
-        // Reaches Steady at EMERGE_DURATION.
         assert!(!anim.advance(t_cfg + EMERGE_DURATION));
         assert!(!anim.is_animating());
         assert!(anim.is_active());
 
-        // Color transition while steady switches immediately without restarting emerge.
         let t_swap = t_cfg + Duration::from_millis(200);
         anim.set_target(Some(orange), t_swap, true);
         assert!(!anim.is_animating());
         assert_eq!(anim.render_params(t_swap), Some((orange, 1.0, false)));
 
-        // Active -> Idle starts smooth Retracting from 1.0 -> 0.0.
         let t_ret = t_swap + Duration::from_millis(50);
         anim.set_target(None, t_ret, true);
         assert!(anim.is_animating());
@@ -1682,7 +2433,6 @@ mod tests {
         }
         assert_eq!(prev_vis, 0);
 
-        // Mid-retract reactivation reverses smoothly into Emerging instead of jumping to 0.
         let mut rev = BorderAnim::Idle;
         rev.set_target(Some(blue), t0, true);
         rev.advance(t0 + EMERGE_DURATION);
@@ -1693,7 +2443,6 @@ mod tests {
         rev.set_target(Some(orange), t_mid, true);
         assert!((rev.progress(t_mid) - mid_p).abs() < 1e-4);
 
-        // Retract completes -> Idle and signals surface detach/clear.
         assert!(anim.advance(t_ret + RETRACT_DURATION));
         assert!(!anim.is_active());
         assert!(!anim.is_animating());
@@ -1709,32 +2458,27 @@ mod tests {
             tr.update(&agg(State::Observing, false), t0),
             Some("Agent is observing the screen")
         );
-        // Same state does not repeat.
         assert_eq!(tr.update(&agg(State::Observing, false), t0), None);
         assert_eq!(
             tr.update(&agg(State::Controlling, false), t0),
             Some("Agent is controlling the screen")
         );
-        // Brief idle (< 10 s) does not emit release notification.
         let t1 = t0 + Duration::from_secs(1);
         assert_eq!(tr.update(&agg(State::Idle, false), t1), None);
         assert_eq!(
             tr.update(&agg(State::Idle, false), t1 + Duration::from_secs(5)),
             None
         );
-        // Returning to Controlling cancels idle debounce and avoids duplicate Controlling notice.
         assert_eq!(
             tr.update(&agg(State::Controlling, false), t1 + Duration::from_secs(6)),
             None
         );
-        // Full 10 s idle emits release notification.
         let t2 = t1 + Duration::from_secs(7);
         assert_eq!(tr.update(&agg(State::Idle, false), t2), None);
         assert_eq!(
             tr.update(&agg(State::Idle, false), t2 + NOTIFY_IDLE_DEBOUNCE),
             Some("Agent released the screen")
         );
-        // Panic stop notifies immediately.
         assert_eq!(
             tr.update(&agg(State::Idle, true), t2 + Duration::from_secs(11)),
             Some("Agent input STOPPED (run `linux-desktop-mcp resume`)")
