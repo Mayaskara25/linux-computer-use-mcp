@@ -414,6 +414,28 @@ fn settle_ms(args: &Value) -> u64 {
         .min(5000)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleMode {
+    Fixed,
+    Auto,
+}
+
+fn parse_settle_mode(args: &Value) -> Result<SettleMode> {
+    match args.get("settle") {
+        None | Some(Value::Null) => Ok(SettleMode::Fixed),
+        Some(Value::String(s)) if s == "fixed" => Ok(SettleMode::Fixed),
+        Some(Value::String(s)) if s == "auto" => Ok(SettleMode::Auto),
+        Some(other) => bail!("Invalid `settle` mode {other}: expected \"fixed\" or \"auto\""),
+    }
+}
+
+fn auto_settle_cap_ms(args: &Value) -> u64 {
+    args.get("settle_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(a11y_events::AUTO_DEFAULT_MAX_WAIT.as_millis() as u64)
+        .min(5000)
+}
+
 /// Human label for the activity target: the class of the window `spec` names (id, `class:`
 /// selector, or class/title substring), else of the focused window; falls back to `spec` itself.
 fn target_label(windows: &[WindowInfo], spec: Option<&str>) -> String {
@@ -1179,6 +1201,9 @@ pub struct SharedDaemon {
     /// Test seam: deterministic in-memory uinput mock (avoids opening `/dev/uinput`).
     #[cfg(test)]
     fake_uinput: std::sync::Mutex<Option<FakeUinput>>,
+    /// Test seam: synthetic event stream for `settle: "auto"` quiet-detector tests.
+    #[cfg(test)]
+    fake_settle_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
 }
 
 #[cfg(test)]
@@ -1249,6 +1274,8 @@ impl SharedDaemon {
             fake_atspi: std::sync::Mutex::new(None),
             #[cfg(test)]
             fake_uinput: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fake_settle_rx: std::sync::Mutex::new(None),
         })
     }
 
@@ -1452,6 +1479,27 @@ impl SharedDaemon {
             return true;
         }
         self.ensure_a11y().await.is_ok()
+    }
+
+    /// Whether `settle: "auto"` event-driven settling is available on this daemon.
+    async fn event_settle_available(&self) -> bool {
+        !self.vision_only() && self.a11y_available().await
+    }
+
+    #[cfg(test)]
+    fn set_fake_settle_rx(&self, rx: tokio::sync::mpsc::Receiver<()>) {
+        *self
+            .fake_settle_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    }
+
+    #[cfg(test)]
+    fn take_fake_settle_rx(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+        self.fake_settle_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub(super) async fn try_press_atspi(
@@ -1779,6 +1827,8 @@ pub struct ClientSession {
     /// Milliseconds already waited by `pointer:false` `action_settle_ms` on the last step, so
     /// post-action `observe` does not stack another `settle_ms` on top of it.
     recent_action_settled_ms: u64,
+    /// True when the last background step already ran an event-driven `settle: "auto"` watch.
+    recent_action_event_settled: bool,
     /// Window this session last gave keyboard focus to (desktop_focus, auto mode, a click on one
     /// of its elements). Keys are refused while another window has focus.
     pub(super) key_window: Option<String>,
@@ -1832,6 +1882,7 @@ impl ClientSession {
             last_frame_hash: None,
             recent_paste_settled: false,
             recent_action_settled_ms: 0,
+            recent_action_event_settled: false,
             key_window: None,
             shown_ids: HashSet::new(),
             journal: journal::Journal::default(),
@@ -1860,6 +1911,7 @@ impl ClientSession {
             last_frame_hash: None,
             recent_paste_settled: false,
             recent_action_settled_ms: 0,
+            recent_action_event_settled: false,
             key_window: Some(seed.window_id.clone()),
             shown_ids: seed.shown_ids.clone(),
             journal: journal::Journal::default(),
@@ -2030,6 +2082,7 @@ impl ClientSession {
                     self.daemon.a11y_available(),
                     self.daemon.cursor_query_available(),
                 );
+                let event_settle = bg_input && !self.daemon.vision_only();
                 let allowed = self.daemon.allowed_workspaces();
                 json_rpc_ok(
                     id,
@@ -2047,7 +2100,7 @@ impl ClientSession {
                                 "cursorQuery": cursor_query,
                                 "overlayCanvas": false,
                                 "events": true,
-                                "eventSettle": false,
+                                "eventSettle": event_settle,
                                 "launch": false
                             }
                         },
@@ -2376,35 +2429,103 @@ impl ClientSession {
         }
         self.recent_paste_settled = false;
         self.recent_action_settled_ms = 0;
+        self.recent_action_event_settled = false;
         let bg_call = is_background_call(name, args);
+        let observable = is_mutating_tool(name) || name == "desktop_wait_for";
+        let (obs_mode, settle_mode) = if observable {
+            (parse_observe_mode(args)?, parse_settle_mode(args)?)
+        } else {
+            ("none", SettleMode::Fixed)
+        };
+        let auto_watch = if observable
+            && obs_mode != "none"
+            && settle_mode == SettleMode::Auto
+            && !(bg_call && args.get("action_settle_ms").is_none())
+        {
+            self.start_settle_watch(args).await
+        } else {
+            None
+        };
         let mut content = self
             .exec_tool(name, args, prefetched_windows, input, None)
             .await?;
-        if is_mutating_tool(name) || name == "desktop_wait_for" {
-            let mode = parse_observe_mode(args)?;
-            if mode != "none" {
-                // wait_for already waited for its condition: no default settle.
-                let mut wait_ms = if name == "desktop_wait_for" {
-                    args.get("settle_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .min(5000)
-                } else {
-                    settle_ms(args)
-                };
-                // Clipboard paste+restore already slept 150 ms; avoid stacking another 150 ms.
-                if self.recent_paste_settled {
-                    wait_ms = wait_ms.saturating_sub(150);
+        if observable && obs_mode != "none" {
+            match settle_mode {
+                SettleMode::Auto => {
+                    let (settled_ms, sleep_ms) = if self.recent_action_event_settled {
+                        (self.recent_action_settled_ms, 0)
+                    } else if let Some(mut w) = auto_watch {
+                        let mut cap = if name == "desktop_wait_for" {
+                            args.get("settle_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(5000)
+                        } else {
+                            auto_settle_cap_ms(args)
+                        };
+                        if self.recent_paste_settled {
+                            cap = if args.get("settle_ms").is_none() {
+                                0
+                            } else {
+                                cap.saturating_sub(150)
+                            };
+                        }
+                        let out = w
+                            .settle_quiet(
+                                a11y_events::AUTO_QUIET,
+                                a11y_events::AUTO_INITIAL_WAIT,
+                                Duration::from_millis(cap),
+                            )
+                            .await;
+                        (out.waited.as_millis() as u64, 0)
+                    } else {
+                        // Fallback to fixed settle when events are unavailable (`eventSettle: false`).
+                        let mut wait_ms = if name == "desktop_wait_for" {
+                            args.get("settle_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(5000)
+                        } else {
+                            settle_ms(args)
+                        };
+                        if self.recent_paste_settled {
+                            wait_ms = wait_ms.saturating_sub(150);
+                        }
+                        if self.recent_action_settled_ms > 0 {
+                            wait_ms = wait_ms.saturating_sub(self.recent_action_settled_ms);
+                        }
+                        (wait_ms, wait_ms)
+                    };
+                    let extra = match self.observe(obs_mode, sleep_ms, bg_call).await {
+                        Ok(text) => format!("settled_ms={settled_ms}\n{text}"),
+                        Err(err) => format!("settled_ms={settled_ms}\nobserve failed: {err:#}"),
+                    };
+                    append_text(&mut content, &extra);
                 }
-                // `pointer:false` already waited `action_settle_ms`; avoid stacking `settle_ms`.
-                if self.recent_action_settled_ms > 0 {
-                    wait_ms = wait_ms.saturating_sub(self.recent_action_settled_ms);
+                SettleMode::Fixed => {
+                    // wait_for already waited for its condition: no default settle.
+                    let mut wait_ms = if name == "desktop_wait_for" {
+                        args.get("settle_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .min(5000)
+                    } else {
+                        settle_ms(args)
+                    };
+                    // Clipboard paste+restore already slept 150 ms; avoid stacking another 150 ms.
+                    if self.recent_paste_settled {
+                        wait_ms = wait_ms.saturating_sub(150);
+                    }
+                    // `pointer:false` already waited `action_settle_ms`; avoid stacking `settle_ms`.
+                    if self.recent_action_settled_ms > 0 {
+                        wait_ms = wait_ms.saturating_sub(self.recent_action_settled_ms);
+                    }
+                    let extra = match self.observe(obs_mode, wait_ms, bg_call).await {
+                        Ok(text) => text,
+                        Err(err) => format!("observe failed: {err:#}"),
+                    };
+                    append_text(&mut content, &extra);
                 }
-                let extra = match self.observe(mode, wait_ms, bg_call).await {
-                    Ok(text) => text,
-                    Err(err) => format!("observe failed: {err:#}"),
-                };
-                append_text(&mut content, &extra);
             }
         }
         Ok(content)
@@ -2645,8 +2766,9 @@ impl ClientSession {
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
         let background = is_background_call(name, args);
-        // `settle: auto` (default): watch the target app's AT-SPI events from before the action.
-        // An explicit `action_settle_ms` keeps the fixed wait.
+        // 0.3 background settle: watch the target app's AT-SPI events from before the action
+        // (80 ms quiet / 1500 ms max). An explicit `action_settle_ms` keeps the fixed wait.
+        // `settle: "auto"` only replaces the post-action observation settle, never this step.
         let mut watch = None;
         if background && args.get("action_settle_ms").is_none() {
             let bus = args
@@ -2679,6 +2801,7 @@ impl ClientSession {
             if let Some(mut w) = watch {
                 let out = w.settle(a11y_events::QUIET, a11y_events::MAX_WAIT).await;
                 self.recent_action_settled_ms = out.waited.as_millis() as u64;
+                self.recent_action_event_settled = true;
                 if !out.reacted() {
                     append_text(
                         content,
@@ -2811,6 +2934,67 @@ impl ClientSession {
         }
     }
 
+    /// Best-effort AT-SPI bus for the window currently acted on (element's bus, else first
+    /// element in this session's snapshot).
+    fn target_bus_for_settle(&self, args: &Value) -> Option<String> {
+        args.get("element_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.elements.get(id))
+            .map(|el| el.bus.clone())
+            .filter(|b| !b.is_empty())
+            .or_else(|| {
+                self.elements
+                    .elements()
+                    .iter()
+                    .find(|e| !e.bus.is_empty())
+                    .map(|e| e.bus.clone())
+            })
+    }
+
+    /// Start a combined AT-SPI change + shared compositor window-event watch for `settle: "auto"`.
+    /// Reuses WP2's [`events::EventBroker`] window stream instead of opening a duplicate compositor
+    /// socket. Returns `None` when events are unavailable (`eventSettle: false`), causing fallback
+    /// to fixed settle.
+    async fn start_settle_watch(&self, args: &Value) -> Option<a11y_events::SettleWatch> {
+        #[cfg(test)]
+        if let Some(rx) = self.daemon.take_fake_settle_rx() {
+            return Some(a11y_events::SettleWatch::from_parts(
+                rx,
+                None,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        if !self.daemon.event_settle_available().await {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        let mut tasks = Vec::new();
+        let mut guards: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        let bus = self.target_bus_for_settle(args);
+        if let Ok(a11y) = self.daemon.ensure_a11y().await
+            && let Some(h) = a11y.watch_change_events(bus.as_deref(), tx.clone()).await
+        {
+            tasks.push(h);
+        }
+        if let Some(guard) = self
+            .daemon
+            .events
+            .add_window_activity_listener(&self.daemon, tx.clone())
+        {
+            guards.push(Box::new(guard));
+        }
+        if tasks.is_empty() && guards.is_empty() {
+            return None;
+        }
+        Some(a11y_events::SettleWatch::from_parts(
+            rx,
+            Some(tx),
+            tasks,
+            guards,
+        ))
+    }
+
     /// Sleep `settle_ms`, then snapshot the last-used target window (no screenshot) in `mode`
     /// (`diff` or `full`) and return the text. Preserves the previous snapshot's structural
     /// `ViewOpts` so `desktop_snapshot(include_screenshot=true)` + `observe("diff")` stays in diff mode.
@@ -2892,6 +3076,7 @@ impl ClientSession {
             bail!("`actions` must contain 1-{MAX_BATCH_ACTIONS} entries");
         }
         let mode = parse_observe_mode(args)?.to_string();
+        let settle_mode = parse_settle_mode(args)?;
         let step_delay = step_delay_ms(args);
         let stop_on_error = args
             .get("stop_on_error")
@@ -2905,7 +3090,9 @@ impl ClientSession {
         let mut prev_was_wait = false;
         let mut last_was_bg = false;
         let mut batch_activity: Option<activity::ActivityGuard> = None;
+        let mut last_auto_watch: Option<a11y_events::SettleWatch> = None;
         self.recent_action_settled_ms = 0;
+        self.recent_action_event_settled = false;
 
         for (i, action) in actions.iter().enumerate() {
             let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -2938,7 +3125,19 @@ impl ClientSession {
                     ),
                 };
                 self.recent_action_settled_ms = 0;
+                self.recent_action_event_settled = false;
                 let step_is_bg = is_background_call(tool, a);
+                // When the batch uses `settle: "auto"`, arm a fresh watch right before each
+                // non-background step so the trailing observation settles on the final executed
+                // step's events (background steps keep their 0.3 EventWatch settle).
+                last_auto_watch = if settle_mode == SettleMode::Auto
+                    && mode != "none"
+                    && !(step_is_bg && a.get("action_settle_ms").is_none())
+                {
+                    self.start_settle_watch(a).await
+                } else {
+                    None
+                };
                 // For a `pointer:false` step, default an unqualified `expect.target` to the
                 // background window we act on rather than jumping to the focused window.
                 let expect = expect.map(|c| {
@@ -3019,12 +3218,39 @@ impl ClientSession {
             }
         }
         if mode != "none" && executed > 0 {
-            let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
-            let extra = match self.observe(&mode, wait_ms, last_was_bg).await {
-                Ok(text) => text,
-                Err(err) => format!("observe failed: {err:#}"),
-            };
-            let _ = write!(report, "{extra}");
+            match settle_mode {
+                SettleMode::Auto => {
+                    let (settled_ms, sleep_ms) = if self.recent_action_event_settled {
+                        (self.recent_action_settled_ms, 0)
+                    } else if let Some(mut w) = last_auto_watch {
+                        let cap = auto_settle_cap_ms(args);
+                        let out = w
+                            .settle_quiet(
+                                a11y_events::AUTO_QUIET,
+                                a11y_events::AUTO_INITIAL_WAIT,
+                                Duration::from_millis(cap),
+                            )
+                            .await;
+                        (out.waited.as_millis() as u64, 0)
+                    } else {
+                        let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
+                        (wait_ms, wait_ms)
+                    };
+                    let extra = match self.observe(&mode, sleep_ms, last_was_bg).await {
+                        Ok(text) => format!("settled_ms={settled_ms}\n{text}"),
+                        Err(err) => format!("settled_ms={settled_ms}\nobserve failed: {err:#}"),
+                    };
+                    let _ = write!(report, "{extra}");
+                }
+                SettleMode::Fixed => {
+                    let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
+                    let extra = match self.observe(&mode, wait_ms, last_was_bg).await {
+                        Ok(text) => text,
+                        Err(err) => format!("observe failed: {err:#}"),
+                    };
+                    let _ = write!(report, "{extra}");
+                }
+            }
         }
         match (failure, failed) {
             (Some(msg), _) => bail!("{msg}\n{report}"),
@@ -5679,7 +5905,7 @@ mod tests {
         assert_eq!(init["result"]["capabilities"]["desktop"]["events"], true);
         assert_eq!(
             init["result"]["capabilities"]["desktop"]["eventSettle"],
-            false
+            init["result"]["capabilities"]["desktop"]["backgroundInput"]
         );
         assert_eq!(init["result"]["capabilities"]["desktop"]["launch"], false);
 
@@ -6295,6 +6521,163 @@ mod tests {
         assert_eq!(settle_ms(&json!({})), 150);
         assert_eq!(settle_ms(&json!({ "settle_ms": 0 })), 0);
         assert_eq!(settle_ms(&json!({ "settle_ms": 99999 })), 5000);
+        assert_eq!(auto_settle_cap_ms(&json!({})), 1000);
+        assert_eq!(auto_settle_cap_ms(&json!({ "settle_ms": 250 })), 250);
+        assert_eq!(auto_settle_cap_ms(&json!({ "settle_ms": 99999 })), 5000);
+        assert_eq!(parse_settle_mode(&json!({})).unwrap(), SettleMode::Fixed);
+        assert_eq!(
+            parse_settle_mode(&json!({ "settle": "fixed" })).unwrap(),
+            SettleMode::Fixed
+        );
+        assert_eq!(
+            parse_settle_mode(&json!({ "settle": "auto" })).unwrap(),
+            SettleMode::Auto
+        );
+        assert!(parse_settle_mode(&json!({ "settle": "bogus" })).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_auto_reports_settled_ms_and_tracks_synthetic_events() {
+        let mut srv = McpServer::with_backend(Box::new(DummyBackend), false);
+        srv.daemon.set_a11y_available_override(Some(true));
+        srv.daemon.set_fake_uinput(FakeUinput::default());
+        srv.daemon.set_fake_walks(vec![ElementMap::default()]);
+
+        // Capability advertises eventSettle: true when AT-SPI is available (and false in vision-only).
+        let init = srv
+            .handle_request(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["desktop"]["eventSettle"],
+            true
+        );
+
+        // Synthetic event arrives at t=15 ms -> quiet for 50 ms -> settles at 65 ms (< 150 ms fixed).
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        srv.daemon.set_fake_settle_rx(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx.send(()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let resp = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_press",
+                    "arguments": { "x": 100, "y": 100, "observe": "diff", "settle": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("settled_ms=65"),
+            "expected settled_ms=65 in reply, got:\n{text}"
+        );
+
+        // First event arriving late at 120 ms (< 150 ms initial wait) -> 120 + 50 = 170 ms.
+        let (tx_late, rx_late) = tokio::sync::mpsc::channel(8);
+        srv.daemon.set_fake_settle_rx(rx_late);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx_late.send(()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let resp_late = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_press",
+                    "arguments": { "x": 100, "y": 100, "observe": "diff", "settle": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+        let text_late = resp_late["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text_late.contains("settled_ms=170"),
+            "expected settled_ms=170 for first event at 120 ms, got:\n{text_late}"
+        );
+
+        // Zero events: waits fixed default 150 ms (never observes earlier than fixed).
+        let (_tx_silent, rx_silent) = tokio::sync::mpsc::channel(8);
+        srv.daemon.set_fake_settle_rx(rx_silent);
+        let resp_silent = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_press",
+                    "arguments": { "x": 100, "y": 100, "observe": "diff", "settle": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+        let text_silent = resp_silent["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text_silent.contains("settled_ms=150"),
+            "expected settled_ms=150 when no event arrives, got:\n{text_silent}"
+        );
+
+        // Fallback when eventSettle is false: behaves as fixed (150 ms) and still reports settled_ms.
+        srv.daemon.set_a11y_available_override(Some(false));
+        let init_off = srv
+            .handle_request(json!({"jsonrpc": "2.0", "id": 3, "method": "initialize"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            init_off["result"]["capabilities"]["desktop"]["eventSettle"],
+            false
+        );
+
+        let resp_fb = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_press",
+                    "arguments": { "x": 100, "y": 100, "observe": "diff", "settle": "auto", "settle_ms": 120 }
+                }
+            }))
+            .await
+            .unwrap();
+        let text_fb = resp_fb["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text_fb.contains("settled_ms=120"),
+            "expected fixed fallback settled_ms=120, got:\n{text_fb}"
+        );
+
+        // Invalid settle mode returns an error before sending input.
+        let bad = srv
+            .handle_request(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "desktop_press",
+                    "arguments": { "x": 100, "y": 100, "settle": "invalid" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+        assert!(
+            bad["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid `settle` mode")
+        );
     }
 
     #[tokio::test]

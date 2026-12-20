@@ -575,6 +575,29 @@ impl A11yClient {
         events::EventWatch::start(&self.conn, bus).await
     }
 
+    /// Start forwarding AT-SPI UI change events (`ChildrenChanged`, `StateChanged`, `TextChanged`,
+    /// `BoundsChanged`, `PropertyChange`, `Window:*`) into `tx` for `settle: "auto"`.
+    /// When `bus` is `Some`, registers events for that app and scopes to it.
+    pub async fn watch_change_events(
+        &self,
+        bus: Option<&str>,
+        tx: tokio::sync::mpsc::Sender<()>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if let Some(b) = bus {
+            if !self.ensure_app_events(b).await {
+                return None;
+            }
+        } else {
+            let _ = self.ensure_global_events().await;
+        }
+        events::spawn_atspi_change_watcher(&self.conn, bus, tx).await
+    }
+
+    /// Ensure global AT-SPI object/window events are registered when no specific app bus is known.
+    async fn ensure_global_events(&self) -> bool {
+        self.ensure_app_events("").await
+    }
+
     /// Register `bus`'s events with the registry once (apps only emit registered events).
     async fn ensure_app_events(&self, bus: &str) -> bool {
         let first = self
