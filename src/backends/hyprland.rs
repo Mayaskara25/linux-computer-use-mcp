@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -9,11 +10,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use image::RgbImage;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
 
-use crate::backends::CompositorBackend;
+use crate::backends::{CompositorBackend, WindowEvent, WindowEventKind};
 use crate::types::{Rect, WindowInfo};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,22 +33,27 @@ enum SocketError {
 #[derive(Debug, Clone)]
 pub struct HyprlandBackend {
     socket_path: Option<PathBuf>,
+    event_socket_path: Option<PathBuf>,
     lua_dispatch: Arc<AtomicBool>,
 }
 
 impl HyprlandBackend {
     /// Create a Hyprland backend using `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE`.
     pub fn from_env() -> Result<Self> {
-        let socket_path = match (
+        let (socket_path, event_socket_path) = match (
             env::var_os("XDG_RUNTIME_DIR"),
             env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
         ) {
-            (Some(runtime_dir), Some(sig)) => resolve_socket_path(Path::new(&runtime_dir), &sig),
-            _ => None,
+            (Some(runtime_dir), Some(sig)) => (
+                resolve_socket_path(Path::new(&runtime_dir), &sig),
+                resolve_event_socket_path(Path::new(&runtime_dir), &sig),
+            ),
+            _ => (None, None),
         };
 
         Ok(Self {
             socket_path,
+            event_socket_path,
             lua_dispatch: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -54,6 +62,16 @@ impl HyprlandBackend {
     fn with_socket_path(socket_path: Option<PathBuf>) -> Self {
         Self {
             socket_path,
+            event_socket_path: None,
+            lua_dispatch: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_socket_paths(socket_path: Option<PathBuf>, event_socket_path: Option<PathBuf>) -> Self {
+        Self {
+            socket_path,
+            event_socket_path,
             lua_dispatch: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -61,6 +79,11 @@ impl HyprlandBackend {
     /// Return the resolved Hyprland IPC socket path, if available.
     pub fn socket_path(&self) -> Option<&PathBuf> {
         self.socket_path.as_ref()
+    }
+
+    /// Return the resolved Hyprland event socket (`.socket2.sock`) path, if available.
+    pub fn event_socket_path(&self) -> Option<&PathBuf> {
+        self.event_socket_path.as_ref()
     }
 
     /// Send a raw command over Hyprland's `.socket.sock` and return raw bytes.
@@ -214,6 +237,15 @@ fn resolve_socket_path(runtime_dir: &Path, sig: &OsStr) -> Option<PathBuf> {
         return None;
     }
     let path = runtime_dir.join("hypr").join(sig_str).join(".socket.sock");
+    if path.exists() { Some(path) } else { None }
+}
+
+fn resolve_event_socket_path(runtime_dir: &Path, sig: &OsStr) -> Option<PathBuf> {
+    let sig_str = sig.to_str()?;
+    if !is_safe_instance_signature(sig_str) {
+        return None;
+    }
+    let path = runtime_dir.join("hypr").join(sig_str).join(".socket2.sock");
     if path.exists() { Some(path) } else { None }
 }
 
@@ -512,6 +544,261 @@ impl CompositorBackend for HyprlandBackend {
 
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
         HyprlandBackend::cursor_pos(self).await.map(Some)
+    }
+
+    fn supports_window_events(&self) -> bool {
+        self.event_socket_path.is_some()
+    }
+
+    async fn subscribe_window_events(
+        &self,
+        tx: UnboundedSender<WindowEvent>,
+    ) -> Result<Option<JoinHandle<()>>> {
+        let Some(event_path) = self.event_socket_path.clone() else {
+            return Ok(None);
+        };
+        let backend = self.clone();
+        let handle = tokio::spawn(async move {
+            run_hypr_event_loop(backend, event_path, tx).await;
+        });
+        Ok(Some(handle))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedWindow {
+    class: String,
+    title: String,
+    workspace: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HyprSocket2Event {
+    OpenWindow {
+        window_id: String,
+        workspace: String,
+        class: String,
+        title: String,
+    },
+    CloseWindow {
+        window_id: String,
+    },
+    ActiveWindowV2 {
+        window_id: String,
+    },
+    WindowTitleV2 {
+        window_id: String,
+        title: String,
+    },
+    MoveWindowV2 {
+        window_id: String,
+        workspace: String,
+    },
+}
+
+fn normalize_hypr_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        format!("0x{}", &trimmed[2..])
+    } else {
+        format!("0x{trimmed}")
+    }
+}
+
+fn parse_hypr_socket2_line(line: &str) -> Option<HyprSocket2Event> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let (event, data) = trimmed.split_once(">>")?;
+    match event {
+        "openwindow" => {
+            let mut parts = data.splitn(4, ',');
+            let addr = normalize_hypr_address(parts.next()?);
+            if addr.is_empty() {
+                return None;
+            }
+            let workspace = parts.next()?.to_string();
+            let class = parts.next()?.to_string();
+            let title = parts.next().unwrap_or("").to_string();
+            Some(HyprSocket2Event::OpenWindow {
+                window_id: addr,
+                workspace,
+                class,
+                title,
+            })
+        }
+        "closewindow" => {
+            let addr = normalize_hypr_address(data);
+            if addr.is_empty() {
+                return None;
+            }
+            Some(HyprSocket2Event::CloseWindow { window_id: addr })
+        }
+        "activewindowv2" => {
+            let addr = normalize_hypr_address(data);
+            if addr.is_empty() {
+                return None;
+            }
+            Some(HyprSocket2Event::ActiveWindowV2 { window_id: addr })
+        }
+        "windowtitlev2" => {
+            let (raw_addr, title) = data.split_once(',')?;
+            let addr = normalize_hypr_address(raw_addr);
+            if addr.is_empty() {
+                return None;
+            }
+            Some(HyprSocket2Event::WindowTitleV2 {
+                window_id: addr,
+                title: title.to_string(),
+            })
+        }
+        "movewindowv2" => {
+            let mut parts = data.splitn(3, ',');
+            let addr = normalize_hypr_address(parts.next()?);
+            let _ws_id = parts.next()?;
+            let ws_name = parts.next()?.to_string();
+            if addr.is_empty() {
+                return None;
+            }
+            Some(HyprSocket2Event::MoveWindowV2 {
+                window_id: addr,
+                workspace: ws_name,
+            })
+        }
+        _ => None,
+    }
+}
+
+async fn seed_hypr_cache(backend: &HyprlandBackend, cache: &mut HashMap<String, CachedWindow>) {
+    if let Ok(windows) = backend.list_windows().await {
+        for w in windows {
+            cache.insert(
+                w.id,
+                CachedWindow {
+                    class: w.class,
+                    title: w.title,
+                    workspace: w.workspace,
+                },
+            );
+        }
+    }
+}
+
+async fn run_hypr_event_loop(
+    backend: HyprlandBackend,
+    event_path: PathBuf,
+    tx: UnboundedSender<WindowEvent>,
+) {
+    let mut cache: HashMap<String, CachedWindow> = HashMap::new();
+    let mut backoff = Duration::from_millis(200);
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+    while !tx.is_closed() {
+        let stream = match UnixStream::connect(&event_path).await {
+            Ok(s) => {
+                backoff = Duration::from_millis(200);
+                s
+            }
+            Err(_) => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        seed_hypr_cache(&backend, &mut cache).await;
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let Some(parsed) = parse_hypr_socket2_line(&line) else {
+                        continue;
+                    };
+                    match parsed {
+                        HyprSocket2Event::OpenWindow {
+                            window_id,
+                            workspace,
+                            class,
+                            title,
+                        } => {
+                            cache.insert(
+                                window_id.clone(),
+                                CachedWindow {
+                                    class: class.clone(),
+                                    title: title.clone(),
+                                    workspace: workspace.clone(),
+                                },
+                            );
+                            if tx
+                                .send(WindowEvent {
+                                    kind: WindowEventKind::Opened,
+                                    window_id,
+                                    class,
+                                    title,
+                                    workspace,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        HyprSocket2Event::CloseWindow { window_id } => {
+                            let meta = cache.remove(&window_id).unwrap_or_default();
+                            if tx
+                                .send(WindowEvent {
+                                    kind: WindowEventKind::Closed,
+                                    window_id,
+                                    class: meta.class,
+                                    title: meta.title,
+                                    workspace: meta.workspace,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        HyprSocket2Event::ActiveWindowV2 { window_id } => {
+                            if !cache.contains_key(&window_id) {
+                                seed_hypr_cache(&backend, &mut cache).await;
+                            }
+                            let meta = cache.get(&window_id).cloned().unwrap_or_default();
+                            if tx
+                                .send(WindowEvent {
+                                    kind: WindowEventKind::Focused,
+                                    window_id,
+                                    class: meta.class,
+                                    title: meta.title,
+                                    workspace: meta.workspace,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        HyprSocket2Event::WindowTitleV2 { window_id, title } => {
+                            cache.entry(window_id).or_default().title = title;
+                        }
+                        HyprSocket2Event::MoveWindowV2 {
+                            window_id,
+                            workspace,
+                        } => {
+                            cache.entry(window_id).or_default().workspace = workspace;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        if tx.is_closed() {
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -814,6 +1101,121 @@ mod tests {
         assert_eq!(
             cmds[2],
             "dispatch hl.dsp.focus({ window = \"address:0xdef\" })"
+        );
+    }
+
+    #[test]
+    fn parses_hyprland_socket2_event_lines() {
+        assert_eq!(
+            parse_hypr_socket2_line("openwindow>>55a1,9,gtk3_app.py,Orders, #4821\n"),
+            Some(HyprSocket2Event::OpenWindow {
+                window_id: "0x55a1".into(),
+                workspace: "9".into(),
+                class: "gtk3_app.py".into(),
+                title: "Orders, #4821".into(),
+            })
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("activewindowv2>>55a1\n"),
+            Some(HyprSocket2Event::ActiveWindowV2 {
+                window_id: "0x55a1".into(),
+            })
+        );
+        assert_eq!(parse_hypr_socket2_line("activewindowv2>>\n"), None);
+        assert_eq!(
+            parse_hypr_socket2_line("windowtitlev2>>55a1,LOADED, now\n"),
+            Some(HyprSocket2Event::WindowTitleV2 {
+                window_id: "0x55a1".into(),
+                title: "LOADED, now".into(),
+            })
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("movewindowv2>>55a1,9,9\n"),
+            Some(HyprSocket2Event::MoveWindowV2 {
+                window_id: "0x55a1".into(),
+                workspace: "9".into(),
+            })
+        );
+        assert_eq!(
+            parse_hypr_socket2_line("closewindow>>0x55a1\n"),
+            Some(HyprSocket2Event::CloseWindow {
+                window_id: "0x55a1".into(),
+            })
+        );
+        assert_eq!(parse_hypr_socket2_line("workspace>>9\n"), None);
+    }
+
+    #[tokio::test]
+    async fn streams_hyprland_window_events_over_socket2() {
+        let ev_sock =
+            std::env::temp_dir().join(format!("ldm-hypr-socket2-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&ev_sock);
+        let listener = UnixListener::bind(&ev_sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let feed = concat!(
+                "openwindow>>55a1,9,TestApp,First, Title\n",
+                "windowtitlev2>>55a1,Renamed Title\n",
+                "activewindowv2>>55a1\n",
+                "closewindow>>55a1\n",
+            );
+            stream.write_all(feed.as_bytes()).await.unwrap();
+            // Keep open briefly until receiver drains.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let backend = HyprlandBackend::with_socket_paths(None, Some(ev_sock.clone()));
+        assert!(backend.supports_window_events());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = backend.subscribe_window_events(tx).await.unwrap().unwrap();
+
+        let e1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        handle.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_file(&ev_sock);
+
+        assert_eq!(
+            e1,
+            WindowEvent {
+                kind: WindowEventKind::Opened,
+                window_id: "0x55a1".into(),
+                class: "TestApp".into(),
+                title: "First, Title".into(),
+                workspace: "9".into(),
+            }
+        );
+        assert_eq!(
+            e2,
+            WindowEvent {
+                kind: WindowEventKind::Focused,
+                window_id: "0x55a1".into(),
+                class: "TestApp".into(),
+                title: "Renamed Title".into(),
+                workspace: "9".into(),
+            }
+        );
+        assert_eq!(
+            e3,
+            WindowEvent {
+                kind: WindowEventKind::Closed,
+                window_id: "0x55a1".into(),
+                class: "TestApp".into(),
+                title: "Renamed Title".into(),
+                workspace: "9".into(),
+            }
         );
     }
 }

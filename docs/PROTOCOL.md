@@ -75,7 +75,7 @@ Fields that depend on the machine are `"*"` here (it matches anything, see §7).
         "backgroundInput": "*",
         "cursorQuery": "*",
         "overlayCanvas": false,
-        "events": false,
+        "events": true,
         "eventSettle": false,
         "launch": false
       }
@@ -248,13 +248,19 @@ Rules:
 Available when `capabilities.desktop.events` is `true`. A session opts in per topic; nothing is sent unasked, so plain MCP clients are unaffected.
 
 ### Subscribe
-```json
-{"jsonrpc":"2.0","id":7,"method":"desktop/subscribe","params":{"topics":["overlay"]}}
+```json request
+{"jsonrpc":"2.0","id":7,"method":"desktop/subscribe","params":{"topics":["screen","unknown_topic"]}}
 ```
-```json
-{"jsonrpc":"2.0","id":7,"result":{"topics":["overlay"]}}
+```json response
+{"jsonrpc":"2.0","id":7,"result":{"topics":["screen"]}}
 ```
-Unknown topics are left out of `result.topics`. `desktop/unsubscribe` takes the same params.
+Unknown or backend-unsupported topics are left out of `result.topics`. `desktop/unsubscribe` takes the same params and returns the remaining active topics:
+```json request
+{"jsonrpc":"2.0","id":8,"method":"desktop/unsubscribe","params":{"topics":["screen"]}}
+```
+```json response
+{"jsonrpc":"2.0","id":8,"result":{"topics":[]}}
+```
 
 ### Notifications
 Server-to-client JSON-RPC notifications (no `id`), interleaved with responses on the same connection:
@@ -269,6 +275,7 @@ Server-to-client JSON-RPC notifications (no `id`), interleaved with responses on
 | `overlay` | `overlay.dismissed` | `id` (user clicked `[×]`) | owning session | `[0.4]` |
 | `overlay` | `overlay.expired` | `id` (TTL ran out) | owning session | `[0.4]` |
 | `window` | `window.opened` / `window.closed` / `window.focused` | `window_id`, `class`, `title`, `workspace` | all subscribed sessions | `[0.4]` (Hyprland, Sway; KDE/GNOME in 0.6) |
+| `screen` | `screen.request` | `request_id`, `window_id`, `status`, `note`, optional `lease_ms`, `aborted_at_step`, `results` | owning session | `[0.4]` |
 
 Events are best-effort: a slow client whose send buffer is full loses events rather than blocking the daemon, and receives `{"type":"events.dropped","count":N}` once it catches up.
 
