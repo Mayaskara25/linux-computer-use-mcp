@@ -145,8 +145,8 @@ wlr-layer-shell frame (5 px, every output, empty input region so it never eats c
 | background | teal corner badge "AGENT WORKING IN BACKGROUND", no border | background (AT-SPI) input, any call on a window on a hidden workspace, and calls that read no screen (`desktop_list_windows`, `desktop_cursor`, `desktop_review`, `desktop_wait`): your keyboard and mouse are untouched, keep working |
 | observing | blue `#3B82F6` border | `desktop_snapshot` / `desktop_get_text` / screenshots of a window you can see |
 | controlling | orange `#F97316` border | real keyboard/mouse input or focus (including auto mode falling back to real input): hands off |
-| asking | pulsing amber `#F59E0B` border, amber badge "AGENT WAITING FOR YOUR SCREEN", and an **Allow / Deny** card | a `desktop_request_screen` call is waiting for you to approve a short screen lease (real uinput input is refused until answered; only the two buttons accept clicks) |
-| lease | solid orange `#F97316` border + countdown badge ("Agent using your screen: N s") | an approved screen lease is running its declared steps (capped by `--lease-max-ms`, default 10 s, max 30 s); moving the mouse or switching focus aborts and restores your screen immediately |
+| asking | pulsing amber `#F59E0B` border, amber badge "AGENT WAITING FOR YOUR SCREEN", and an **Allow / Deny** (or **Hand over / Let it finish / Deny**) card | a `desktop_request_screen` call is waiting for you to approve a short screen lease or handover (real uinput input is refused until answered; only the buttons accept clicks) |
+| lease / handover | solid orange `#F97316` border + countdown badge ("Agent using your screen: N s") or handover badge ("AGENT HAS THE SCREEN · agent estimates ~N min left") with a clickable **Take back** button | an approved step lease is running (moving the mouse aborts), or a handover is active (moving the mouse does not end it; click **Take back** or press the take-back hotkey anytime) |
 | stopped | red `#EF4444` | the panic-stop file exists, even when idle (also denies pending screen requests and aborts any active lease) |
 | idle | none | 2 s after the last activity |
 
@@ -180,6 +180,21 @@ Waybar module (no `interval`, uses `--follow`):
 #custom-agent.asking      { color: #f59e0b; }
 #custom-agent.lease       { color: #f97316; }
 #custom-agent.stopped     { color: #ef4444; }
+```
+
+### Handover mode
+
+When an agent working on a hidden workspace needs ongoing real input (a web editor ignoring accessibility actions, a file picker, a multi-step dialog), either side can start a **handover**:
+
+- **Agent asks:** `desktop_request_screen` with `mode: "handover"`, `reason`, and `estimate_s` (no fixed cap; the agent updates `estimate_s` as it works, with a 15 s grace if an estimate passes). Click **Hand over** on the overlay card (or **Let it finish** on a step request) to switch the screen to the agent's workspace while keeping its window in place.
+- **User offers:** run `linux-desktop-mcp handover` to open the session-picker card on the overlay and click the agent session you want to hand over to (the command itself never grants — only the overlay click does).
+- **Take back anytime:** click the **Take back** button on the badge or run `linux-desktop-mcp takeback` (safe to bind to a key; it only ends handovers). Moving the mouse does not end a handover. Every end path (`done: true`, take-back, estimate + 15 s grace, panic stop, screen lock, disconnect, or window close) restores your workspace, focused window, and pointer position. `--confirm-before` still gates Publish/Save/Post clicks during a handover.
+
+Bind handover and take-back to keys in Hyprland (`hyprland.conf`):
+
+```ini
+bind = SUPER, H, exec, linux-desktop-mcp handover
+bind = SUPER SHIFT, H, exec, linux-desktop-mcp takeback
 ```
 
 ### Panic stop

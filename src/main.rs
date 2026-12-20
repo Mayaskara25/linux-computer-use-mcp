@@ -216,6 +216,14 @@ enum Commands {
     /// Lift the panic stop created by `stop`
     Resume,
 
+    /// Show the overlay session-picker card so you can click a session to hand over the screen.
+    /// Never grants a handover by itself: only clicking a session on the overlay grants it.
+    Handover,
+
+    /// End any active screen handover and restore your window, workspace, and pointer.
+    /// Safe for anyone to run: only ends handovers, never grants or touches step leases.
+    Takeback,
+
     /// Send a fast JSON-RPC tool call to a running `serve --socket` daemon
     Call {
         /// Tool name (e.g. `desktop_list_windows`, `desktop_snapshot`, `desktop_press`)
@@ -605,6 +613,44 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!("Panic stop lifted: desktop input tools are enabled again.");
             } else {
                 println!("Panic stop was not engaged.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Handover => {
+            let dir = activity::state_dir();
+            if activity::stop_active(&dir) {
+                println!("Panic stop is active; run `linux-desktop-mcp resume` first.");
+                return Ok(ExitCode::FAILURE);
+            }
+            let agg = activity::aggregate(&dir);
+            if agg.active_lease.as_ref().is_some_and(|l| l.handover) {
+                println!(
+                    "A handover is already active; run `linux-desktop-mcp takeback` to take the screen back."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            if agg.handover_candidates.is_empty() {
+                println!("No connected agent sessions with a window are available for handover.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Only triggers the overlay session-picker card; NEVER grants a handover.
+            activity::request_handover_picker(&dir)?;
+            if !linux_desktop_mcp::overlay::overlay_running(&dir) {
+                activity::spawn_overlay_detached(&dir);
+            }
+            println!(
+                "Handover picker shown on overlay ({} session(s)); click one on the card to hand over your screen.",
+                agg.handover_candidates.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Takeback => {
+            let dir = activity::state_dir();
+            let ended = linux_desktop_mcp::mcp::screen_request::send_takeback_all(&dir);
+            if ended > 0 {
+                println!("Handover ended; screen restored.");
+            } else {
+                println!("No active handover.");
             }
             Ok(ExitCode::SUCCESS)
         }
