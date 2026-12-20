@@ -526,8 +526,8 @@ impl ManagerState {
                 .any(|e| e.status == RequestStatus::Pending)
     }
 
-    fn expire_due(&mut self, now: tokio::time::Instant) -> bool {
-        let mut changed = false;
+    fn expire_due(&mut self, now: tokio::time::Instant) -> Vec<ScreenRequestSnapshot> {
+        let mut expired = Vec::new();
         let due_ids: Vec<String> = self
             .requests
             .values()
@@ -545,10 +545,10 @@ impl ManagerState {
                     self.pending_by_session.remove(&sid);
                 }
                 entry.notify.notify_waiters();
-                changed = true;
+                expired.push(entry.snapshot());
             }
         }
-        changed
+        expired
     }
 
     fn prune_old(&mut self) {
@@ -611,13 +611,22 @@ impl ScreenRequestManager {
             self.deny_all_for_stop(daemon);
             return false;
         }
-        let mut st = self.lock();
-        if st.expire_due(tokio::time::Instant::now()) {
-            self.sync_overlay_prompt(daemon, &st);
+        let (expired, pending) = {
+            let mut st = self.lock();
+            let expired = st.expire_due(tokio::time::Instant::now());
+            if !expired.is_empty() {
+                self.sync_overlay_prompt(daemon, &st);
+            }
+            let pending = st
+                .requests
+                .values()
+                .any(|e| e.status == RequestStatus::Pending);
+            (expired, pending)
+        };
+        for snap in &expired {
+            daemon.events.publish_screen_event(snap);
         }
-        st.requests
-            .values()
-            .any(|e| e.status == RequestStatus::Pending)
+        pending
     }
 
     /// Create a new pending screen request (replacing any earlier pending request from the same
@@ -635,9 +644,9 @@ impl ScreenRequestManager {
         let deadline_ms = deadline.map(|d| now_wall.saturating_add(d.as_millis() as u64));
         let deadline_at = deadline.map(|d| now_inst + d);
 
-        let (snap, should_start_listener, should_start_watcher) = {
+        let (snap, events_to_publish, should_start_listener, should_start_watcher) = {
             let mut st = self.lock();
-            st.expire_due(now_inst);
+            let mut to_publish = st.expire_due(now_inst);
             st.next_id += 1;
             let request_id = format!("r{}", st.next_id);
 
@@ -649,6 +658,7 @@ impl ScreenRequestManager {
                 old.status = RequestStatus::Cancelled;
                 old.note = format!("Replaced by newer screen request {request_id}.");
                 old.notify.notify_waiters();
+                to_publish.push(old.snapshot());
             }
 
             let note = match deadline {
@@ -675,6 +685,7 @@ impl ScreenRequestManager {
                 notify: Arc::new(Notify::new()),
             };
             let snap = entry.snapshot();
+            to_publish.push(snap.clone());
             st.pending_by_session
                 .insert(seed.session_id, request_id.clone());
             st.order.push(request_id.clone());
@@ -687,8 +698,12 @@ impl ScreenRequestManager {
             if start_watcher {
                 st.watcher_running = true;
             }
-            (snap, start_listener, start_watcher)
+            (snap, to_publish, start_listener, start_watcher)
         };
+
+        for ev in &events_to_publish {
+            daemon.events.publish_screen_event(ev);
+        }
 
         if should_start_listener {
             self.ensure_approve_listener(daemon);
@@ -726,29 +741,44 @@ impl ScreenRequestManager {
         session_id: u64,
         request_id: &str,
     ) -> Result<ScreenRequestSnapshot> {
-        let mut st = self.lock();
-        st.expire_due(tokio::time::Instant::now());
-        let (was_pending, snap) = {
-            let Some(entry) = st.requests.get_mut(request_id) else {
-                bail!("Unknown screen request: `{request_id}`");
+        let (snap, to_publish) = {
+            let mut st = self.lock();
+            let mut to_publish = st.expire_due(tokio::time::Instant::now());
+            let (was_pending, snap) = {
+                let Some(entry) = st.requests.get_mut(request_id) else {
+                    drop(st);
+                    for ev in &to_publish {
+                        daemon.events.publish_screen_event(ev);
+                    }
+                    bail!("Unknown screen request: `{request_id}`");
+                };
+                if entry.seed.session_id != session_id {
+                    drop(st);
+                    for ev in &to_publish {
+                        daemon.events.publish_screen_event(ev);
+                    }
+                    bail!("Unknown screen request: `{request_id}`");
+                }
+                let was_pending = entry.status == RequestStatus::Pending;
+                if was_pending {
+                    entry.status = RequestStatus::Cancelled;
+                    entry.note = "Cancelled by session.".to_string();
+                    entry.notify.notify_waiters();
+                }
+                (was_pending, entry.snapshot())
             };
-            if entry.seed.session_id != session_id {
-                bail!("Unknown screen request: `{request_id}`");
-            }
-            let was_pending = entry.status == RequestStatus::Pending;
             if was_pending {
-                entry.status = RequestStatus::Cancelled;
-                entry.note = "Cancelled by session.".to_string();
-                entry.notify.notify_waiters();
+                if st.pending_by_session.get(&session_id).map(String::as_str) == Some(request_id) {
+                    st.pending_by_session.remove(&session_id);
+                }
+                to_publish.push(snap.clone());
             }
-            (was_pending, entry.snapshot())
+            self.sync_overlay_prompt(daemon, &st);
+            (snap, to_publish)
         };
-        if was_pending
-            && st.pending_by_session.get(&session_id).map(String::as_str) == Some(request_id)
-        {
-            st.pending_by_session.remove(&session_id);
+        for ev in &to_publish {
+            daemon.events.publish_screen_event(ev);
         }
-        self.sync_overlay_prompt(daemon, &st);
         Ok(snap)
     }
 
@@ -784,15 +814,24 @@ impl ScreenRequestManager {
                 .ok_or_else(|| anyhow!("Unknown screen request: `{request_id}`"));
         }
 
-        let (status, spawn_lease) = {
+        let (status, spawn_lease, to_publish) = {
             let mut st = self.lock();
-            st.expire_due(tokio::time::Instant::now());
-            let (sid, status, spawn) = {
+            let mut to_publish = st.expire_due(tokio::time::Instant::now());
+            let (sid, status, spawn, decided_snap) = {
                 let Some(entry) = st.requests.get_mut(request_id) else {
+                    drop(st);
+                    for ev in &to_publish {
+                        daemon.events.publish_screen_event(ev);
+                    }
                     bail!("Unknown screen request: `{request_id}`");
                 };
                 if entry.status != RequestStatus::Pending {
-                    return Ok(entry.status);
+                    let s = entry.status;
+                    drop(st);
+                    for ev in &to_publish {
+                        daemon.events.publish_screen_event(ev);
+                    }
+                    return Ok(s);
                 }
                 let sid = entry.seed.session_id;
                 let spawn = if allow {
@@ -806,14 +845,19 @@ impl ScreenRequestManager {
                     entry.notify.notify_waiters();
                     false
                 };
-                (sid, entry.status, spawn)
+                (sid, entry.status, spawn, entry.snapshot())
             };
+            to_publish.push(decided_snap);
             if st.pending_by_session.get(&sid).map(String::as_str) == Some(request_id) {
                 st.pending_by_session.remove(&sid);
             }
             self.sync_overlay_prompt(daemon, &st);
-            (status, spawn)
+            (status, spawn, to_publish)
         };
+
+        for ev in &to_publish {
+            daemon.events.publish_screen_event(ev);
+        }
 
         if spawn_lease {
             let d = Arc::clone(daemon);
@@ -842,23 +886,26 @@ impl ScreenRequestManager {
                 self.deny_all_for_stop(daemon);
             }
 
-            let (snap, notify, req_deadline) = {
+            let (expired, res) = {
                 let mut st = self.lock();
-                if st.expire_due(tokio::time::Instant::now()) {
+                let expired = st.expire_due(tokio::time::Instant::now());
+                if !expired.is_empty() {
                     self.sync_overlay_prompt(daemon, &st);
                 }
-                let Some(entry) = st.requests.get(request_id) else {
-                    bail!("Unknown screen request: `{request_id}`");
+                let res = match st.requests.get(request_id) {
+                    Some(entry) if entry.seed.session_id == session_id => Ok((
+                        entry.snapshot(),
+                        Arc::clone(&entry.notify),
+                        entry.deadline_at,
+                    )),
+                    _ => Err(anyhow!("Unknown screen request: `{request_id}`")),
                 };
-                if entry.seed.session_id != session_id {
-                    bail!("Unknown screen request: `{request_id}`");
-                }
-                (
-                    entry.snapshot(),
-                    Arc::clone(&entry.notify),
-                    entry.deadline_at,
-                )
+                (expired, res)
             };
+            for ev in &expired {
+                daemon.events.publish_screen_event(ev);
+            }
+            let (snap, notify, req_deadline) = res?;
 
             if snap.status.is_terminal() {
                 return Ok(snap);
@@ -888,22 +935,28 @@ impl ScreenRequestManager {
     /// Deny every pending request and signal any active lease to abort because panic `STOP` is
     /// engaged.
     pub fn deny_all_for_stop(&self, daemon: &SharedDaemon) {
-        let mut st = self.lock();
-        let mut changed = false;
-        for entry in st.requests.values_mut() {
-            if entry.status == RequestStatus::Pending {
-                entry.status = RequestStatus::Denied;
-                entry.note = "Denied: panic stop is active.".to_string();
-                entry.notify.notify_waiters();
-                changed = true;
+        let denied = {
+            let mut st = self.lock();
+            let mut denied = Vec::new();
+            for entry in st.requests.values_mut() {
+                if entry.status == RequestStatus::Pending {
+                    entry.status = RequestStatus::Denied;
+                    entry.note = "Denied: panic stop is active.".to_string();
+                    entry.notify.notify_waiters();
+                    denied.push(entry.snapshot());
+                }
             }
-        }
-        st.pending_by_session.clear();
-        if let Some(flag) = &st.lease_cancel {
-            flag.store(true, Ordering::Release);
-        }
-        if changed {
-            self.sync_overlay_prompt(daemon, &st);
+            st.pending_by_session.clear();
+            if let Some(flag) = &st.lease_cancel {
+                flag.store(true, Ordering::Release);
+            }
+            if !denied.is_empty() {
+                self.sync_overlay_prompt(daemon, &st);
+            }
+            denied
+        };
+        for ev in &denied {
+            daemon.events.publish_screen_event(ev);
         }
     }
 
@@ -968,20 +1021,29 @@ fn spawn_supervisor(daemon: Arc<SharedDaemon>, notify: Arc<Notify>) {
             if activity::stop_active(daemon.activity.dir()) {
                 daemon.screen_requests.deny_all_for_stop(&daemon);
             }
-            let next_wake = {
+            let (expired, next_wake) = {
                 let mut st = daemon.screen_requests.lock();
-                if st.expire_due(tokio::time::Instant::now()) {
+                let expired = st.expire_due(tokio::time::Instant::now());
+                if !expired.is_empty() {
                     daemon.screen_requests.sync_overlay_prompt(&daemon, &st);
                 }
-                if !st.has_active_work() {
+                let wake = if !st.has_active_work() {
                     st.watcher_running = false;
-                    return;
-                }
-                let stop_tick = tokio::time::Instant::now() + STOP_POLL_INTERVAL;
-                match st.next_deadline() {
-                    Some(dl) if dl < stop_tick => dl,
-                    _ => stop_tick,
-                }
+                    None
+                } else {
+                    let stop_tick = tokio::time::Instant::now() + STOP_POLL_INTERVAL;
+                    Some(match st.next_deadline() {
+                        Some(dl) if dl < stop_tick => dl,
+                        _ => stop_tick,
+                    })
+                };
+                (expired, wake)
+            };
+            for ev in &expired {
+                daemon.events.publish_screen_event(ev);
+            }
+            let Some(next_wake) = next_wake else {
+                return;
             };
             let notified = notify.notified();
             tokio::pin!(notified);
@@ -1506,32 +1568,40 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     drop(input);
 
     // 6. Publish terminal result and refresh overlay prompt if another request is waiting.
-    let mut st = daemon.screen_requests.lock();
-    st.active_lease_id = None;
-    st.lease_cancel = None;
-    if let Some(entry) = st.requests.get_mut(&request_id) {
-        entry.results = results;
-        entry.lease_ms = Some(lease_ms);
-        entry.aborted_at_step = aborted_at_step;
-        if let Some(why) = abort_reason {
-            entry.status = RequestStatus::Aborted;
-            entry.note = match aborted_at_step {
-                Some(s) => format!("Aborted at step {s}: {why}; screen restored."),
-                None => format!("Aborted: {why}; screen restored."),
-            };
-        } else {
-            entry.status = RequestStatus::Done;
-            let failed = entry.results.iter().filter(|r| !r.ok).count();
-            entry.note = if failed == 0 {
-                "Lease completed and screen restored.".to_string()
+    let terminal_snap = {
+        let mut st = daemon.screen_requests.lock();
+        st.active_lease_id = None;
+        st.lease_cancel = None;
+        let mut terminal_snap = None;
+        if let Some(entry) = st.requests.get_mut(&request_id) {
+            entry.results = results;
+            entry.lease_ms = Some(lease_ms);
+            entry.aborted_at_step = aborted_at_step;
+            if let Some(why) = abort_reason {
+                entry.status = RequestStatus::Aborted;
+                entry.note = match aborted_at_step {
+                    Some(s) => format!("Aborted at step {s}: {why}; screen restored."),
+                    None => format!("Aborted: {why}; screen restored."),
+                };
             } else {
-                format!("Lease finished with {failed} failed step(s) and screen restored.")
-            };
+                entry.status = RequestStatus::Done;
+                let failed = entry.results.iter().filter(|r| !r.ok).count();
+                entry.note = if failed == 0 {
+                    "Lease completed and screen restored.".to_string()
+                } else {
+                    format!("Lease finished with {failed} failed step(s) and screen restored.")
+                };
+            }
+            entry.notify.notify_waiters();
+            terminal_snap = Some(entry.snapshot());
         }
-        entry.notify.notify_waiters();
+        daemon.screen_requests.sync_overlay_prompt(&daemon, &st);
+        daemon.screen_requests.watcher_notify.notify_one();
+        terminal_snap
+    };
+    if let Some(snap) = &terminal_snap {
+        daemon.events.publish_screen_event(snap);
     }
-    daemon.screen_requests.sync_overlay_prompt(&daemon, &st);
-    daemon.screen_requests.watcher_notify.notify_one();
 }
 
 #[cfg(test)]

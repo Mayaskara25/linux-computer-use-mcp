@@ -1,3 +1,4 @@
+pub mod events;
 mod journal;
 pub mod screen_request;
 mod targets;
@@ -28,7 +29,7 @@ use self::targets::Condition;
 use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
 };
-use crate::a11y::events;
+use crate::a11y::events as a11y_events;
 use crate::a11y::{
     A11yClient, ComboPopup, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ELEMENTS, PressViaAtspi, SnapshotResult,
     is_selectable_item_role,
@@ -1161,6 +1162,8 @@ pub struct SharedDaemon {
     vision_only: std::sync::atomic::AtomicBool,
     /// Per-daemon screen-request coordinator (`desktop_request_screen`).
     pub(crate) screen_requests: screen_request::ScreenRequestManager,
+    /// Per-daemon event subscription broker (`desktop/subscribe`, `notifications/desktop/event`).
+    pub(crate) events: events::EventBroker,
     /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
     lease_max_ms: AtomicU64,
     next_session_id: AtomicU64,
@@ -1235,6 +1238,7 @@ impl SharedDaemon {
             allowed_workspaces: std::sync::RwLock::new(Vec::new()),
             vision_only: std::sync::atomic::AtomicBool::new(false),
             screen_requests: screen_request::ScreenRequestManager::new(),
+            events: events::EventBroker::new(),
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
@@ -1398,6 +1402,7 @@ impl SharedDaemon {
 
     /// Remove this process's activity state file and approval socket (clean shutdown).
     pub fn shutdown(&self) {
+        self.events.shutdown();
         self.screen_requests.shutdown(self.activity.dir());
         self.activity.shutdown();
     }
@@ -1790,11 +1795,14 @@ pub struct ClientSession {
     escalation: Option<activity::ActivityGuard>,
     /// True only for the ephemeral session executing an approved `desktop_request_screen` lease.
     in_screen_lease: bool,
+    /// Outbound notification queue for `desktop/subscribe` events (`None` for ephemeral lease sessions).
+    event_channel: Option<Arc<events::SessionEventChannel>>,
 }
 
 impl Drop for ClientSession {
     fn drop(&mut self) {
         if !self.in_screen_lease {
+            self.daemon.events.unregister_session(self.session_id);
             self.daemon
                 .screen_requests
                 .cancel_session_pending(&self.daemon, self.session_id);
@@ -1805,6 +1813,7 @@ impl Drop for ClientSession {
 impl ClientSession {
     pub fn new(daemon: Arc<SharedDaemon>, default_client_name: &str) -> Self {
         let session_id = daemon.alloc_session_id();
+        let event_channel = Some(daemon.events.register_session(session_id));
         let cleaned = activity::sanitize_client_name(default_client_name);
         Self {
             daemon,
@@ -1829,6 +1838,7 @@ impl ClientSession {
             past_titles: HashMap::new(),
             escalation: None,
             in_screen_lease: false,
+            event_channel,
         }
     }
 
@@ -1856,6 +1866,7 @@ impl ClientSession {
             past_titles: HashMap::new(),
             escalation: None,
             in_screen_lease: true,
+            event_channel: None,
         }
     }
 
@@ -1868,10 +1879,12 @@ impl ClientSession {
     }
 
     async fn serve_unix_stream(&mut self, stream: UnixStream) {
-        let (reader, mut writer) = stream.into_split();
+        let (reader, writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
         let mut line_buf = Vec::with_capacity(4096);
-        let mut out_buf = Vec::with_capacity(4096);
+        let (resp_tx, resp_rx) = tokio::sync::mpsc::channel::<Value>(16);
+        let ev_ch = self.event_channel.clone();
+        let mut writer_task = tokio::spawn(run_session_writer(writer, resp_rx, ev_ch.clone()));
 
         loop {
             let line_res = read_bounded_line_with_partial_timeout(
@@ -1886,11 +1899,7 @@ impl ClientSession {
                 Ok(None) => break,
                 Err(err) => {
                     let resp = json_rpc_error(Value::Null, -32700, &format!("Read error: {err}"));
-                    let _ = tokio::time::timeout(
-                        SOCKET_WRITE_TIMEOUT,
-                        write_json_line_buf(&mut writer, &resp, &mut out_buf),
-                    )
-                    .await;
+                    let _ = resp_tx.try_send(resp);
                     break;
                 }
             };
@@ -1903,18 +1912,28 @@ impl ClientSession {
                 Ok(v) => v,
                 Err(err) => {
                     let resp = json_rpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                    match write_json_line_buf(&mut writer, &resp, &mut out_buf).await {
-                        Ok(true) => continue,
-                        _ => break,
+                    if resp_tx.send(resp).await.is_err() {
+                        break;
                     }
+                    continue;
                 }
             };
-            if let Some(resp) = self.handle_request(req).await {
-                match write_json_line_buf(&mut writer, &resp, &mut out_buf).await {
-                    Ok(true) => {}
-                    _ => break,
-                }
+            if let Some(resp) = self.handle_request(req).await
+                && resp_tx.send(resp).await.is_err()
+            {
+                break;
             }
+        }
+
+        drop(resp_tx);
+        if let Some(ch) = ev_ch {
+            ch.close();
+        }
+        if tokio::time::timeout(SOCKET_WRITE_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
         }
     }
 
@@ -1922,10 +1941,12 @@ impl ClientSession {
     /// All diagnostic logs go to `stderr` to keep `stdout` strictly valid JSON-RPC.
     pub async fn run_stdio(&mut self) -> Result<()> {
         let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
+        let stdout = tokio::io::stdout();
         let mut reader = BufReader::new(stdin);
         let mut line_buf = Vec::with_capacity(4096);
-        let mut out_buf = Vec::with_capacity(4096);
+        let (resp_tx, resp_rx) = tokio::sync::mpsc::channel::<Value>(16);
+        let ev_ch = self.event_channel.clone();
+        let mut writer_task = tokio::spawn(run_session_writer(stdout, resp_rx, ev_ch.clone()));
 
         while let Some(line) =
             read_bounded_line(&mut reader, &mut line_buf, MAX_JSON_RPC_LINE_BYTES)
@@ -1941,18 +1962,29 @@ impl ClientSession {
                 Ok(v) => v,
                 Err(err) => {
                     let resp = json_rpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                    if !write_json_line_buf(&mut stdout, &resp, &mut out_buf).await? {
-                        return Ok(());
+                    if resp_tx.send(resp).await.is_err() {
+                        break;
                     }
                     continue;
                 }
             };
 
             if let Some(resp) = self.handle_request(req).await
-                && !write_json_line_buf(&mut stdout, &resp, &mut out_buf).await?
+                && resp_tx.send(resp).await.is_err()
             {
-                return Ok(());
+                break;
             }
+        }
+
+        drop(resp_tx);
+        if let Some(ch) = ev_ch {
+            ch.close();
+        }
+        if tokio::time::timeout(SOCKET_WRITE_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
         }
 
         Ok(())
@@ -2014,7 +2046,7 @@ impl ClientSession {
                                 "backgroundInput": bg_input,
                                 "cursorQuery": cursor_query,
                                 "overlayCanvas": false,
-                                "events": false,
+                                "events": true,
                                 "eventSettle": false,
                                 "launch": false
                             }
@@ -2027,6 +2059,23 @@ impl ClientSession {
                 )
             }
             "ping" => json_rpc_ok(id, json!({})),
+            "desktop/subscribe" => match parse_event_topics(&params) {
+                Ok(topics) => {
+                    let active =
+                        self.daemon
+                            .events
+                            .subscribe(&self.daemon, self.session_id, &topics);
+                    json_rpc_ok(id, json!({ "topics": active }))
+                }
+                Err(msg) => json_rpc_error(id, -32602, msg),
+            },
+            "desktop/unsubscribe" => match parse_event_topics(&params) {
+                Ok(topics) => {
+                    let active = self.daemon.events.unsubscribe(self.session_id, &topics);
+                    json_rpc_ok(id, json!({ "topics": active }))
+                }
+                Err(msg) => json_rpc_error(id, -32602, msg),
+            },
             "tools/list" => json_rpc_ok(id, json!({ "tools": tools::tool_definitions() })),
             "tools/call" => {
                 let (name, args) = match params.as_object_mut() {
@@ -2628,14 +2677,14 @@ impl ClientSession {
         if background && let Ok(content) = result.as_mut() {
             // Still inside the input lock: no other session's input can race the app.
             if let Some(mut w) = watch {
-                let out = w.settle(events::QUIET, events::MAX_WAIT).await;
+                let out = w.settle(a11y_events::QUIET, a11y_events::MAX_WAIT).await;
                 self.recent_action_settled_ms = out.waited.as_millis() as u64;
                 if !out.reacted() {
                     append_text(
                         content,
                         &format!(
                             "(settle: the app sent no accessibility events within {} ms. Some apps (Firefox on a hidden workspace, Qt menus) never send them, and the action may still be taking effect: check with a snapshot, `expect` or desktop_wait_for before retrying, since a retry may repeat the action)",
-                            events::MAX_WAIT.as_millis()
+                            a11y_events::MAX_WAIT.as_millis()
                         ),
                     );
                 }
@@ -5448,6 +5497,77 @@ async fn write_json_line_buf<W: AsyncWriteExt + Unpin>(
     }
 }
 
+fn parse_event_topics(params: &Value) -> std::result::Result<Vec<String>, &'static str> {
+    let Some(obj) = params.as_object() else {
+        return Err("Invalid params: expected object with `topics` array");
+    };
+    let Some(arr) = obj.get("topics").and_then(Value::as_array) else {
+        return Err("Invalid params: missing array `topics`");
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("Invalid params: every entry in `topics` must be a string");
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+async fn run_session_writer<W: AsyncWriteExt + Unpin>(
+    mut writer: W,
+    mut resp_rx: tokio::sync::mpsc::Receiver<Value>,
+    event_ch: Option<Arc<events::SessionEventChannel>>,
+) {
+    let mut out_buf = Vec::with_capacity(4096);
+    let mut events_open = event_ch.is_some();
+
+    loop {
+        if events_open {
+            let ch = event_ch
+                .as_ref()
+                .expect("events_open is only true when event_ch is Some");
+            tokio::select! {
+                biased;
+                resp = resp_rx.recv() => {
+                    match resp {
+                        Some(v) => {
+                            if !matches!(write_json_line_buf(&mut writer, &v, &mut out_buf).await, Ok(true)) {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                ev = ch.next() => {
+                    match ev {
+                        Some(v) => {
+                            if !matches!(write_json_line_buf(&mut writer, &v, &mut out_buf).await, Ok(true)) {
+                                break;
+                            }
+                        }
+                        None => {
+                            events_open = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            match resp_rx.recv().await {
+                Some(v) => {
+                    if !matches!(
+                        write_json_line_buf(&mut writer, &v, &mut out_buf).await,
+                        Ok(true)
+                    ) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5556,7 +5676,7 @@ mod tests {
             init["result"]["capabilities"]["desktop"]["overlayCanvas"],
             false
         );
-        assert_eq!(init["result"]["capabilities"]["desktop"]["events"], false);
+        assert_eq!(init["result"]["capabilities"]["desktop"]["events"], true);
         assert_eq!(
             init["result"]["capabilities"]["desktop"]["eventSettle"],
             false

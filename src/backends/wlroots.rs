@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,16 +10,20 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
 
-use crate::backends::CompositorBackend;
 use crate::backends::hyprland::capture_with_grim;
+use crate::backends::{CompositorBackend, WindowEvent, WindowEventKind};
 use crate::types::{Rect, WindowInfo};
 
 const IPC_MAGIC: &[u8; 6] = b"i3-ipc";
 const IPC_HEADER_LEN: usize = 14;
 const IPC_RUN_COMMAND: u32 = 0;
+const IPC_SUBSCRIBE: u32 = 2;
 const IPC_GET_OUTPUTS: u32 = 3;
 const IPC_GET_TREE: u32 = 4;
+const IPC_EVENT_WINDOW: u32 = 0x8000_0003;
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_IPC_PAYLOAD: usize = 32 * 1024 * 1024;
 
@@ -354,6 +359,260 @@ impl CompositorBackend for SwayBackend {
         let bytes = self.query_ipc_json(IPC_GET_OUTPUTS, "get_outputs").await?;
         parse_sway_bounds(&bytes)
     }
+
+    fn supports_window_events(&self) -> bool {
+        self.socket_path.is_some()
+    }
+
+    async fn subscribe_window_events(
+        &self,
+        tx: UnboundedSender<WindowEvent>,
+    ) -> Result<Option<JoinHandle<()>>> {
+        let Some(sock_path) = self.socket_path.clone() else {
+            return Ok(None);
+        };
+        let backend = self.clone();
+        let handle = tokio::spawn(async move {
+            run_sway_event_loop(backend, sock_path, tx).await;
+        });
+        Ok(Some(handle))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SwayCachedWindow {
+    class: String,
+    title: String,
+    workspace: String,
+}
+
+fn sway_container_fields(container: &Value) -> Option<(String, String, String)> {
+    let id = container.get("id").and_then(Value::as_i64)?.to_string();
+    let class = container
+        .get("app_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            container
+                .get("window_properties")
+                .and_then(|p| p.get("class"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let title = container
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((id, class, title))
+}
+
+async fn seed_sway_cache(backend: &SwayBackend, cache: &mut HashMap<String, SwayCachedWindow>) {
+    if let Ok(windows) = backend.list_windows().await {
+        for w in windows {
+            cache.insert(
+                w.id,
+                SwayCachedWindow {
+                    class: w.class,
+                    title: w.title,
+                    workspace: w.workspace,
+                },
+            );
+        }
+    }
+}
+
+async fn run_sway_event_loop(
+    backend: SwayBackend,
+    sock_path: PathBuf,
+    tx: UnboundedSender<WindowEvent>,
+) {
+    let mut cache: HashMap<String, SwayCachedWindow> = HashMap::new();
+    let mut backoff = Duration::from_millis(200);
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+    while !tx.is_closed() {
+        let mut stream = match UnixStream::connect(&sock_path).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        let Ok(sub_frame) = encode_i3_ipc(IPC_SUBSCRIBE, br#"["window"]"#) else {
+            return;
+        };
+        if stream.write_all(&sub_frame).await.is_err() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+
+        // Read the IPC_SUBSCRIBE acknowledgement frame.
+        let mut ack_hdr = [0u8; IPC_HEADER_LEN];
+        if stream.read_exact(&mut ack_hdr).await.is_err() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+        let Ok((ack_len, _)) = decode_i3_ipc_header(&ack_hdr) else {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        };
+        let ack_len = ack_len as usize;
+        if ack_len > MAX_IPC_PAYLOAD {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+        let mut ack_body = vec![0u8; ack_len];
+        if stream.read_exact(&mut ack_body).await.is_err() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+        let ack_ok = serde_json::from_slice::<Value>(&ack_body)
+            .ok()
+            .and_then(|v| v.get("success").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if !ack_ok {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+            continue;
+        }
+
+        backoff = Duration::from_millis(200);
+        seed_sway_cache(&backend, &mut cache).await;
+
+        loop {
+            let mut hdr = [0u8; IPC_HEADER_LEN];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            let Ok((len, msg_type)) = decode_i3_ipc_header(&hdr) else {
+                break;
+            };
+            let len = len as usize;
+            if len > MAX_IPC_PAYLOAD {
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if stream.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            if msg_type != IPC_EVENT_WINDOW {
+                continue;
+            }
+            let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            let change = payload.get("change").and_then(Value::as_str).unwrap_or("");
+            let Some(container) = payload.get("container") else {
+                continue;
+            };
+            let Some((window_id, class, title)) = sway_container_fields(container) else {
+                continue;
+            };
+
+            match change {
+                "new" => {
+                    if !cache.contains_key(&window_id) {
+                        seed_sway_cache(&backend, &mut cache).await;
+                    }
+                    let workspace = cache
+                        .get(&window_id)
+                        .map(|m| m.workspace.clone())
+                        .unwrap_or_default();
+                    cache.insert(
+                        window_id.clone(),
+                        SwayCachedWindow {
+                            class: class.clone(),
+                            title: title.clone(),
+                            workspace: workspace.clone(),
+                        },
+                    );
+                    if tx
+                        .send(WindowEvent {
+                            kind: WindowEventKind::Opened,
+                            window_id,
+                            class,
+                            title,
+                            workspace,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                "close" => {
+                    let prev = cache.remove(&window_id).unwrap_or_default();
+                    let ev_class = if class.is_empty() { prev.class } else { class };
+                    let ev_title = if title.is_empty() { prev.title } else { title };
+                    if tx
+                        .send(WindowEvent {
+                            kind: WindowEventKind::Closed,
+                            window_id,
+                            class: ev_class,
+                            title: ev_title,
+                            workspace: prev.workspace,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                "focus" => {
+                    if !cache.contains_key(&window_id) {
+                        seed_sway_cache(&backend, &mut cache).await;
+                    }
+                    let workspace = cache
+                        .get(&window_id)
+                        .map(|m| m.workspace.clone())
+                        .unwrap_or_default();
+                    cache.insert(
+                        window_id.clone(),
+                        SwayCachedWindow {
+                            class: class.clone(),
+                            title: title.clone(),
+                            workspace: workspace.clone(),
+                        },
+                    );
+                    if tx
+                        .send(WindowEvent {
+                            kind: WindowEventKind::Focused,
+                            window_id,
+                            class,
+                            title,
+                            workspace,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                "title" => {
+                    let entry = cache.entry(window_id).or_default();
+                    entry.title = title;
+                    if !class.is_empty() {
+                        entry.class = class;
+                    }
+                }
+                "move" => {
+                    seed_sway_cache(&backend, &mut cache).await;
+                }
+                _ => {}
+            }
+        }
+
+        if tx.is_closed() {
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
 }
 
 #[cfg(test)]
@@ -485,5 +744,109 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn streams_sway_window_events_over_i3_ipc() {
+        let sock_path =
+            std::env::temp_dir().join(format!("ldm-sway-events-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: SUBSCRIBE ["window"]
+            let (mut ev_stream, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; IPC_HEADER_LEN];
+            ev_stream.read_exact(&mut hdr).await.unwrap();
+            let (len, msg_type) = decode_i3_ipc_header(&hdr).unwrap();
+            assert_eq!(msg_type, IPC_SUBSCRIBE);
+            let mut payload = vec![0u8; len as usize];
+            ev_stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, br#"["window"]"#);
+            let ack = encode_i3_ipc(IPC_SUBSCRIBE, br#"{"success":true}"#).unwrap();
+            ev_stream.write_all(&ack).await.unwrap();
+
+            // Connection 2: GET_TREE seed
+            let (mut tree_stream, _) = listener.accept().await.unwrap();
+            let mut thdr = [0u8; IPC_HEADER_LEN];
+            tree_stream.read_exact(&mut thdr).await.unwrap();
+            let (tlen, ttype) = decode_i3_ipc_header(&thdr).unwrap();
+            assert_eq!(ttype, IPC_GET_TREE);
+            let mut tbuf = vec![0u8; tlen as usize];
+            tree_stream.read_exact(&mut tbuf).await.unwrap();
+            let tree_reply = serde_json::json!({
+                "type": "root",
+                "nodes": [{
+                    "type": "workspace",
+                    "name": "9",
+                    "nodes": [{
+                        "type": "con",
+                        "id": 77,
+                        "app_id": "gtk3_app",
+                        "name": "Orders",
+                        "pid": 1001,
+                        "focused": false,
+                        "rect": { "x": 0, "y": 0, "width": 800, "height": 600 }
+                    }]
+                }]
+            });
+            let trep =
+                encode_i3_ipc(IPC_GET_TREE, &serde_json::to_vec(&tree_reply).unwrap()).unwrap();
+            tree_stream.write_all(&trep).await.unwrap();
+            drop(tree_stream);
+
+            // Emit new, focus, close events on the subscription stream.
+            for (change, name) in [("new", "Orders"), ("focus", "Orders"), ("close", "Orders")] {
+                let ev = serde_json::json!({
+                    "change": change,
+                    "container": {
+                        "id": 77,
+                        "app_id": "gtk3_app",
+                        "name": name
+                    }
+                });
+                let frame =
+                    encode_i3_ipc(IPC_EVENT_WINDOW, &serde_json::to_vec(&ev).unwrap()).unwrap();
+                ev_stream.write_all(&frame).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let backend = SwayBackend::with_socket_path(Some(sock_path.clone()));
+        assert!(backend.supports_window_events());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = backend.subscribe_window_events(tx).await.unwrap().unwrap();
+
+        let e1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        handle.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert_eq!(
+            e1,
+            WindowEvent {
+                kind: WindowEventKind::Opened,
+                window_id: "77".into(),
+                class: "gtk3_app".into(),
+                title: "Orders".into(),
+                workspace: "9".into(),
+            }
+        );
+        assert_eq!(e2.kind, WindowEventKind::Focused);
+        assert_eq!(e2.workspace, "9");
+        assert_eq!(e3.kind, WindowEventKind::Closed);
+        assert_eq!(e3.workspace, "9");
     }
 }

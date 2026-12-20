@@ -9,8 +9,39 @@ use std::fmt;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use image::RgbImage;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
 
 use crate::types::{Rect, WindowInfo};
+
+/// Kind of compositor window lifecycle/focus event streamed to `desktop/subscribe` clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowEventKind {
+    Opened,
+    Closed,
+    Focused,
+}
+
+impl WindowEventKind {
+    /// Wire `type` field under the `window` event topic (`docs/PROTOCOL.md` §5).
+    pub fn as_event_type(self) -> &'static str {
+        match self {
+            Self::Opened => "window.opened",
+            Self::Closed => "window.closed",
+            Self::Focused => "window.focused",
+        }
+    }
+}
+
+/// Compositor window event (`window.opened`, `window.closed`, `window.focused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowEvent {
+    pub kind: WindowEventKind,
+    pub window_id: String,
+    pub class: String,
+    pub title: String,
+    pub workspace: String,
+}
 
 /// Minimal pluggable compositor adapter trait.
 ///
@@ -56,6 +87,19 @@ pub trait CompositorBackend: Send + Sync {
     async fn screen_size(&self) -> Result<(u32, u32)> {
         let bounds = self.desktop_bounds().await?;
         Ok((bounds.width, bounds.height))
+    }
+    /// Whether this backend can stream live window events (`window.opened` / `window.closed` /
+    /// `window.focused`).
+    fn supports_window_events(&self) -> bool {
+        false
+    }
+    /// Start streaming compositor window events into `tx`. Returns `Ok(None)` when unsupported.
+    /// Aborting the returned handle stops the background reader cleanly.
+    async fn subscribe_window_events(
+        &self,
+        _tx: UnboundedSender<WindowEvent>,
+    ) -> Result<Option<JoinHandle<()>>> {
+        Ok(None)
     }
 }
 

@@ -7,6 +7,14 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Events framework (`desktop/subscribe`, `desktop/unsubscribe`, `capabilities.desktop.events: true`):**
+  per-session opt-in event subscriptions interleaved with JSON-RPC responses on the same socket or stdio
+  connection as `notifications/desktop/event`. Supports the `window` topic (`window.opened`,
+  `window.closed`, `window.focused` via Hyprland `.socket2.sock` and Sway IPC `SUBSCRIBE ["window"]`,
+  started lazily only while subscribed) and the `screen` topic (`screen.request` state transitions,
+  delivered only to the owning session so subscribed clients need not poll). Unknown or unsupported topics
+  are omitted from `result.topics`; slow readers never block the daemon or other sessions and receive
+  `{"type":"events.dropped","count":N}` once they catch up.
 - **Screen requests and leases (`desktop_request_screen`, `--lease-max-ms`):** when an agent working on a
   hidden workspace hits a real-input limit (GTK4 check buttons, Qt5 combo boxes, apps without an
   accessibility tree), it declares the reason and up to 10 real-input steps up front (with optional
