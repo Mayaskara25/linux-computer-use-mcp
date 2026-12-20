@@ -2532,14 +2532,23 @@ fn build_cache_from_indexed_items(
                 role,
                 description,
                 states,
-                declared_child_count: Some(child_count.max(0) as usize),
+                // -1: unknown (GTK3's atk-bridge for lists that manage their descendants, whose
+                // rows it never caches): treat as "more than cached" so the walk goes live.
+                declared_child_count: Some(if child_count < 0 {
+                    usize::MAX
+                } else {
+                    child_count as usize
+                }),
             },
         );
     }
 
     for (pkey, mut links) in parent_links {
         if let Some(parent_item) = map.get_mut(&pkey) {
-            if let Some(declared) = parent_item.declared_child_count.filter(|d| *d > 0) {
+            if let Some(declared) = parent_item
+                .declared_child_count
+                .filter(|d| *d > 0 && *d != usize::MAX)
+            {
                 links = drop_stale_links(links, declared);
             }
             links.sort_by_key(|l| (l.index, l.order));
@@ -4608,6 +4617,24 @@ mod tests {
                 .expect("walk");
         assert!(cands.iter().any(|c| c.name == "Cancel"));
         assert!(!cands.iter().any(|c| c.name == "Media"));
+
+        // GTK3 lists that manage their descendants report child count -1 and none of their rows
+        // are cached: the cache walk must give up (live walk) instead of seeing an empty list.
+        let list = obj_path("/main/list");
+        let gtk3 = build_cache_from_indexed_items(
+            vec![
+                item(&root, &root, 0, 1, "app", 75),
+                item(&main, &root, 0, 1, "Main", 23),
+                item(&list, &main, 0, -1, "", 98),
+            ],
+            &bus,
+        );
+        let mut main_win = test_window("Main", true);
+        main_win.rect = main_rect;
+        app.origin = Some(main_rect);
+        assert!(
+            cache_walk_candidates(&gtk3, &app, Some(&main_win), &[], DEFAULT_MAX_DEPTH).is_none()
+        );
     }
 
     #[test]
