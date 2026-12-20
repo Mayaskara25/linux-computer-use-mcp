@@ -3861,6 +3861,17 @@ impl ClientSession {
         if focused.is_some_and(|f| f.id == want) {
             return Ok(());
         }
+        // In an approved lease the user handed over the screen: a dialog of the same app taking
+        // focus (a file picker opened by the click) is where the next keys belong.
+        if self.in_screen_lease
+            && let Some(f) = focused
+            && let Some(w) = windows.iter().find(|w| w.id == want)
+            && f.pid.is_some()
+            && f.pid == w.pid
+        {
+            self.key_window = Some(f.id.clone());
+            return Ok(());
+        }
         let now = focused.map_or_else(
             || "no window".to_string(),
             |f| {

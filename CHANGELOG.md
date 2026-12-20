@@ -89,6 +89,11 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **File pickers from a hidden workspace:** after its last step a lease keeps the window shown (up to 1.5 s)
+  until the app opens or closes a window (Firefox dropped its file picker when the screen went back 0.3 s
+  after the click), names the windows the app opened, allows `desktop_wait_for` steps, and sends keys to a
+  same-app dialog that took focus. Checked live: click, Ctrl+L and the path in one lease, then the picker's
+  Open button in the background picked the file.
 - **Lease steps click for real:** a press on an element inside an approved screen lease is a real pointer
   click at the element's position re-read after the window is shown, not its AT-SPI action (Firefox
   opens file pickers only on a real click, and positions read while the window was hidden can be stale).

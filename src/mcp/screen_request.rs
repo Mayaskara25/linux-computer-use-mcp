@@ -41,6 +41,10 @@ const MAX_APPROVE_LINE_BYTES: usize = 4096;
 const FOCUS_VERIFY_ATTEMPTS: usize = 10;
 const FOCUS_VERIFY_DELAY: Duration = Duration::from_millis(40);
 const STEP_GAP: Duration = Duration::from_millis(50);
+/// After the last step, keep the window shown this long at most, ending as soon as the app opens a
+/// new window: apps open some windows asynchronously after a click and drop them if they lose focus
+/// first (Firefox's file picker never appeared when the lease restored 0.3 s after the click).
+const LEASE_LINGER: Duration = Duration::from_millis(1500);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const PENDING_REAL_INPUT_BLOCK: &str = "Input blocked: a screen request is waiting for the user (real input is disabled until it is answered, expired, or cancelled; background AT-SPI calls stay allowed)";
@@ -182,6 +186,8 @@ pub fn is_allowed_lease_tool(tool: &str) -> bool {
             | "desktop_hotkey"
             | "desktop_scroll"
             | "desktop_drag"
+            // Read-only: wait for the dialog a click opens before typing into it.
+            | "desktop_wait_for"
     )
 }
 
@@ -334,7 +340,7 @@ pub(super) fn validate_steps(
         };
         if !is_allowed_lease_tool(tool) {
             bail!(
-                "step {step_num}: tool `{tool}` is not allowed in a screen lease (allowed: desktop_press, desktop_double_click, desktop_type, desktop_hotkey, desktop_scroll, desktop_drag)"
+                "step {step_num}: tool `{tool}` is not allowed in a screen lease (allowed: desktop_press, desktop_double_click, desktop_type, desktop_hotkey, desktop_scroll, desktop_drag, desktop_wait_for)"
             );
         }
         let args = match step.get("args") {
@@ -1341,6 +1347,8 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     let mut results: Vec<StepResult> = Vec::with_capacity(steps.len());
     let mut aborted_at_step: Option<usize> = None;
     let mut abort_reason: Option<String> = None;
+    // Windows the app opened during the lease (dialogs, pickers), named in the result note.
+    let mut opened_note: Option<String> = None;
 
     // Pre-flight checks before touching focus or screen.
     if let Err(err) = daemon.require_writable("desktop_request_screen").await {
@@ -1445,6 +1453,11 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     if abort_reason.is_none() {
         let mut expected_pointer = daemon.backend.cursor_pos().await.ok().flatten();
         let mut lease_session = ClientSession::for_screen_lease(Arc::clone(&daemon), &seed);
+        let windows_at_start = daemon.backend.list_windows().await.unwrap_or_default();
+        let target_pid = windows_at_start
+            .iter()
+            .find(|w| w.id == seed.window_id)
+            .and_then(|w| w.pid);
 
         for (idx, step) in steps.iter().enumerate() {
             let step_num = idx + 1;
@@ -1563,6 +1576,59 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
                 }
             }
         }
+
+        if abort_reason.is_none() {
+            // The app's windows right after the last step; the linger ends when that set changes
+            // (a click opened a picker, or Enter closed one), so the app finishes with focus.
+            let app_ids = |ws: &[WindowInfo]| -> Vec<String> {
+                let mut ids: Vec<String> = ws
+                    .iter()
+                    .filter(|w| target_pid.is_none() || w.pid == target_pid)
+                    .map(|w| w.id.clone())
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let after_steps = daemon
+                .backend
+                .list_windows()
+                .await
+                .map(|ws| app_ids(&ws))
+                .unwrap_or_default();
+            let linger_end = tokio::time::Instant::now()
+                + LEASE_LINGER.min(lease_cap.saturating_sub(lease_start.elapsed()));
+            while tokio::time::Instant::now() < linger_end {
+                if let Ok(ws) = daemon.backend.list_windows().await
+                    && app_ids(&ws) != after_steps
+                {
+                    // Let a new window map and take focus before the screen goes back.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    break;
+                }
+                // The user reaching for the mouse ends the linger (not an abort: steps are done).
+                if let (Some(exp), Ok(Some(cur))) =
+                    (expected_pointer, daemon.backend.cursor_pos().await)
+                    && pointer_moved_away(exp, cur)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // Windows the app opened during the lease and still has open.
+            if let Ok(ws) = daemon.backend.list_windows().await {
+                let new: Vec<String> = ws
+                    .iter()
+                    .filter(|w| {
+                        !windows_at_start.iter().any(|b| b.id == w.id)
+                            && (target_pid.is_none() || w.pid == target_pid)
+                    })
+                    .map(|w| format!("`{}` ({}, workspace {})", w.title, w.id, w.workspace))
+                    .collect();
+                if !new.is_empty() {
+                    opened_note = Some(new.join(", "));
+                }
+            }
+        }
     }
 
     // 5. Always restore user window, pointer, and visible workspace.
@@ -1599,6 +1665,12 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
                 } else {
                     format!("Lease finished with {failed} failed step(s) and screen restored.")
                 };
+                if let Some(ref opened) = opened_note {
+                    entry.note.push_str(&format!(
+                        " The app opened {opened}: it stays where it opened; snapshot it to work in it \
+                         (dialogs such as file pickers accept background input)."
+                    ));
+                }
             }
             entry.notify.notify_waiters();
             terminal_snap = Some(entry.snapshot());
