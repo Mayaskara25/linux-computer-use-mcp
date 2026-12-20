@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Screen requests and leases (`desktop_request_screen`, `--lease-max-ms`):** when an agent working on a
+  hidden workspace hits a real-input limit (GTK4 check buttons, Qt5 combo boxes, apps without an
+  accessibility tree), it declares the reason and up to 10 real-input steps up front (with optional
+  `deadline_s` for time-bound tasks). The call returns `pending` immediately so background work continues,
+  and while any request is pending the daemon refuses all real (`/dev/uinput`) input from every session
+  while background AT-SPI calls stay allowed. Steps are confined to the requested window: steps aimed at
+  another window, element IDs from another window's snapshot, and raw coordinates outside its rect are
+  refused.
+- **Interactive overlay prompt & shared `cosmic-text` + `tiny-skia` renderer:** the overlay now renders
+  status badges and the Allow/Deny prompt card with `cosmic-text` + `tiny-skia` (shared base for the
+  0.4 companion canvas), pulsing amber border + amber badge while asking, input region restricted to the
+  Allow and Deny buttons, draining progress bar for time-bound requests, solid orange border + countdown
+  badge during an approved lease, and `notify-send --wait -A allow=Allow -A deny=Deny` fallback without
+  layer-shell. Approved leases run server-side with automatic abort on pointer movement, focus change, or
+  panic stop, always restoring the user's focused window, pointer position, and visible workspace via a
+  drop guard, and record every request in `desktop_review`. Auto-mode hidden-workspace refusals now point
+  to `desktop_request_screen`.
 - **Background work badge:** work the user cannot see (background AT-SPI input, any call on a window on a
   hidden workspace, calls that read no screen) publishes a new `background` activity state. The overlay shows
   a small teal "AGENT WORKING IN BACKGROUND" pill in the top-right corner of each output instead of the

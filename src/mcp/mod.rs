@@ -1,4 +1,5 @@
 mod journal;
+pub mod screen_request;
 mod targets;
 pub mod tools;
 
@@ -915,8 +916,19 @@ pub struct InputState {
     last_pointer_pos: Option<(i32, i32)>,
 }
 
+#[cfg(test)]
+type FakeUinputHook = Box<dyn FnMut(&str) + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct FakeUinput {
+    pub log: Vec<String>,
+    pub on_action: Option<FakeUinputHook>,
+    pub cursor: Option<Arc<std::sync::Mutex<(i32, i32)>>>,
+}
+
 impl InputState {
-    async fn ensure_uinput(&mut self, daemon: &SharedDaemon) -> Result<&mut UinputDriver> {
+    async fn ensure_uinput_raw(&mut self, daemon: &SharedDaemon) -> Result<&mut UinputDriver> {
         let bounds = daemon.desktop_bounds_cached().await?;
         let needs_init = self
             .uinput
@@ -928,6 +940,197 @@ impl InputState {
             self.uinput = Some(driver);
         }
         Ok(self.uinput.as_mut().expect("uinput initialized above"))
+    }
+
+    #[cfg(test)]
+    fn try_fake_uinput(
+        daemon: &SharedDaemon,
+        entry: &str,
+        move_cursor: Option<(i32, i32)>,
+    ) -> bool {
+        let mut guard = daemon.fake_uinput.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fake) = guard.as_mut() else {
+            return false;
+        };
+        if let (Some(cur), Some(pos)) = (&fake.cursor, move_cursor) {
+            *cur.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+        }
+        fake.log.push(entry.to_string());
+        if let Some(cb) = fake.on_action.as_mut() {
+            cb(entry);
+        }
+        true
+    }
+
+    pub(super) async fn press(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(daemon, &format!("press:{button:?}:{x},{y}"), Some((x, y))) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .press(x, y, button)
+            .await
+    }
+
+    pub(super) async fn double_click(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(
+            daemon,
+            &format!("double_click:{button:?}:{x},{y}"),
+            Some((x, y)),
+        ) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .double_click(x, y, button)
+            .await
+    }
+
+    pub(super) async fn long_press(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        duration_ms: u64,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(
+            daemon,
+            &format!("long_press:{button:?}:{x},{y}:{duration_ms}"),
+            Some((x, y)),
+        ) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .long_press(x, y, button, duration_ms)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn drag(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        steps: u32,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(
+            daemon,
+            &format!("drag:{x1},{y1}->{x2},{y2}:{steps}"),
+            Some((x2, y2)),
+        ) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .drag(x1, y1, x2, y2, steps)
+            .await
+    }
+
+    pub(super) async fn scroll(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        pos: Option<(i32, i32)>,
+        dx: i32,
+        dy: i32,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(daemon, &format!("scroll:{pos:?}:{dx},{dy}"), pos) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .scroll(pos, dx, dy)
+            .await
+    }
+
+    pub(super) async fn type_ascii(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        text: &str,
+        delay_ms: u64,
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(daemon, &format!("type:{text}"), None) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon)
+            .await?
+            .type_ascii(text, delay_ms)
+            .await
+    }
+
+    pub(super) async fn hotkey(
+        &mut self,
+        daemon: &SharedDaemon,
+        in_lease: bool,
+        keys: &[String],
+    ) -> Result<()> {
+        if !in_lease {
+            daemon.check_no_pending_screen_request()?;
+        }
+        #[cfg(test)]
+        if Self::try_fake_uinput(daemon, &format!("hotkey:{}", keys.join("+")), None) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon).await?.hotkey(keys).await
+    }
+
+    /// Put the pointer back to `(x, y)` during lease restoration (bypasses pending-request block).
+    pub(super) async fn move_pointer_for_restore(
+        &mut self,
+        daemon: &SharedDaemon,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if Self::try_fake_uinput(daemon, &format!("restore_pointer:{x},{y}"), Some((x, y))) {
+            return Ok(());
+        }
+        self.ensure_uinput_raw(daemon).await?.move_to(x, y)
     }
 
     pub fn last_pointer_pos(&self) -> Option<(i32, i32)> {
@@ -956,6 +1159,10 @@ pub struct SharedDaemon {
     allowed_workspaces: std::sync::RwLock<Vec<String>>,
     /// `--vision-only`: snapshots carry only a screenshot and input takes only coordinates.
     vision_only: std::sync::atomic::AtomicBool,
+    /// Per-daemon screen-request coordinator (`desktop_request_screen`).
+    pub(crate) screen_requests: screen_request::ScreenRequestManager,
+    /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
+    lease_max_ms: AtomicU64,
     next_session_id: AtomicU64,
     /// Test seam: maps returned by successive fresh/snapshot walks (the last one repeats).
     #[cfg(test)]
@@ -966,6 +1173,9 @@ pub struct SharedDaemon {
     /// Test seam: deterministic in-memory AT-SPI Action / Selection / GrabFocus / EditableText mock.
     #[cfg(test)]
     fake_atspi: std::sync::Mutex<Option<FakeAtspi>>,
+    /// Test seam: deterministic in-memory uinput mock (avoids opening `/dev/uinput`).
+    #[cfg(test)]
+    fake_uinput: std::sync::Mutex<Option<FakeUinput>>,
 }
 
 #[cfg(test)]
@@ -1024,6 +1234,8 @@ impl SharedDaemon {
             read_only,
             allowed_workspaces: std::sync::RwLock::new(Vec::new()),
             vision_only: std::sync::atomic::AtomicBool::new(false),
+            screen_requests: screen_request::ScreenRequestManager::new(),
+            lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
             fake_walks: Default::default(),
@@ -1031,6 +1243,8 @@ impl SharedDaemon {
             fake_ocr_tsv: std::sync::Mutex::new(None),
             #[cfg(test)]
             fake_atspi: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fake_uinput: std::sync::Mutex::new(None),
         })
     }
 
@@ -1043,6 +1257,23 @@ impl SharedDaemon {
 
     pub fn vision_only(&self) -> bool {
         self.vision_only.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_lease_max_ms(&self, ms: u64) {
+        let clamped = ms.clamp(1, screen_request::HARD_LEASE_MAX_MS);
+        self.lease_max_ms.store(clamped, Ordering::Relaxed);
+    }
+
+    pub fn lease_max(&self) -> Duration {
+        Duration::from_millis(self.lease_max_ms.load(Ordering::Relaxed))
+    }
+
+    /// Refuse real (uinput) input while any screen request is waiting for the user to answer.
+    pub fn check_no_pending_screen_request(&self) -> Result<()> {
+        if self.screen_requests.has_pending(self) {
+            bail!("{}", screen_request::PENDING_REAL_INPUT_BLOCK);
+        }
+        Ok(())
     }
 
     pub fn set_allowed_workspaces(&self, workspaces: Vec<String>) {
@@ -1125,6 +1356,21 @@ impl SharedDaemon {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_fake_uinput(&self, fake: FakeUinput) {
+        *self.fake_uinput.lock().unwrap_or_else(|e| e.into_inner()) = Some(fake);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fake_uinput_log(&self) -> Vec<String> {
+        self.fake_uinput
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f.log.clone())
+            .unwrap_or_default()
+    }
+
     fn lock_guard(&self) -> Arc<SessionLockGuard> {
         Arc::clone(&*self.lock_guard.read().unwrap_or_else(|e| e.into_inner()))
     }
@@ -1150,8 +1396,9 @@ impl SharedDaemon {
         self.activity.set_spawn_overlay(spawn_overlay);
     }
 
-    /// Remove this process's activity state file (clean shutdown).
+    /// Remove this process's activity state file and approval socket (clean shutdown).
     pub fn shutdown(&self) {
+        self.screen_requests.shutdown(self.activity.dir());
         self.activity.shutdown();
     }
 
@@ -1541,6 +1788,18 @@ pub struct ClientSession {
     /// Held while a call that started as background input falls back to real input (auto
     /// mode): the overlay shows the controlling border, not the background badge.
     escalation: Option<activity::ActivityGuard>,
+    /// True only for the ephemeral session executing an approved `desktop_request_screen` lease.
+    in_screen_lease: bool,
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        if !self.in_screen_lease {
+            self.daemon
+                .screen_requests
+                .cancel_session_pending(&self.daemon, self.session_id);
+        }
+    }
 }
 
 impl ClientSession {
@@ -1569,6 +1828,34 @@ impl ClientSession {
             journal: journal::Journal::default(),
             past_titles: HashMap::new(),
             escalation: None,
+            in_screen_lease: false,
+        }
+    }
+
+    /// Build a short-lived session seeded from a requesting session to execute an approved lease.
+    pub(super) fn for_screen_lease(
+        daemon: Arc<SharedDaemon>,
+        seed: &screen_request::SessionSeed,
+    ) -> Self {
+        Self {
+            daemon,
+            session_id: seed.session_id,
+            client_name: seed.client_name.clone(),
+            elements: seed.elements.clone(),
+            ids: IdRegistry::default(),
+            window_key: Some(seed.window_id.clone()),
+            prev_view: None,
+            last_window_arg: Some(seed.window_id.clone()),
+            last_shot: seed.last_shot,
+            last_frame_hash: None,
+            recent_paste_settled: false,
+            recent_action_settled_ms: 0,
+            key_window: Some(seed.window_id.clone()),
+            shown_ids: seed.shown_ids.clone(),
+            journal: journal::Journal::default(),
+            past_titles: HashMap::new(),
+            escalation: None,
+            in_screen_lease: true,
         }
     }
 
@@ -1883,19 +2170,28 @@ impl ClientSession {
         };
 
         // Pre-flight mutating gates BEFORE publishing `Controlling` activity so blocked calls
-        // (`--read-only`, panic `STOP`, session lock, `--allow-workspace`) never flash the border orange.
+        // (`--read-only`, panic `STOP`, session lock, pending screen request, `--allow-workspace`)
+        // never flash the border orange.
         if is_mutating_tool(name) {
             self.daemon.require_writable(name).await?;
+            if !self.in_screen_lease && !is_background_call(name, args) {
+                self.daemon.check_no_pending_screen_request()?;
+            }
         }
 
         let allowed = self.daemon.allowed_workspaces();
         // Fetch open windows at most ONCE per tool call when needed for activity label,
-        // workspace guard, `desktop_list_windows`, `desktop_snapshot`, `desktop_ocr`, or `desktop_type`.
+        // workspace guard, `desktop_list_windows`, `desktop_snapshot`, `desktop_ocr`, `desktop_type`,
+        // or `desktop_request_screen`.
         let need_windows = self.daemon.activity.publishing()
             || !allowed.is_empty()
             || matches!(
                 name,
-                "desktop_list_windows" | "desktop_snapshot" | "desktop_ocr" | "desktop_type"
+                "desktop_list_windows"
+                    | "desktop_snapshot"
+                    | "desktop_ocr"
+                    | "desktop_type"
+                    | "desktop_request_screen"
             );
         let prefetched_windows = if need_windows {
             self.daemon.backend.list_windows().await.ok()
@@ -2078,6 +2374,9 @@ impl ClientSession {
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
             self.daemon.require_writable(name).await?;
+            if !self.in_screen_lease && !is_background_call(name, args) {
+                self.daemon.check_no_pending_screen_request()?;
+            }
             self.check_shown_id(args)?;
             if !self.daemon.allowed_workspaces().is_empty() {
                 self.daemon
@@ -2199,6 +2498,7 @@ impl ClientSession {
             outcome: Ok(String::new()),
             before,
             windows,
+            details: Vec::new(),
         }
     }
 
@@ -2219,6 +2519,15 @@ impl ClientSession {
 
     /// `desktop_review`: the journal since the last review, with each target's state now.
     async fn tool_review(&mut self, args: &Value) -> Result<Vec<Value>> {
+        for snap in self
+            .daemon
+            .screen_requests
+            .take_unreviewed_terminal(self.session_id)
+        {
+            let mut entry = journal::entry_from_screen_request(&snap);
+            entry.seq = self.journal.next_seq();
+            self.journal.push(entry);
+        }
         let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
         let (entries, skipped) = self.journal.take_for_review(all);
         let a11y = if cfg!(test) {
@@ -2405,6 +2714,10 @@ impl ClientSession {
             "desktop_review" => self.tool_review(args).await,
             "desktop_wait" => self.tool_wait(args).await,
             "desktop_cursor" => self.tool_cursor().await,
+            "desktop_request_screen" => {
+                self.tool_request_screen(args, prefetched_windows.as_deref())
+                    .await
+            }
             "desktop_focus" => {
                 let input = input.expect("input_lock acquired for desktop_focus");
                 self.tool_focus(args, prefetched_windows.as_deref(), input)
@@ -2673,7 +2986,7 @@ impl ClientSession {
         }
     }
 
-    fn resolve_target(
+    pub(super) fn resolve_target(
         &self,
         args: &Value,
         id_key: &str,
@@ -2763,6 +3076,9 @@ impl ClientSession {
     /// window is on a hidden workspace, where the input would land on the visible screen instead.
     /// Returns a note for the reply ("" when the window already had focus or is unknown).
     async fn focus_for_real_input(&mut self, why: Option<&str>) -> Result<String> {
+        if !self.in_screen_lease {
+            self.daemon.check_no_pending_screen_request()?;
+        }
         let Some(key) = self.window_key.clone().filter(|k| k != "all") else {
             return Ok(String::new());
         };
@@ -2786,7 +3102,7 @@ impl ClientSession {
             && !visible.contains(&win.workspace)
         {
             bail!(
-                "`{}` is on hidden workspace {}, where real input cannot reach it{because}. No input was sent. Act on another element, or have the user switch to that workspace",
+                "`{}` is on hidden workspace {}, where real input cannot reach it{because}. No input was sent. Call `desktop_request_screen` with the needed steps to ask the user for a brief screen lease, or act on another element",
                 win.class,
                 win.workspace
             );
@@ -2838,7 +3154,11 @@ impl ClientSession {
         use activity::Activity;
         if matches!(
             name,
-            "desktop_list_windows" | "desktop_cursor" | "desktop_review" | "desktop_wait"
+            "desktop_list_windows"
+                | "desktop_cursor"
+                | "desktop_review"
+                | "desktop_wait"
+                | "desktop_request_screen"
         ) || (is_mutating_tool(name) && is_background_call(name, args))
         {
             return Activity::Background;
@@ -2906,6 +3226,149 @@ impl ClientSession {
         )
     }
 
+    /// `desktop_request_screen`: create, poll, wait for, or cancel a screen-access lease.
+    async fn tool_request_screen(
+        &mut self,
+        args: &Value,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
+        let wait_ms = match args.get("wait_ms") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| anyhow!("`wait_ms` must be a non-negative integer"))?
+                .min(screen_request::MAX_WAIT_MS),
+        };
+
+        // Poll / wait / cancel mode for an earlier request.
+        if let Some(req_id) = args
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let cancel = args.get("cancel").and_then(Value::as_bool).unwrap_or(false);
+            let snap = if cancel {
+                self.daemon
+                    .screen_requests
+                    .cancel_request(&self.daemon, self.session_id, req_id)?
+            } else {
+                self.daemon
+                    .screen_requests
+                    .poll_or_wait(&self.daemon, self.session_id, req_id, wait_ms)
+                    .await?
+            };
+            let text = serde_json::to_string(&snap.to_json_value())?;
+            return Ok(vec![json!({ "type": "text", "text": text })]);
+        }
+
+        // Create a new request: enforce writable guards first.
+        self.daemon
+            .require_writable("desktop_request_screen")
+            .await?;
+
+        let window_spec = args
+            .get("window_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow!("Missing required string `window_id` (or pass `request_id` to poll/cancel)")
+            })?;
+        let raw_reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `reason`"))?;
+        let reason = screen_request::sanitize_reason(raw_reason);
+        if reason.is_empty() {
+            bail!("`reason` must not be empty");
+        }
+        let steps_val = args
+            .get("steps")
+            .ok_or_else(|| anyhow!("Missing required array `steps`"))?;
+
+        let deadline = match args.get("deadline_s") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let secs = v
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("`deadline_s` must be a positive number"))?;
+                if !secs.is_finite() || secs <= 0.0 || secs > 3600.0 {
+                    bail!("`deadline_s` must be between 0 and 3600 seconds");
+                }
+                Some(Duration::from_secs_f64(secs))
+            }
+        };
+
+        let owned;
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => {
+                owned = self.daemon.backend.list_windows().await?;
+                &owned
+            }
+        };
+        let matched = windows_matching(windows, window_spec);
+        let win = matched
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("No mapped window matched `{window_spec}`"))?
+            .clone();
+
+        // Enforce `--allow-workspace` on the requested window.
+        let allowed = self.daemon.allowed_workspaces();
+        if !allowed.is_empty() && !allowed.contains(&win.workspace) {
+            bail!(
+                "Input blocked: window `{}` is on workspace {} (allowed: {})",
+                win.class,
+                win.workspace,
+                allowed_list(&allowed)
+            );
+        }
+
+        // The window must be on a hidden workspace; if it's already visible, just act directly.
+        if let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
+            && visible.contains(&win.workspace)
+        {
+            bail!(
+                "Window `{}` is already on visible workspace {}; act directly instead of calling desktop_request_screen",
+                win.class,
+                win.workspace
+            );
+        }
+
+        let steps = screen_request::validate_steps(steps_val, &win, windows, self)?;
+        let seed = screen_request::SessionSeed {
+            session_id: self.session_id,
+            client_name: self.client_name.clone(),
+            elements: if self.window_key.as_deref() == Some(win.id.as_str()) {
+                self.elements.clone()
+            } else {
+                ElementMap::default()
+            },
+            shown_ids: self.shown_ids.clone(),
+            last_shot: self.last_shot,
+            window_id: win.id.clone(),
+            window_class: win.class.clone(),
+            window_title: win.title.clone(),
+            window_workspace: win.workspace.clone(),
+            window_pid: win.pid,
+        };
+
+        let created =
+            self.daemon
+                .screen_requests
+                .create_request(&self.daemon, seed, reason, steps, deadline);
+        let snap = if wait_ms > 0 {
+            self.daemon
+                .screen_requests
+                .poll_or_wait(&self.daemon, self.session_id, &created.request_id, wait_ms)
+                .await?
+        } else {
+            created
+        };
+        let text = serde_json::to_string(&snap.to_json_value())?;
+        Ok(vec![json!({ "type": "text", "text": text })])
+    }
+
     async fn tool_focus(
         &mut self,
         args: &Value,
@@ -2946,9 +3409,7 @@ impl ClientSession {
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             input
-                .ensure_uinput(&self.daemon)
-                .await?
-                .press(x, y, MouseButton::Left)
+                .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
                 .await?;
             input.record_pointer(&self.daemon, x, y);
             self.remember_focus_after_click().await;
@@ -3890,9 +4351,7 @@ impl ClientSession {
             }
 
             input
-                .ensure_uinput(&self.daemon)
-                .await?
-                .press(x, y, button)
+                .press(&self.daemon, self.in_screen_lease, x, y, button)
                 .await?;
             input.record_pointer(&self.daemon, x, y);
             self.remember_focus_after_click().await;
@@ -3905,9 +4364,7 @@ impl ClientSession {
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .press(x, y, button)
+            .press(&self.daemon, self.in_screen_lease, x, y, button)
             .await?;
         input.record_pointer(&self.daemon, x, y);
         self.remember_focus_after_click().await;
@@ -3948,9 +4405,7 @@ impl ClientSession {
                 let keys = combo_key_plan(&popup.names, &current, popup.target);
                 for key in &keys {
                     input
-                        .ensure_uinput(&self.daemon)
-                        .await?
-                        .hotkey(&[(*key).to_string()])
+                        .hotkey(&self.daemon, self.in_screen_lease, &[(*key).to_string()])
                         .await?;
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
@@ -3988,9 +4443,7 @@ impl ClientSession {
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .double_click(x, y, button)
+            .double_click(&self.daemon, self.in_screen_lease, x, y, button)
             .await?;
         input.record_pointer(&self.daemon, x, y);
         Ok(vec![json!({
@@ -4017,9 +4470,14 @@ impl ClientSession {
             .unwrap_or(600)
             .clamp(50, 10_000);
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .long_press(x, y, button, duration_ms)
+            .long_press(
+                &self.daemon,
+                self.in_screen_lease,
+                x,
+                y,
+                button,
+                duration_ms,
+            )
             .await?;
         input.record_pointer(&self.daemon, x, y);
         Ok(vec![json!({
@@ -4053,9 +4511,7 @@ impl ClientSession {
             .unwrap_or(15)
             .clamp(1, 200) as u32;
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .drag(x1, y1, x2, y2, steps)
+            .drag(&self.daemon, self.in_screen_lease, x1, y1, x2, y2, steps)
             .await?;
         input.record_pointer(&self.daemon, x2, y2);
         Ok(vec![json!({
@@ -4102,9 +4558,7 @@ impl ClientSession {
                 })
             });
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .scroll(pos, dx, dy)
+            .scroll(&self.daemon, self.in_screen_lease, pos, dx, dy)
             .await?;
         if let Some((x, y)) = pos {
             input.record_pointer(&self.daemon, x, y);
@@ -4264,9 +4718,11 @@ impl ClientSession {
                                     let _ = self.daemon.try_grab_focus(&el.bus, &el.path).await;
                                 }
                                 input
-                                    .ensure_uinput(&self.daemon)
-                                    .await?
-                                    .hotkey(&["enter".to_string()])
+                                    .hotkey(
+                                        &self.daemon,
+                                        self.in_screen_lease,
+                                        &["enter".to_string()],
+                                    )
                                     .await?;
                                 let how = if focused.is_empty() {
                                     String::new()
@@ -4308,9 +4764,7 @@ impl ClientSession {
                 let (x, y) = el.rect.center();
                 self.daemon.check_point_workspace(x, y, prefetched).await?;
                 input
-                    .ensure_uinput(&self.daemon)
-                    .await?
-                    .press(x, y, MouseButton::Left)
+                    .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
                     .await?;
                 input.record_pointer(&self.daemon, x, y);
                 self.remember_focus_after_click().await;
@@ -4320,9 +4774,11 @@ impl ClientSession {
         }
         if replace {
             input
-                .ensure_uinput(&self.daemon)
-                .await?
-                .hotkey(&["ctrl".to_string(), "a".to_string()])
+                .hotkey(
+                    &self.daemon,
+                    self.in_screen_lease,
+                    &["ctrl".to_string(), "a".to_string()],
+                )
                 .await?;
         }
 
@@ -4350,10 +4806,9 @@ impl ClientSession {
             };
             clipboard::copy_text(text).await?;
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let paste_res = match input.ensure_uinput(&self.daemon).await {
-                Ok(drv) => drv.hotkey(&keys).await,
-                Err(err) => Err(err),
-            };
+            let paste_res = input
+                .hotkey(&self.daemon, self.in_screen_lease, &keys)
+                .await;
             if let Some(prev) = previous {
                 if paste_res.is_ok() {
                     // Give the target app time to read the selection before we replace it.
@@ -4371,9 +4826,7 @@ impl ClientSession {
             })]
         } else {
             input
-                .ensure_uinput(&self.daemon)
-                .await?
-                .type_ascii(text, 2)
+                .type_ascii(&self.daemon, self.in_screen_lease, text, 2)
                 .await?;
             vec![json!({
                 "type": "text",
@@ -4382,9 +4835,7 @@ impl ClientSession {
         };
         if submit {
             input
-                .ensure_uinput(&self.daemon)
-                .await?
-                .hotkey(&["enter".to_string()])
+                .hotkey(&self.daemon, self.in_screen_lease, &["enter".to_string()])
                 .await?;
             content.push(json!({ "type": "text", "text": "Pressed Return (submit)" }));
         }
@@ -4427,9 +4878,7 @@ impl ClientSession {
         self.check_key_focus().await?;
 
         input
-            .ensure_uinput(&self.daemon)
-            .await?
-            .hotkey(&keys)
+            .hotkey(&self.daemon, self.in_screen_lease, &keys)
             .await?;
         Ok(vec![json!({
             "type": "text",
@@ -4541,6 +4990,11 @@ impl McpServer {
     /// `--vision-only`: screenshots and coordinates only (no accessibility tree).
     pub fn set_vision_only(&mut self, on: bool) {
         self.daemon.set_vision_only(on);
+    }
+
+    /// Maximum duration in ms for an approved `desktop_request_screen` lease (clamped 1..=30000).
+    pub fn set_lease_max_ms(&mut self, ms: u64) {
+        self.daemon.set_lease_max_ms(ms);
     }
 
     /// Override the session lock guard (used by unit tests to inject a fake lock probe).
@@ -5119,7 +5573,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
 
         let wins = srv
             .handle_request(json!({
@@ -7621,7 +8075,9 @@ mod tests {
         assert_eq!(r["isError"], true);
         let t = text_of(&r);
         assert!(
-            t.contains("hidden workspace 9") && t.contains("No input was sent"),
+            t.contains("hidden workspace 9")
+                && t.contains("No input was sent")
+                && t.contains("desktop_request_screen"),
             "{t}"
         );
         // A named action is never replaced by a click.

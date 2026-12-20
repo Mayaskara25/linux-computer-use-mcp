@@ -62,6 +62,8 @@ pub(super) struct Entry {
     pub before: Option<ElemBrief>,
     /// Windows just before the action (`None` when they could not be listed).
     pub windows: Option<Vec<Win>>,
+    /// Optional extra per-step lines (used by `desktop_request_screen` leases).
+    pub details: Vec<String>,
 }
 
 /// The session window's elements before the first action of a review period, so a review can
@@ -344,6 +346,62 @@ pub(super) fn appeared_line(
     ))
 }
 
+/// Build a journal entry describing a finished `desktop_request_screen` request.
+pub(super) fn entry_from_screen_request(
+    snap: &super::screen_request::ScreenRequestSnapshot,
+) -> Entry {
+    use super::screen_request::RequestStatus;
+
+    let ask = format!(
+        "screen request {} on {}: {:?}",
+        snap.request_id,
+        snap.window_label,
+        short(&snap.reason, 80)
+    );
+    let lease_part = snap
+        .lease_ms
+        .map_or_else(String::new, |ms| format!(" ({ms} ms lease)"));
+    let outcome = match snap.status {
+        RequestStatus::Done => Ok(format!("done{lease_part} — {}", snap.note)),
+        RequestStatus::Cancelled => Ok(format!("cancelled — {}", snap.note)),
+        RequestStatus::Denied => Err(format!("denied — {}", snap.note)),
+        RequestStatus::Expired => Err(format!("expired — {}", snap.note)),
+        RequestStatus::Aborted => Err(format!("aborted{lease_part} — {}", snap.note)),
+        other => Ok(format!("{} — {}", other.as_str(), snap.note)),
+    };
+    let details = snap
+        .results
+        .iter()
+        .map(|r| {
+            if r.ok {
+                format!(
+                    "step {} ({}): {}",
+                    r.step,
+                    r.tool,
+                    short(r.output.as_deref().unwrap_or("ok"), 100)
+                )
+            } else {
+                format!(
+                    "step {} ({}): FAILED: {}",
+                    r.step,
+                    r.tool,
+                    short(r.error.as_deref().unwrap_or("error"), 120)
+                )
+            }
+        })
+        .collect();
+    Entry {
+        seq: 0,
+        tool: "desktop_request_screen".to_string(),
+        ask,
+        target: None,
+        outcome,
+        before: None,
+        windows: None,
+        details,
+    }
+}
+
 /// Render a review. `now_states[i]` is entry i's target state now (`None` = gone or no target);
 /// `current` is the window list now.
 pub(super) fn render(
@@ -409,6 +467,9 @@ pub(super) fn render(
                 let _ = writeln!(out, "   after it: {}", changes.join("; "));
             }
         }
+        for detail in &e.details {
+            let _ = writeln!(out, "   {detail}");
+        }
     }
     if let Some(a) = appeared {
         let _ = writeln!(out, "{a}");
@@ -467,6 +528,7 @@ mod tests {
                 outcome: Ok("Inserted 11 chars".into()),
                 before: Some(brief("Full name", None)),
                 windows: Some(vec![ff.clone(), kitty.clone()]),
+                details: Vec::new(),
             },
             Entry {
                 seq: 2,
@@ -480,6 +542,7 @@ mod tests {
                 outcome: Ok("Activated `Bookmark this page`".into()),
                 before: Some(brief("Bookmark this page", None)),
                 windows: Some(vec![ff.clone(), kitty.clone()]),
+                details: Vec::new(),
             },
             Entry {
                 seq: 3,
@@ -493,6 +556,7 @@ mod tests {
                     kitty.clone(),
                     win("0x3", "firefox", "Edit bookmark", false),
                 ]),
+                details: Vec::new(),
             },
             Entry {
                 seq: 4,
@@ -506,6 +570,7 @@ mod tests {
                 outcome: Err("pointer:false refused: password".into()),
                 before: None,
                 windows: None,
+                details: Vec::new(),
             },
         ];
         let now = vec![
@@ -552,6 +617,7 @@ mod tests {
                 outcome: Ok(String::new()),
                 before: None,
                 windows: None,
+                details: Vec::new(),
             });
         }
         assert!(j.take_hint());

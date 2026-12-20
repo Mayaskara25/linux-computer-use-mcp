@@ -177,6 +177,11 @@ enum Commands {
         /// without a usable tree, or to compare against classic screenshot agents.
         #[arg(long)]
         vision_only: bool,
+
+        /// Maximum duration in ms for an approved `desktop_request_screen` lease (default 10000,
+        /// hard max 30000).
+        #[arg(long, default_value_t = 10_000, value_name = "MS")]
+        lease_max_ms: u64,
     },
 
     /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
@@ -473,8 +478,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             no_overlay,
             allow_workspace,
             vision_only,
+            lease_max_ms,
         } => {
+            if lease_max_ms == 0
+                || lease_max_ms > linux_desktop_mcp::mcp::screen_request::HARD_LEASE_MAX_MS
+            {
+                bail!(
+                    "--lease-max-ms must be between 1 and {}",
+                    linux_desktop_mcp::mcp::screen_request::HARD_LEASE_MAX_MS
+                );
+            }
             let mut server = McpServer::new(read_only)?;
+            server.set_lease_max_ms(lease_max_ms);
             let (ws_explicit, raw_allowed) = if !allow_workspace.is_empty() {
                 (true, allow_workspace)
             } else if let Ok(env_val) = std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES") {
