@@ -57,7 +57,7 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
 
 ### Response `[0.3]`
 Fields that depend on the machine are `"*"` here (it matches anything, see §7). Typical values: `backend` `"hyprland"`,
-`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` `true`, `version` `"0.3.1"`.
+`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` `true`, `version` `"0.3.2"`.
 ```json response
 {
   "jsonrpc": "2.0",

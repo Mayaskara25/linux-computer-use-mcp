@@ -112,6 +112,9 @@ them and are enforced in this binary, never left to clients such as `saathi`:
   hidden workspaces, Qt popup menus, popups rehomed from the user's workspace; live round 4 + a second machine.
 - **0.3.1** (2026-12-19): auto input mode by default (background first, then focus + real input on a visible
   workspace), Firefox crash on `GetActions` avoided, guessed element IDs and keys after a focus change refused.
+- **0.3.2** (2026-12-20): `desktop_review` (a text journal of the session's input actions and their effects),
+  background dropdowns (`<select>`, GTK4), off-screen page and list rows reached by name with `target.near`,
+  GTK3/GTK4/Qt5 benchmark apps (hidden-workspace layout gaps handled), all 130 AT-SPI roles, `--vision-only`.
 - **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
   "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 

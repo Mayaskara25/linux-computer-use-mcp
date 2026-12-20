@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
 ### Added
 - **Dropdowns in the background:** `desktop_type` into a non-editable dropdown (`<select>`) selects the option
   with that name (exact, else the only one containing it) through the list's AT-SPI `Selection`, verified;
