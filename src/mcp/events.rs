@@ -163,21 +163,39 @@ struct SessionSub {
 #[derive(Default)]
 struct BrokerInner {
     sessions: HashMap<u64, SessionSub>,
+    /// Internal activity listeners (used by `settle: "auto"` to share the single compositor
+    /// window-event stream without opening duplicate Hyprland/Sway sockets).
+    window_activity: HashMap<u64, mpsc::Sender<()>>,
+    next_activity_id: u64,
     window_watcher: Option<(u64, AbortHandle)>,
     watcher_gen: u64,
 }
 
 impl BrokerInner {
     fn has_window_subscribers(&self) -> bool {
-        self.sessions
-            .values()
-            .any(|s| s.topics.contains(TOPIC_WINDOW))
+        !self.window_activity.is_empty()
+            || self
+                .sessions
+                .values()
+                .any(|s| s.topics.contains(TOPIC_WINDOW))
     }
 
     fn stop_window_watcher(&mut self) {
         if let Some((_, abort)) = self.window_watcher.take() {
             abort.abort();
         }
+    }
+}
+
+/// RAII guard unregistering a `settle: "auto"` window-activity listener on drop.
+pub struct WindowActivityGuard {
+    daemon: Arc<SharedDaemon>,
+    id: u64,
+}
+
+impl Drop for WindowActivityGuard {
+    fn drop(&mut self) {
+        self.daemon.events.remove_window_activity_listener(self.id);
     }
 }
 
@@ -295,19 +313,63 @@ impl EventBroker {
         active
     }
 
-    /// Publish a compositor window event to every session subscribed to `"window"`.
+    /// Attach a transient window-activity listener (`settle: "auto"`), reusing the single
+    /// daemon-wide compositor window-event stream. Returns `None` when the backend does not
+    /// support window events. Dropping the guard detaches it and stops the watcher if idle.
+    pub fn add_window_activity_listener(
+        &self,
+        daemon: &Arc<SharedDaemon>,
+        tx: mpsc::Sender<()>,
+    ) -> Option<WindowActivityGuard> {
+        if !daemon.backend.supports_window_events() {
+            return None;
+        }
+        let (id, need_watcher) = {
+            let mut st = self.lock();
+            st.next_activity_id = st.next_activity_id.wrapping_add(1);
+            let id = st.next_activity_id;
+            st.window_activity.insert(id, tx);
+            let need = st.window_watcher.is_none();
+            (id, need)
+        };
+        if need_watcher {
+            self.ensure_window_watcher(daemon);
+        }
+        Some(WindowActivityGuard {
+            daemon: Arc::clone(daemon),
+            id,
+        })
+    }
+
+    fn remove_window_activity_listener(&self, id: u64) {
+        let mut st = self.lock();
+        st.window_activity.remove(&id);
+        if !st.has_window_subscribers() {
+            st.stop_window_watcher();
+        }
+    }
+
+    /// Publish a compositor window event to every session subscribed to `"window"` and wake any
+    /// active `settle: "auto"` watches.
     pub fn publish_window_event(&self, ev: &WindowEvent) {
         let notif = window_notification(ev);
-        let targets: Vec<Arc<SessionEventChannel>> = {
-            let st = self.lock();
-            st.sessions
+        let (targets, activity_txs): (Vec<Arc<SessionEventChannel>>, Vec<mpsc::Sender<()>>) = {
+            let mut st = self.lock();
+            let targets = st
+                .sessions
                 .values()
                 .filter(|s| s.topics.contains(TOPIC_WINDOW))
                 .map(|s| Arc::clone(&s.channel))
-                .collect()
+                .collect();
+            st.window_activity.retain(|_, tx| !tx.is_closed());
+            let activity_txs = st.window_activity.values().cloned().collect();
+            (targets, activity_txs)
         };
         for ch in targets {
             ch.push(notif.clone());
+        }
+        for tx in activity_txs {
+            let _ = tx.try_send(());
         }
     }
 
@@ -330,6 +392,7 @@ impl EventBroker {
     pub fn shutdown(&self) {
         let mut st = self.lock();
         st.stop_window_watcher();
+        st.window_activity.clear();
         for sub in st.sessions.values() {
             sub.channel.close();
         }
@@ -870,6 +933,41 @@ mod tests {
         serve.abort();
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn window_activity_listener_shares_and_tears_down_window_watcher() {
+        let (backend, win_tx) = MockEventBackend::new(true);
+        let state_dir =
+            std::env::temp_dir().join(format!("ldm-ev-act-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, state_dir.clone());
+        assert!(!daemon.events.has_window_watcher());
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let guard = daemon
+            .events
+            .add_window_activity_listener(&daemon, tx)
+            .expect("mock backend supports window events");
+        assert!(daemon.events.has_window_watcher());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let _ = win_tx.send(WindowEvent {
+            kind: WindowEventKind::Focused,
+            window_id: "0x1".into(),
+            class: "app".into(),
+            title: "t".into(),
+            workspace: "9".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("activity listener did not receive window event")
+            .expect("channel closed");
+
+        drop(guard);
+        assert!(!daemon.events.has_window_watcher());
+        daemon.shutdown();
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -10,8 +10,12 @@ fn observed(mut props: Value) -> Value {
         json!({ "type": "string", "enum": ["none", "diff", "full"], "description": "Observe after acting (default diff)." }),
     );
     obj.insert(
+        "settle".into(),
+        json!({ "type": "string", "enum": ["fixed", "auto"] }),
+    );
+    obj.insert(
         "settle_ms".into(),
-        json!({ "type": "integer", "description": "Wait ms before observing (default 150)." }),
+        json!({ "type": "integer", "description": "Wait/cap ms before observing (150; auto 1000)." }),
     );
     props
 }
@@ -368,8 +372,8 @@ mod tests {
     const BYTES_BEFORE: usize = 6924;
 
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
-    /// `desktop_review` (0.3.2), and `desktop_request_screen` (0.4 WP1).
-    const BYTES_BUDGET: usize = 13530;
+    /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), and `settle` (0.4 WP3).
+    const BYTES_BUDGET: usize = 14120;
 
     #[test]
     fn tool_list_is_small_and_complete() {

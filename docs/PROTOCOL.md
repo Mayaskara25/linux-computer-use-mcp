@@ -57,7 +57,7 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
 
 ### Response `[0.3]`
 Fields that depend on the machine are `"*"` here (it matches anything, see §7). Typical values: `backend` `"hyprland"`,
-`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` `true`, `version` `"0.3.2"`.
+`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` / `eventSettle` `true`, `version` `"0.3.2"`.
 ```json response
 {
   "jsonrpc": "2.0",
@@ -76,7 +76,7 @@ Fields that depend on the machine are `"*"` here (it matches anything, see §7).
         "cursorQuery": "*",
         "overlayCanvas": false,
         "events": true,
-        "eventSettle": false,
+        "eventSettle": "*",
         "launch": false
       }
     },
@@ -168,7 +168,7 @@ Before the agent has moved the pointer, `last_agent_x` / `last_agent_y` are `nul
 ### 4.2 Input & Action Tools
 Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"diff"`) and `"settle_ms": 0..5000` (default `150`).
 
-**`"settle": "fixed" | "auto"` `[0.4]`** (the observation settle; background actions already settle on events in 0.3, see §4) (default `"fixed"`, so existing clients see no change): with `"auto"`, the daemon waits after the action until no AT-SPI change events (`children-changed`, `state-changed`, `text-changed`, `bounds-changed`) and no window events have arrived for 50 ms, up to `settle_ms` (default `1000` in auto mode), then observes. The result includes `"settled_ms"`. Where events aren't available (`eventSettle: false`) `"auto"` behaves as `"fixed"`.
+**`"settle": "fixed" | "auto"` `[0.4]`** (the observation settle; background actions already settle on events in 0.3, see §4) (default `"fixed"`, so existing clients see no change): with `"auto"`, the daemon waits after the action until no AT-SPI change events (`children-changed`, `state-changed`, `text-changed`, `bounds-changed`) and no window events have arrived for 50 ms, up to `settle_ms` (default `1000` in auto mode), then observes. The result includes `settled_ms=<N>`. Where events aren't available (`eventSettle: false`) `"auto"` behaves as `"fixed"`.
 
 | Tool | Key Arguments | Status |
 |---|---|---|

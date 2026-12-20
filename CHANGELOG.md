@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Event-driven observation settling (`settle: "auto"`, `capabilities.desktop.eventSettle`):** all
+  mutating tools and `desktop_batch` now accept `settle: "fixed" | "auto"` (default `"fixed"` for
+  backwards compatibility). With `settle: "auto"`, the daemon watches AT-SPI change events
+  (`ChildrenChanged`, `StateChanged`, `TextChanged`, `BoundsChanged`, `PropertyChange`, `Window:*`)
+  and the shared compositor window-event stream from before the action: once an event arrives it
+  returns after 50 ms quiet (capped at `settle_ms`, default 1000 ms), and if no event arrives it
+  waits at least the fixed default (150 ms, capped by `settle_ms`). Background `pointer:false` steps
+  keep their 0.3 `EventWatch` settle and observe immediately with no extra sleep. Reports
+  `settled_ms=<N>` and falls back to fixed settling when `eventSettle` is `false`.
 - **Events framework (`desktop/subscribe`, `desktop/unsubscribe`, `capabilities.desktop.events: true`):**
   per-session opt-in event subscriptions interleaved with JSON-RPC responses on the same socket or stdio
   connection as `notifications/desktop/event`. Supports the `window` topic (`window.opened`,
