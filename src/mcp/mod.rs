@@ -3554,6 +3554,37 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Poll a radio button for up to 1.5 s after a background press: true once it is checked.
+    async fn radio_became_checked(&self, bus: &str, path: &str) -> bool {
+        let Ok(a11y) = self.daemon.ensure_a11y().await else {
+            return true;
+        };
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            match a11y.element_brief(bus, path).await {
+                Some(b) if b.checked => return true,
+                Some(_) => {}
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether `desktop_type`'s target is a browser address bar (Firefox: combo box "Search with
+    /// Google or enter address").
+    fn targets_address_bar(&self, args: &Value) -> bool {
+        let is_bar = |role: &str, name: &str| {
+            role == "combo box" && name.to_lowercase().contains("enter address")
+        };
+        if let Some(id) = args.get("element_id").and_then(Value::as_str) {
+            return self
+                .elements
+                .get(id)
+                .is_some_and(|e| is_bar(&e.role, &e.name));
+        }
+        false
+    }
+
     /// Screen centre of `el` now: re-walk the session window (shown by a lease) and find the same
     /// accessible object. Retries briefly while the page lays out after being shown.
     async fn live_center(&self, el: &crate::a11y::element_map::UiElement) -> Option<(i32, i32)> {
@@ -5707,6 +5738,20 @@ impl ClientSession {
                 "element has no AT-SPI identity".to_string()
             } else {
                 let allow_sel = is_selectable_item_role(&el.role);
+                // A radio button a background click should select: note whether it already is,
+                // to check afterwards that the click took (YouTube's Visibility radios ignore it).
+                let watch_radio = el.role == "radio button" && explicit_action.is_none();
+                let was_checked = if watch_radio {
+                    match self.daemon.ensure_a11y().await {
+                        Ok(a11y) => a11y
+                            .element_brief(&el.bus, &el.path)
+                            .await
+                            .map(|b| b.checked),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
                 let pkey = self.profile_key_from_windows(prefetched);
                 let prefer_parent = pkey
                     .as_deref()
@@ -5736,10 +5781,20 @@ impl ClientSession {
                                     .record_relative_action(k, RelativeActionHint::Child);
                             }
                         }
-                        return Ok(vec![json!({
-                            "type": "text",
-                            "text": format!("Activated `{}` via AT-SPI action `{act}` ({tag})", el.name)
-                        })]);
+                        let took = match was_checked {
+                            Some(false) => self.radio_became_checked(&el.bus, &el.path).await,
+                            _ => true,
+                        };
+                        if took {
+                            return Ok(vec![json!({
+                                "type": "text",
+                                "text": format!("Activated `{}` via AT-SPI action `{act}` ({tag})", el.name)
+                            })]);
+                        }
+                        format!(
+                            "the page ignored the background `{act}` on radio button `{}`: it is still not selected after 1.5 s (no other input was sent); it needs a real click. On a hidden workspace, ask with desktop_request_screen and one step desktop_press on it",
+                            el.name
+                        )
                     }
                     Ok(Some(PressViaAtspi::Selection)) => {
                         return Ok(vec![json!({
@@ -6181,6 +6236,12 @@ impl ClientSession {
             Some(Value::Bool(b)) => *b,
             Some(_) => bail!("`submit` must be a boolean"),
         };
+        // An address typed into a browser's address bar to open replaces what is there:
+        // inserted at the caret it was appended to the current URL ("…/page.htmlhttps://…").
+        let replace = replace
+            || (submit
+                && args.get("replace").is_none_or(Value::is_null)
+                && self.targets_address_bar(args));
         let el_id = args.get("element_id").and_then(Value::as_str);
         if mode == InputMode::Background && el_id.is_none() {
             bail!("pointer:false requires `element_id` or `target`");
@@ -6198,6 +6259,13 @@ impl ClientSession {
             } else if el.bus.is_empty() {
                 Err("element has no AT-SPI identity".to_string())
             } else {
+                // Firefox lists address-bar suggestions (what Enter opens) only for input into a
+                // focused bar: focus it inside its window first (no real input; works hidden).
+                // Firefox lists address-bar suggestions only for a bar focused inside its window:
+                // try that (no real input). A hidden, inactive window may refuse it.
+                if submit && replace && self.targets_address_bar(args) {
+                    let _ = self.daemon.try_grab_focus(&el.bus, &el.path).await;
+                }
                 self.daemon
                     .try_write_text(&el.bus, &el.path, text, replace)
                     .await
@@ -6267,7 +6335,18 @@ impl ClientSession {
                         let url_bar = el.role == "combo box"
                             && el.name.to_lowercase().contains("enter address");
                         let pressed = if url_bar {
-                            a11y.activate_url_suggestion(&el.bus, &el.path).await
+                            match a11y.activate_url_suggestion(&el.bus, &el.path, text).await {
+                                // Firefox builds its suggestion list on first use and can drop
+                                // that first query: write the address again and look once more.
+                                Err(_) => {
+                                    let _ = self
+                                        .daemon
+                                        .try_write_text(&el.bus, &el.path, text, true)
+                                        .await;
+                                    a11y.activate_url_suggestion(&el.bus, &el.path, text).await
+                                }
+                                ok => ok,
+                            }
                         } else {
                             a11y.press_submit_near(&el.bus, &el.path).await
                         };
@@ -6276,12 +6355,22 @@ impl ClientSession {
                                 let _ =
                                     write!(msg, "; submitted by pressing the `{button}` button");
                             }
+                            Err(why) if mode == InputMode::Background && url_bar => bail!(
+                                "{msg}, but nothing was opened: {why}. A hidden Firefox lists address suggestions only when its address bar already had focus (a new window or an error page). The address is in the bar: open it with desktop_request_screen and one step {{\"tool\":\"desktop_hotkey\",\"args\":{{\"keys\":[\"Return\"]}}}}"
+                            ),
                             Err(why) if mode == InputMode::Background => bail!(
                                 "{msg}, but submit failed: {why} (pointer:false cannot press Enter); press the form's button by name"
                             ),
                             Err(why) => {
+                                let reason = if url_bar {
+                                    format!(
+                                        "{why}; the address is in the bar: a screen request with one step {{\"tool\":\"desktop_hotkey\",\"args\":{{\"keys\":[\"Return\"]}}}} opens it"
+                                    )
+                                } else {
+                                    format!("no submit button: {why}")
+                                };
                                 let focused = self
-                                    .focus_for_real_input(Some(&format!("no submit button: {why}")))
+                                    .focus_for_real_input(Some(&reason))
                                     .await
                                     .map_err(|e| anyhow!("{msg}, but submit failed: {e:#}"))?;
                                 if !el.bus.is_empty() {
@@ -8290,6 +8379,26 @@ mod tests {
             McpServer::with_state_dir(Box::new(DummyBackend), false, temp_state_dir("targets"));
         srv.daemon.set_fake_walks(maps);
         srv
+    }
+
+    #[tokio::test]
+    async fn name_target_prefers_the_on_screen_enabled_match() {
+        // YouTube's upload dialog keeps a hidden "Next" before the live one.
+        let mut hidden = mk("push button", "Next", "/hidden");
+        hidden.offscreen = true;
+        let live = mk("push button", "Next", "/live");
+        let mut disabled = mk("push button", "Next", "/off");
+        disabled.enabled = false;
+        let mut srv = fake_server(vec![ElementMap::from_elements(vec![
+            hidden, disabled, live,
+        ])]);
+        let (id, note) = srv
+            .session
+            .resolve_name_target(&json!({"name": "Next", "role": "btn"}))
+            .await
+            .unwrap();
+        assert_eq!(srv.session.elements.get(&id).unwrap().path, "/live");
+        assert!(note.contains("only one on screen and enabled"), "{note}");
     }
 
     #[tokio::test]

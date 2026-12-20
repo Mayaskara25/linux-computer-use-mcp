@@ -497,9 +497,28 @@ impl ClientSession {
                     {
                         bail!(msg);
                     }
+                    // Pages keep hidden twins of a control (YouTube's upload dialog has a second
+                    // "Next" that does nothing): try the on-screen, enabled matches first. The
+                    // order is otherwise kept, so `nth` counts the usable ones first.
+                    let usable = |e: &UiElement| {
+                        e.enabled && !e.offscreen && e.rect.width > 1 && e.rect.height > 1
+                    };
+                    let n_usable = hits.iter().filter(|e| usable(e)).count();
+                    if hits.len() > 1 && !near_used && n_usable > 0 && n_usable < hits.len() {
+                        let (mut first, rest): (Vec<_>, Vec<_>) =
+                            hits.into_iter().partition(|e| usable(e));
+                        first.extend(rest);
+                        hits = first;
+                    }
                     if let Some(el) = hits.get(want) {
                         let note = if near_used {
                             format!("target {}: closest of {} matches", t.describe(), hits.len())
+                        } else if hits.len() > 1 && t.nth.is_none() && n_usable == 1 {
+                            format!(
+                                "target {}: matched {}; used the only one on screen and enabled",
+                                t.describe(),
+                                hits.len()
+                            )
                         } else if hits.len() > 1 && t.nth.is_none() {
                             format!(
                                 "target {}: matched {}; used first (add `near` with text on the same row to pick another)",
@@ -619,7 +638,17 @@ impl ClientSession {
         // input (`pointer: true`) searches the focused window. Read-only `desktop_get_text` stays
         // on an explicitly pinned snapshot window (`last_window_arg`) instead of jumping to the
         // focused window and clobbering `window_key`.
-        let default_window = if args.get("pointer").and_then(Value::as_bool) == Some(true) {
+        // A window the call names itself comes first: before any snapshot, a press naming
+        // `window_id` searched the focused terminal instead.
+        let named_window = args
+            .get("window_id")
+            .or_else(|| args.get("window"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "all")
+            .map(str::to_string);
+        let default_window = if let Some(w) = named_window {
+            Some(w)
+        } else if args.get("pointer").and_then(Value::as_bool) == Some(true) {
             None
         } else if tool == "desktop_get_text" {
             self.last_window_arg.clone().filter(|k| k != "all")

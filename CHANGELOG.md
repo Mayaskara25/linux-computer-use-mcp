@@ -89,6 +89,20 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Hidden Firefox, YouTube's upload dialog:** a name target matching several elements now tries the
+  on-screen, enabled ones first. The dialog keeps a hidden second "Next"; pressing that one is why the
+  dialog "did not advance" in the background. A background press on a radio button is checked: when the
+  page ignores it (YouTube's Visibility radios, at times) the press says so and asks for a real click,
+  instead of reporting success.
+- **Address bar submit (`desktop_type` with `submit:true`):** the address replaces the bar's text
+  instead of being appended to the current URL; a suggestion is opened only when it names the typed
+  address (a stale row from the previous query opened a wrong page); Firefox's result rows, which only
+  offer `select`, are opened through their children's `clickAncestor`; the list gets up to 3 s and one
+  rewrite (Firefox drops the first query of a new window). A hidden Firefox lists suggestions only when
+  its address bar already had focus (a new window, an error page); otherwise the error now says the
+  address is in the bar and gives the one-step screen request that presses Enter.
+- **Name targets honour `window_id`:** before any snapshot, a press naming `window_id` searched the
+  focused window (the user's terminal) instead.
 - **`--confirm-before` let a Save click through in vision mode:** the agent had clicked Next three
   times at the same spot, so the pointer rested on the button when it became Save; screenshots include
   the pointer and the button changes colour on hover, so OCR read "k@h". The gate now moves the pointer

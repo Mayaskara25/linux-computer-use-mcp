@@ -934,6 +934,10 @@ impl A11yClient {
         tops: &[TopOrigin],
         limits: SnapshotLimits,
     ) -> Option<(usize, ElementMap, usize, usize)> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("LINUX_DESKTOP_MCP_DEBUG_NO_CACHE").is_some() {
+            return None;
+        }
         let remaining = limits.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
@@ -2107,13 +2111,47 @@ impl A11yClient {
         &self,
         bus: &str,
         path: &str,
+        typed: &str,
     ) -> std::result::Result<String, String> {
+        // The list is filled asynchronously and can still hold the previous query's rows: only
+        // open a row that names what was typed (the address, or its host for a history row).
+        let want = typed.trim().trim_end_matches('/').to_lowercase();
+        let host = want
+            .split_once("://")
+            .map_or(want.as_str(), |(_, rest)| rest)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        // "<address> — Visit" must name exactly the address; a history row "<title> — <url>"
+        // must point at it or its host. A row that only contains it ("…pagefile:///page") is a
+        // garbled entry, not what Enter would open.
+        let norm = |u: &str| {
+            let u = u.trim().trim_end_matches('/').to_lowercase();
+            u.split_once("://")
+                .map_or(u.clone(), |(_, rest)| rest.to_string())
+                .trim_start_matches("www.")
+                .to_string()
+        };
+        let want_n = norm(&want);
+        let host_n = norm(&host);
+        let names_typed = |n: &str| {
+            let Some((head, tail)) = n.split_once(" \u{2014} ") else {
+                return false;
+            };
+            let (head_n, tail_n) = (norm(head), norm(tail));
+            if tail.trim_start().starts_with("Visit") || tail.trim_start().starts_with("Search") {
+                return !want_n.is_empty() && head_n == want_n;
+            }
+            (!want_n.is_empty() && tail_n.starts_with(&want_n))
+                || (host_n.len() > 3 && tail_n.starts_with(&host_n))
+        };
         let is_suggestion = |n: &str| {
             n.split_once(" \u{2014} ")
                 .is_some_and(|(_, tail)| tail.starts_with("Visit") || tail.starts_with("Search"))
         };
-        // The list fills in asynchronously after the text lands.
-        for _ in 0..8 {
+        // The list fills in asynchronously after the text lands (slower in a hidden window).
+        for _ in 0..20 {
             let mut anc: ObjRef = (
                 bus.to_string(),
                 OwnedObjectPath::try_from(path).map_err(|e| e.to_string())?,
@@ -2134,11 +2172,29 @@ impl A11yClient {
                 }
                 budget -= 1;
                 let name = get_name(&self.conn, &nbus, npath.as_str()).await;
-                if depth > 0 && is_suggestion(name.trim()) {
+                // Enter opens the row Firefox marks selected (the autofilled or first result,
+                // often a history row "Title — url"); a "— Visit"/"— Search" row otherwise.
+                let selected_row = depth > 0
+                    && !name.trim().is_empty()
+                    && get_role_name(&self.conn, &nbus, npath.as_str())
+                        .await
+                        .as_deref()
+                        == Some("list item")
+                    && has_state(
+                        &get_state(&self.conn, &nbus, npath.as_str()).await,
+                        STATE_SELECTED,
+                    );
+                if depth > 0 && (selected_row || is_suggestion(name.trim())) && names_typed(&name) {
                     let actions = self.list_actions(&nbus, npath.as_str()).await;
                     if let Ok(Some((idx, _))) = choose_press_action(&actions, None, None)
                         && self.do_action_index(&nbus, npath.as_str(), idx).await
                     {
+                        return Ok(name.trim().to_string());
+                    }
+                    // Firefox's result rows only offer `select` (highlight); their children offer
+                    // `clickAncestor`, which clicks the row: that opens it, from a hidden
+                    // workspace too.
+                    if self.click_row_via_child(&nbus, npath.as_str()).await {
                         return Ok(name.trim().to_string());
                     }
                 }
@@ -2155,6 +2211,41 @@ impl A11yClient {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Err("the address bar showed no suggestion to open".to_string())
+    }
+
+    /// Run `clickAncestor` (or click/press/jump/activate) on the first child of `(bus, path)`
+    /// that has one, up to two levels down. True when an action ran.
+    async fn click_row_via_child(&self, bus: &str, path: &str) -> bool {
+        let wanted = ["clickancestor", "click", "press", "jump", "activate"];
+        let mut level: Vec<ObjRef> = match OwnedObjectPath::try_from(path) {
+            Ok(p) => vec![(bus.to_string(), p)],
+            Err(_) => return false,
+        };
+        for _ in 0..2 {
+            let mut next = Vec::new();
+            for (pbus, ppath) in &level {
+                for (cbus, cpath) in get_children(&self.conn, pbus, ppath.as_str())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(12)
+                {
+                    let cbus = if cbus.is_empty() { pbus.clone() } else { cbus };
+                    let actions = self.list_actions(&cbus, cpath.as_str()).await;
+                    if let Some(idx) = actions
+                        .iter()
+                        .position(|a| wanted.contains(&a.to_lowercase().as_str()))
+                        && let Ok(idx) = i32::try_from(idx)
+                        && self.do_action_index(&cbus, cpath.as_str(), idx).await
+                    {
+                        return true;
+                    }
+                    next.push((cbus, cpath));
+                }
+            }
+            level = next;
+        }
+        false
     }
 
     /// Background "press Enter" for a text field: run the primary action of the nearest submit
