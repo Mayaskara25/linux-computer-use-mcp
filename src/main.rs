@@ -183,6 +183,13 @@ enum Commands {
         #[arg(long, default_value_t = 10_000, value_name = "MS")]
         lease_max_ms: u64,
 
+        /// Clicks on buttons with these labels (e.g. "Publish|Save|Post") are refused until the
+        /// user approves them through `desktop_request_screen` (also:
+        /// LINUX_DESKTOP_MCP_CONFIRM_BEFORE). Matched by element name, or by OCR under the point
+        /// for raw coordinates. Keys are not gated.
+        #[arg(long = "confirm-before", value_name = "LABELS")]
+        confirm_before: Option<String>,
+
         /// Disable learned per-app measurement profiles (also: LINUX_DESKTOP_MCP_NO_PROFILES=1).
         #[arg(long)]
         no_profiles: bool,
@@ -483,6 +490,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             allow_workspace,
             vision_only,
             lease_max_ms,
+            confirm_before,
             no_profiles,
         } => {
             if lease_max_ms == 0
@@ -495,6 +503,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             let mut server = McpServer::new(read_only)?;
             server.set_lease_max_ms(lease_max_ms);
+            if let Some(spec) =
+                confirm_before.or_else(|| std::env::var("LINUX_DESKTOP_MCP_CONFIRM_BEFORE").ok())
+            {
+                server.set_confirm_before(&spec);
+            }
             if no_profiles || std::env::var("LINUX_DESKTOP_MCP_NO_PROFILES").as_deref() == Ok("1") {
                 server.set_profiles_enabled(false);
             }

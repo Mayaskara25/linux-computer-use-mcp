@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **`--confirm-before "Publish|Save|Post"`** (or `LINUX_DESKTOP_MCP_CONFIRM_BEFORE`): clicks on buttons with
+  these labels are refused until the user approves them on the screen-request card, so an agent can't
+  publish past its instructions. Labels come from the element's name, or from OCR under the point for
+  raw coordinates (vision-only clients); keys are not gated. (A Haiku run published a video by clicking
+  Next three times without looking.)
 - **Canvas hover fade:** a canvas item fades to 20% while the pointer is over it (not on its buttons), so
   the user can see and click what is underneath (Hyprland: the overlay reads the cursor position while
   items are on screen).
@@ -83,6 +88,12 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Page text in snapshots:** leaf web `<div>`s are listed with their text on the cache path too, so
+  confirmations and validation messages ("Your response has been recorded.") are readable without a
+  screenshot.
+- **Address bar submit in the background:** `desktop_type` with `submit:true` into Firefox's address bar
+  opens its first suggestion (what Enter does) instead of failing; an empty tab's snapshot says to type
+  an address there rather than "may still be loading".
 - **Web tiles that only expose `select`:** a background press on an element whose best action is
   `select` first runs a real click on a child covering it (Google Forms' "Blank form" tile opens on its
   preview's click; `select` did nothing). List rows without such a child are selected as before.

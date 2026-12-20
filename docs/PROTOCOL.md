@@ -112,6 +112,7 @@ Tool execution or safety-guard rejections return a normal MCP tool result with `
 | `element_id` from another session or an old snapshot | `Unknown element:` | `[0.3]` |
 | Real input attempted while a screen request awaits user approval | `Input blocked: a screen request is waiting for the user` | `[0.4]` |
 | Canvas unavailable on this desktop | result `{ "supported": false }` (not an error) | `[0.4]` |
+| `--confirm-before` label on the clicked button (element name, or OCR under raw coordinates); approve it as a `desktop_request_screen` step. Keys are not gated | `Clicking ` … ` needs the user's approval first` | `[0.4]` |
 | `desktop_launch` command not allowed | `Launch blocked:` | `[0.5]` |
 
 Example: an element id this session never received (ids are per session, §1.3):

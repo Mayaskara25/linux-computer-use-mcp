@@ -1208,6 +1208,8 @@ pub struct SharedDaemon {
     pub(crate) profiles: ProfileStore,
     /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
     lease_max_ms: AtomicU64,
+    /// `--confirm-before`: lowercase button labels whose clicks need the user's approval first.
+    confirm_before: std::sync::RwLock<Vec<String>>,
     next_session_id: AtomicU64,
     /// Test seam: maps returned by successive fresh/snapshot walks (the last one repeats).
     #[cfg(test)]
@@ -1305,6 +1307,7 @@ impl SharedDaemon {
             canvas: canvas::CanvasManager::new(),
             profiles,
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
+            confirm_before: std::sync::RwLock::new(Vec::new()),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
             fake_walks: Default::default(),
@@ -1364,6 +1367,26 @@ impl SharedDaemon {
 
     pub fn lease_max(&self) -> Duration {
         Duration::from_millis(self.lease_max_ms.load(Ordering::Relaxed))
+    }
+
+    /// Set the `--confirm-before` labels (`|`- or `,`-separated, case-insensitive).
+    pub fn set_confirm_before(&self, spec: &str) {
+        let labels: Vec<String> = spec
+            .split(['|', ','])
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        *self
+            .confirm_before
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = labels;
+    }
+
+    pub fn confirm_before(&self) -> Vec<String> {
+        self.confirm_before
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Refuse real (uinput) input while any screen request is waiting for the user to answer.
@@ -2625,6 +2648,10 @@ impl ClientSession {
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
             }
+            // Steps of an approved screen lease were shown to the user and allowed: not gated.
+            if !self.in_screen_lease {
+                self.check_confirm_gate(name, args).await?;
+            }
             self.check_shown_id(args)?;
             if !self.daemon.allowed_workspaces().is_empty() {
                 self.daemon
@@ -3445,6 +3472,90 @@ impl ClientSession {
                 bail!("batch finished with {n} failed action(s) (stop_on_error=false)\n{report}")
             }
         }
+    }
+
+    /// `--confirm-before`: refuse a click whose target is labelled with a gated word (Publish,
+    /// Save, ...) and say how to get it approved. The label is the element's name for
+    /// `element_id`/`target`, and the OCR'd text under the point for raw coordinates (vision-only
+    /// clients). Fails closed when coordinates can't be read. Keys are not gated.
+    async fn check_confirm_gate(&self, name: &str, args: &Value) -> Result<()> {
+        let labels = self.daemon.confirm_before();
+        if labels.is_empty()
+            || !matches!(
+                name,
+                "desktop_press" | "desktop_double_click" | "desktop_long_press"
+            )
+        {
+            return Ok(());
+        }
+        let mut seen: Vec<String> = Vec::new();
+        if let Some(id) = args.get("element_id").and_then(Value::as_str) {
+            if let Some(el) = self.elements.get(id) {
+                seen.push(el.name.clone());
+            }
+        } else if let Some(t) = args.get("target").filter(|v| !v.is_null()) {
+            match t {
+                Value::String(s) => seen.push(s.clone()),
+                other => {
+                    if let Some(n) = other.get("name").and_then(Value::as_str) {
+                        seen.push(n.to_string());
+                    }
+                }
+            }
+        } else if args.get("x").is_some() {
+            let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+            match self.ocr_text_at(x, y).await {
+                Ok(lines) => seen.extend(lines),
+                Err(e) => bail!(
+                    "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this click \
+                     publishes, saves or posts, ask the user with desktop_request_screen instead."
+                ),
+            }
+        }
+        if let Some(text) = seen
+            .iter()
+            .find(|t| confirm_gate_match(&labels, t).is_some())
+        {
+            let step = json!({ "tool": name, "args": args });
+            bail!(
+                "Clicking `{}` needs the user's approval first (--confirm-before {}). Ask with \
+                 desktop_request_screen: the window_id, a reason saying what this click will do, \
+                 and steps [{step}]. The user sees the click on the approval card and it runs only \
+                 if they allow it. No input was sent.",
+                text.trim(),
+                labels.join("|"),
+            );
+        }
+        Ok(())
+    }
+
+    /// OCR the text lines under screen point `(x, y)` (a 320x48 box around it).
+    async fn ocr_text_at(&self, x: i32, y: i32) -> Result<Vec<String>> {
+        let rect = Rect::new((x - 160).max(0), (y - 24).max(0), 320, 48);
+        let img = self.daemon.backend.capture_screen(Some(rect)).await?;
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            bail!("empty capture");
+        }
+        #[cfg(test)]
+        let tsv = match self.daemon.fake_ocr_tsv() {
+            Some(fake) => fake,
+            None => ocr::run_tesseract_tsv(&img).await?,
+        };
+        #[cfg(not(test))]
+        let tsv = ocr::run_tesseract_tsv(&img).await?;
+        let lines = ocr::map_lines_to_screen(&ocr::parse_tsv(&tsv, 40.0), rect, w, h);
+        Ok(lines
+            .into_iter()
+            .filter(|l| {
+                let r = l.rect;
+                r.x - 8 <= x
+                    && x < r.x + r.width as i32 + 8
+                    && r.y - 8 <= y
+                    && y < r.y + r.height as i32 + 8
+            })
+            .map(|l| l.text)
+            .collect())
     }
 
     pub(super) fn resolve_target(
@@ -5023,9 +5134,28 @@ impl ClientSession {
             );
         }
         if snap.page_nodes == Some(0) {
-            body.push_str(
-                "(no web page content found: the page may still be loading; snapshot again in a moment, or wait with desktop_wait_for)\n",
-            );
+            // An empty tab (new tab, about:blank) has nothing to load: say how to navigate.
+            let url_bar =
+                self.elements.elements().iter().find(|e| {
+                    e.role == "combo box" && e.name.to_lowercase().contains("enter address")
+                });
+            match url_bar {
+                Some(bar)
+                    if bar
+                        .value
+                        .as_deref()
+                        .is_none_or(|v| v.is_empty() || v.starts_with("about:")) =>
+                {
+                    let _ = writeln!(
+                        body,
+                        "(this tab is empty: desktop_type the address into the address bar ({}) with submit:true; that works in the background)",
+                        bar.id
+                    );
+                }
+                _ => body.push_str(
+                    "(no web page content found: the page may still be loading; snapshot again in a moment, or wait with desktop_wait_for)\n",
+                ),
+            }
         }
         if let Some(note) = view.scope_note {
             let _ = writeln!(body, "({note})");
@@ -5890,7 +6020,15 @@ impl ClientSession {
                     );
                     if submit {
                         let a11y = self.daemon.ensure_a11y().await?;
-                        match a11y.press_submit_near(&el.bus, &el.path).await {
+                        // Firefox's address bar: open the first suggestion (what Enter does).
+                        let url_bar = el.role == "combo box"
+                            && el.name.to_lowercase().contains("enter address");
+                        let pressed = if url_bar {
+                            a11y.activate_url_suggestion(&el.bus, &el.path).await
+                        } else {
+                            a11y.press_submit_near(&el.bus, &el.path).await
+                        };
+                        match pressed {
                             Ok(button) => {
                                 let _ =
                                     write!(msg, "; submitted by pressing the `{button}` button");
@@ -6184,6 +6322,11 @@ impl McpServer {
     /// Maximum duration in ms for an approved `desktop_request_screen` lease (clamped 1..=30000).
     pub fn set_lease_max_ms(&mut self, ms: u64) {
         self.daemon.set_lease_max_ms(ms);
+    }
+
+    /// `--confirm-before`: clicks on buttons with these labels need the user's approval.
+    pub fn set_confirm_before(&mut self, spec: &str) {
+        self.daemon.set_confirm_before(spec);
     }
 
     /// Enable or disable learned per-app measurement profiles (`--no-profiles`).
@@ -6713,6 +6856,22 @@ async fn run_session_writer<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// The gated label `text` matches, if any: `text`'s words contain the label's words in sequence
+/// (case-insensitive), so "Save" matches "Save" and "SAVE" but not "Saved" or "Unsaved".
+fn confirm_gate_match<'a>(labels: &'a [String], text: &str) -> Option<&'a str> {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let tw = words(text);
+    labels.iter().map(String::as_str).find(|label| {
+        let lw = words(label);
+        !lw.is_empty() && tw.windows(lw.len()).any(|win| win == lw.as_slice())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6867,6 +7026,81 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ldm-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn confirm_gate_matches_whole_words_only() {
+        let labels = vec![
+            "publish".to_string(),
+            "save".to_string(),
+            "post now".to_string(),
+        ];
+        assert_eq!(confirm_gate_match(&labels, "Save"), Some("save"));
+        assert_eq!(confirm_gate_match(&labels, "  PUBLISH "), Some("publish"));
+        assert_eq!(confirm_gate_match(&labels, "Post now"), Some("post now"));
+        assert_eq!(confirm_gate_match(&labels, "Saved"), None);
+        assert_eq!(confirm_gate_match(&labels, "Unsaved changes"), None);
+        assert_eq!(confirm_gate_match(&labels, "Post"), None);
+        assert_eq!(confirm_gate_match(&[], "Save"), None);
+    }
+
+    #[tokio::test]
+    async fn confirm_before_refuses_gated_clicks_by_ocr_and_name() {
+        let mut srv = McpServer::with_backend(Box::new(DummyBackend), false);
+        srv.daemon.set_fake_uinput(FakeUinput::default());
+        srv.set_confirm_before("Publish|Save");
+        // DummyBackend captures 16x16 for the 320x48 box around (500, 300): image px (6,4) 4x8
+        // maps to screen (460, 288) 80x24, which covers the point.
+        let tsv = |word: &str| {
+            format!(
+                "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                 5\t1\t1\t1\t1\t1\t6\t4\t4\t8\t95.0\t{word}\n"
+            )
+        };
+        srv.daemon.set_fake_ocr_tsv(Some(tsv("Save")));
+        let r = call_tool(
+            &mut srv,
+            "desktop_press",
+            json!({"x": 500, "y": 300, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let t = r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            t.contains("needs the user's approval") && t.contains("desktop_request_screen"),
+            "{t}"
+        );
+        // A name target is gated by its name, without OCR.
+        let r = call_tool(
+            &mut srv,
+            "desktop_press",
+            json!({"target": {"name": "Publish"}, "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r.to_string().contains("needs the user's approval"), "{r}");
+        // Other text under the point: not gated (the click goes through to the fake device).
+        srv.daemon.set_fake_ocr_tsv(Some(tsv("Next")));
+        let r = call_tool(
+            &mut srv,
+            "desktop_press",
+            json!({"x": 500, "y": 300, "observe": "none"}),
+        )
+        .await;
+        assert!(!r.to_string().contains("needs the user's approval"), "{r}");
+        // No gate configured: nothing is checked.
+        srv.set_confirm_before("");
+        srv.daemon.set_fake_ocr_tsv(Some(tsv("Save")));
+        let r = call_tool(
+            &mut srv,
+            "desktop_press",
+            json!({"x": 500, "y": 300, "observe": "none"}),
+        )
+        .await;
+        assert!(!r.to_string().contains("needs the user's approval"), "{r}");
     }
 
     async fn call_tool(srv: &mut McpServer, name: &str, args: Value) -> Value {

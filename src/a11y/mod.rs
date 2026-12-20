@@ -2100,6 +2100,63 @@ impl A11yClient {
         Ok(None)
     }
 
+    /// Background "Enter" for Firefox's address bar: InsertText opens its suggestion list, whose
+    /// first row (`example.com — Visit`, `foo — Search with Google`) is what Enter would open.
+    /// Activates that row. Returns its name.
+    pub async fn activate_url_suggestion(
+        &self,
+        bus: &str,
+        path: &str,
+    ) -> std::result::Result<String, String> {
+        let is_suggestion = |n: &str| {
+            n.split_once(" \u{2014} ")
+                .is_some_and(|(_, tail)| tail.starts_with("Visit") || tail.starts_with("Search"))
+        };
+        // The list fills in asynchronously after the text lands.
+        for _ in 0..8 {
+            let mut anc: ObjRef = (
+                bus.to_string(),
+                OwnedObjectPath::try_from(path).map_err(|e| e.to_string())?,
+            );
+            for _ in 0..3 {
+                let Some((pbus, ppath)) = get_parent(&self.conn, &anc.0, anc.1.as_str()).await
+                else {
+                    break;
+                };
+                let pbus = if pbus.is_empty() { anc.0.clone() } else { pbus };
+                anc = (pbus, ppath);
+            }
+            let mut queue: VecDeque<(ObjRef, usize)> = VecDeque::from([(anc, 0)]);
+            let mut budget = 400usize;
+            while let Some(((nbus, npath), depth)) = queue.pop_front() {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                let name = get_name(&self.conn, &nbus, npath.as_str()).await;
+                if depth > 0 && is_suggestion(name.trim()) {
+                    let actions = self.list_actions(&nbus, npath.as_str()).await;
+                    if let Ok(Some((idx, _))) = choose_press_action(&actions, None, None)
+                        && self.do_action_index(&nbus, npath.as_str(), idx).await
+                    {
+                        return Ok(name.trim().to_string());
+                    }
+                }
+                if depth < 8 {
+                    for c in get_children(&self.conn, &nbus, npath.as_str())
+                        .await
+                        .unwrap_or_default()
+                    {
+                        let cbus = if c.0.is_empty() { nbus.clone() } else { c.0 };
+                        queue.push_back(((cbus, c.1), depth + 1));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        Err("the address bar showed no suggestion to open".to_string())
+    }
+
     /// Background "press Enter" for a text field: run the primary action of the nearest submit
     /// button (named exactly Search, Submit, Go, Send, OK or Find) found under the field's closest
     /// ancestors. Returns the button's name; `Err` explains why nothing was pressed.
@@ -3062,8 +3119,14 @@ fn cache_walk_candidates(
             } else {
                 item.name.clone()
             };
+            // Leaf web `section`s (a `<div>` holding only text, e.g. "Your response has been
+            // recorded.") carry their text only in the Text interface, as on the live path.
+            let leaf_web_section = role == "section"
+                && entry.in_document
+                && item.children.is_empty()
+                && item.declared_child_count.unwrap_or(0) == 0;
             let needs_text_name = name.trim().is_empty()
-                && reads_text_as_name(&role)
+                && (reads_text_as_name(&role) || leaf_web_section)
                 && has_interface(&item.interfaces, "Text");
             let fetch_value = value_fetch_kind(&role, &item.interfaces);
 
