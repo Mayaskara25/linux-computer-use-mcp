@@ -55,8 +55,10 @@ const EMERGE_DURATION: Duration = Duration::from_millis(110);
 const RETRACT_DURATION: Duration = Duration::from_millis(100);
 /// Frame pacing interval used *only* while an emerge/retract animation is active.
 const ANIM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-/// Frame pacing while pulsing the amber asking border / draining deadline bar (~30 fps).
+/// Frame pacing while pulsing the amber asking border (~30 fps).
 const PULSE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Redraw interval for the prompt card while a draining deadline bar is visible.
+const PROMPT_BAR_INTERVAL: Duration = Duration::from_millis(150);
 /// Refresh interval while showing the lease countdown badge.
 const LEASE_TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// Coarse heartbeat while steady/idle with `inotify` active (for dead-PID pruning & auto-exit).
@@ -1423,8 +1425,9 @@ impl Overlay {
                 self.update_badge(spec, qh);
             }
         }
-        if self.active_prompt.is_some()
-            && now.duration_since(self.last_prompt_draw) >= PULSE_FRAME_INTERVAL
+        if let Some((prompt, _)) = &self.active_prompt
+            && prompt.deadline_ms.is_some()
+            && now.duration_since(self.last_prompt_draw) >= PROMPT_BAR_INTERVAL
         {
             self.last_prompt_draw = now;
             self.redraw_all_prompts(now);
