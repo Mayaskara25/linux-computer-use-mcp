@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Background work badge:** work the user cannot see (background AT-SPI input, any call on a window on a
+  hidden workspace, calls that read no screen) publishes a new `background` activity state. The overlay shows
+  a small teal "AGENT WORKING IN BACKGROUND" pill in the top-right corner of each output instead of the
+  orange border, so the user knows they can keep typing and clicking. Real input (including auto mode
+  falling back to it, and batch steps) still shows the orange border; reading a visible window stays blue.
+  `status` / `--waybar` report `background`.
+
 ## [0.3.2] - 2026-12-20
 
 ### Added

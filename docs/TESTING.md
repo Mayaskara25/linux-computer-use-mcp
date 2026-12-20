@@ -101,8 +101,9 @@ for i in $(seq 1 60); do : > ~/mcp-test/files/file-$i.txt; done   # long list fo
    (network, Bluetooth, audio volume beyond a test-and-restore).
 4. **Browsers:** use a fresh profile or a private window, and only `about:blank`,
    local files, or `https://example.com`.
-5. **Watch the border.** Blue means observing, orange means controlling, red means
-   panic-stopped. If you see orange you didn't expect, press the panic key.
+5. **Watch the border.** A teal corner badge means background work (keep using your screen),
+   blue means observing, orange means controlling, red means panic-stopped. If you see orange
+   you didn't expect, press the panic key.
 6. **Stop at the first surprise.** The agent prompt (§5) tells the model to stop and
    report instead of improvising.
 

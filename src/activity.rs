@@ -32,6 +32,10 @@ pub const STOP_MESSAGE: &str =
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Idle,
+    /// Working where the user is not: background (AT-SPI only) input, or a window on a hidden
+    /// workspace. The user's keyboard and mouse are untouched: the overlay shows a corner badge,
+    /// not a border. Ranked below the border states, which win while they are active.
+    Background,
     Observing,
     Controlling,
 }
@@ -40,6 +44,7 @@ impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             State::Idle => "idle",
+            State::Background => "background",
             State::Observing => "observing",
             State::Controlling => "controlling",
         }
@@ -389,6 +394,8 @@ pub fn prune_dead(dir: &Path) {
 /// What a tool call does to the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
+    /// Reading or acting where the user is not (see [`State::Background`]).
+    Background,
     Observing,
     Controlling,
 }
@@ -431,7 +438,7 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
                 match classify_tool(tool, &Value::Null) {
                     Some(Activity::Controlling) => return Some(Activity::Controlling),
                     Some(Activity::Observing) => result = Some(Activity::Observing),
-                    None => {}
+                    Some(Activity::Background) | None => {}
                 }
             }
             result
@@ -695,6 +702,7 @@ impl ActivityTracker {
             let mut d = inner.lock();
             d.busy += 1;
             let want = match activity {
+                Activity::Background => State::Background,
                 Activity::Observing => State::Observing,
                 Activity::Controlling => State::Controlling,
             };
@@ -833,6 +841,11 @@ pub fn waybar_json(agg: &Aggregate) -> String {
         };
         match agg.state {
             State::Idle => ("", "Agent idle".to_string(), "idle"),
+            State::Background => (
+                "\u{1F916}",
+                with_target("working in the background"),
+                "background",
+            ),
             State::Observing => ("\u{1F916}", with_target("observing"), "observing"),
             State::Controlling => ("\u{1F916}", with_target("controlling"), "controlling"),
         }

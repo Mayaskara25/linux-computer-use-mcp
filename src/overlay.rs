@@ -73,15 +73,130 @@ impl Edge {
     pub const ALL: [Edge; 4] = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right];
 }
 
+/// Whether the background-work badge shows: only background work (a border state wins).
+pub fn badge_for(agg: &Aggregate) -> bool {
+    !agg.stopped && agg.state == State::Background
+}
+
 /// Opaque RGB colour for the aggregate state (`None` = idle / hide border).
 pub fn color_for(agg: &Aggregate) -> Option<[u8; 3]> {
     if agg.stopped {
         return Some([0xEF, 0x44, 0x44]);
     }
     match agg.state {
-        State::Idle => None,
+        // Background work leaves the user's screen alone: a corner badge, no border.
+        State::Idle | State::Background => None,
         State::Observing => Some([0x3B, 0x82, 0xF6]),
         State::Controlling => Some([0xF9, 0x73, 0x16]),
+    }
+}
+
+/// Text of the background-work badge (the font below covers these characters).
+pub const BADGE_TEXT: &str = "AGENT WORKING IN BACKGROUND";
+/// Badge fill: teal, distinct from the observing blue and controlling orange borders.
+const BADGE_RGB: [u8; 3] = [0x0F, 0x76, 0x6E];
+/// Glyph scale, padding and corner radius of the badge, in logical pixels.
+const BADGE_GLYPH_SCALE: u32 = 2;
+const BADGE_PAD_X: u32 = 12;
+const BADGE_PAD_Y: u32 = 7;
+const BADGE_DOT: u32 = 8;
+const BADGE_MARGIN: i32 = 12;
+
+/// 5x7 glyphs (one byte per row, low 5 bits, MSB = leftmost) for the badge text.
+fn glyph(c: char) -> [u8; 7] {
+    match c {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
+        _ => [0; 7],
+    }
+}
+
+/// Logical size of the badge for `text`.
+pub fn badge_size(text: &str) -> (u32, u32) {
+    let n = text.chars().count() as u32;
+    let text_w = n * 6 * BADGE_GLYPH_SCALE - BADGE_GLYPH_SCALE;
+    (
+        BADGE_PAD_X * 2 + BADGE_DOT + BADGE_PAD_X / 2 + text_w,
+        BADGE_PAD_Y * 2 + 7 * BADGE_GLYPH_SCALE,
+    )
+}
+
+/// Paint the badge (rounded teal pill, white dot, white text) into an ARGB8888 buffer of
+/// `width x height` device pixels at buffer `scale`. Outside the rounded corners is transparent.
+pub fn paint_badge(buf: &mut [u8], width: u32, height: u32, scale: u32, text: &str) {
+    let (w, h) = (width as usize, height as usize);
+    let total = w.saturating_mul(h).saturating_mul(4);
+    if total == 0 || buf.len() < total {
+        return;
+    }
+    let buf = &mut buf[..total];
+    buf.fill(0);
+    let s = scale.max(1);
+    let fill = [BADGE_RGB[2], BADGE_RGB[1], BADGE_RGB[0], 0xFF];
+    let white = [0xFF, 0xFF, 0xFF, 0xFF];
+    // A pill: a rectangle with half-circle ends of radius h/2 (pixel centres tested).
+    let r = height as f32 / 2.0;
+    let inside_pill = |x: i64, y: i64| {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = px.clamp(r, width as f32 - r);
+        let (dx, dy) = (px - cx, py - r);
+        dx * dx + dy * dy <= r * r
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if inside_pill(x as i64, y as i64) {
+                buf[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&fill);
+            }
+        }
+    }
+    let mut put = |x: u32, y: u32| {
+        if (x as usize) < w && (y as usize) < h {
+            let i = (y as usize * w + x as usize) * 4;
+            buf[i..i + 4].copy_from_slice(&white);
+        }
+    };
+    // Dot.
+    let d = BADGE_DOT * s;
+    let (dx0, dy0) = (BADGE_PAD_X * s, (height - d) / 2);
+    let r = (d / 2) as i64;
+    for y in 0..d {
+        for x in 0..d {
+            let (fx, fy) = (x as i64 - r, y as i64 - r);
+            if fx * fx + fy * fy <= r * r {
+                put(dx0 + x, dy0 + y);
+            }
+        }
+    }
+    // Text.
+    let gs = BADGE_GLYPH_SCALE * s;
+    let mut x0 = dx0 + d + BADGE_PAD_X / 2 * s;
+    let y0 = BADGE_PAD_Y * s;
+    for c in text.chars() {
+        let rows = glyph(c);
+        for (ry, bits) in rows.iter().enumerate() {
+            for cx in 0..5u32 {
+                if bits & (0x10 >> cx) != 0 {
+                    for py in 0..gs {
+                        for px in 0..gs {
+                            put(x0 + cx * gs + px, y0 + ry as u32 * gs + py);
+                        }
+                    }
+                }
+            }
+        }
+        x0 += 6 * gs;
     }
 }
 
@@ -410,6 +525,7 @@ impl NotifyTracker {
         }
         match state {
             State::Idle => "Agent released the screen",
+            State::Background => "Agent is working in the background: keep using your screen",
             State::Observing => "Agent is observing the screen",
             State::Controlling => "Agent is controlling the screen",
         }
@@ -730,6 +846,9 @@ struct Overlay {
     surfaces: Vec<Surf>,
     closed_outputs: HashSet<wl_output::WlOutput>,
     anim: BorderAnim,
+    /// Background-work badges (one per output) while `badge_on`.
+    badges: Vec<Surf>,
+    badge_on: bool,
 }
 
 fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
@@ -755,6 +874,8 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         surfaces: Vec::new(),
         closed_outputs: HashSet::new(),
         anim: BorderAnim::Idle,
+        badges: Vec::new(),
+        badge_on: false,
     };
 
     let watcher = DirWatcher::new(dir);
@@ -766,6 +887,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
     queue.dispatch_pending(&mut state).context("dispatch")?;
     if let Some(agg) = watch.poll() {
         state.update_target(color_for(&agg), Instant::now(), &qh);
+        state.update_badge(badge_for(&agg), &qh);
     } else {
         return Ok(());
     }
@@ -869,6 +991,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
                 last_prune = now;
             }
             state.update_target(color_for(&agg), now, &qh);
+            state.update_badge(badge_for(&agg), &qh);
         }
 
         state.tick(Instant::now(), &qh);
@@ -993,6 +1116,86 @@ impl Overlay {
                 scale,
                 drawn: None,
             });
+        }
+    }
+
+    fn update_badge(&mut self, on: bool, qh: &QueueHandle<Self>) {
+        self.badge_on = on;
+        if !on {
+            for b in &self.badges {
+                let wl = b.layer.wl_surface();
+                wl.attach(None, 0, 0);
+                wl.commit();
+            }
+            self.badges.clear();
+            return;
+        }
+        let outputs: Vec<_> = self.output_state.outputs().collect();
+        for output in outputs {
+            if self.closed_outputs.contains(&output)
+                || self.badges.iter().any(|b| b.output == output)
+            {
+                continue;
+            }
+            let Ok(region) = Region::new(&self.compositor) else {
+                return;
+            };
+            let scale = self
+                .output_state
+                .info(&output)
+                .map_or(1, |i| i.scale_factor.max(1));
+            let surface = self.compositor.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                surface,
+                Layer::Overlay,
+                Some("linux-desktop-mcp-badge"),
+                Some(&output),
+            );
+            let (w, h) = badge_size(BADGE_TEXT);
+            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+            layer.set_size(w, h);
+            layer.set_margin(BADGE_MARGIN, BADGE_MARGIN, 0, 0);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.set_input_region(Some(region.wl_region()));
+            layer.commit();
+            self.badges.push(Surf {
+                output,
+                edge: Edge::Top,
+                layer,
+                size: None,
+                scale,
+                drawn: None,
+            });
+        }
+    }
+
+    fn draw_badge(&mut self, idx: usize) {
+        let b = &self.badges[idx];
+        let Some((w, h)) = b.size else { return };
+        let scale = if b.scale > 1 && b.layer.set_buffer_scale(b.scale as u32).is_ok() {
+            b.scale as u32
+        } else {
+            1
+        };
+        let (bw, bh) = (w * scale, h * scale);
+        let (Ok(bw_i), Ok(bh_i)) = (i32::try_from(bw), i32::try_from(bh)) else {
+            return;
+        };
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(bw_i, bh_i, bw_i * 4, wl_shm::Format::Argb8888)
+        else {
+            return;
+        };
+        paint_badge(canvas, bw, bh, scale, BADGE_TEXT);
+        let b = &mut self.badges[idx];
+        let wl = b.layer.wl_surface();
+        wl.damage_buffer(0, 0, bw_i, bh_i);
+        if buffer.attach_to(wl).is_ok() {
+            b.layer.commit();
+            b.drawn = Some((BADGE_RGB, 0, (w, h), scale));
         }
     }
 
@@ -1196,6 +1399,8 @@ impl OutputHandler for Overlay {
 
 impl LayerShellHandler for Overlay {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.badges
+            .retain(|b| b.layer.wl_surface() != layer.wl_surface());
         if let Some(pos) = self
             .surfaces
             .iter()
@@ -1215,6 +1420,18 @@ impl LayerShellHandler for Overlay {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if let Some(bi) = self
+            .badges
+            .iter()
+            .position(|b| b.layer.wl_surface() == layer.wl_surface())
+        {
+            let (w, h) = configure.new_size;
+            if w > 0 && h > 0 {
+                self.badges[bi].size = Some((w, h));
+                self.draw_badge(bi);
+            }
+            return;
+        }
         let Some(idx) = self
             .surfaces
             .iter()
@@ -1285,6 +1502,45 @@ mod tests {
             color_for(&agg(State::Controlling, true)),
             Some([0xEF, 0x44, 0x44])
         );
+    }
+
+    #[test]
+    fn badge_shows_only_for_background_work_and_paints_text() {
+        assert!(badge_for(&agg(State::Background, false)));
+        assert!(!badge_for(&agg(State::Background, true)));
+        assert!(!badge_for(&agg(State::Controlling, false)));
+        assert!(!badge_for(&agg(State::Idle, false)));
+        assert_eq!(color_for(&agg(State::Background, false)), None);
+        for c in BADGE_TEXT.chars().filter(|c| *c != ' ') {
+            assert_ne!(glyph(c), [0; 7], "glyph for {c}");
+        }
+        let (w, h) = badge_size(BADGE_TEXT);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        paint_badge(&mut buf, w, h, 1, BADGE_TEXT);
+        // Corners transparent, centre filled, and some white text pixels.
+        assert_eq!(px_at(&buf, w, 0, 0)[3], 0);
+        assert_eq!(px_at(&buf, w, w / 2, 1)[3], 0xFF);
+        let white = buf
+            .chunks(4)
+            .filter(|p| p == &[0xFF, 0xFF, 0xFF, 0xFF])
+            .count();
+        assert!(white > 200, "{white}");
+    }
+
+    /// `BADGE_PNG_DUMP=<path> cargo test dump_badge -- --ignored`: raw RGBA for a visual check.
+    #[test]
+    #[ignore]
+    fn dump_badge() {
+        let path = std::env::var("BADGE_PNG_DUMP").expect("BADGE_PNG_DUMP");
+        let (w, h) = badge_size(BADGE_TEXT);
+        let (w, h) = (w * 2, h * 2);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        paint_badge(&mut buf, w, h, 2, BADGE_TEXT);
+        let rgba: Vec<u8> = buf
+            .chunks(4)
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect();
+        std::fs::write(&path, [&w.to_le_bytes()[..], &h.to_le_bytes(), &rgba].concat()).unwrap();
     }
 
     #[test]

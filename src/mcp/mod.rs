@@ -1538,6 +1538,9 @@ pub struct ClientSession {
     /// Earlier titles of open windows (id -> titles, oldest first), so a window asked for by a
     /// title it had before (apps retitle: "Account" -> "LOADED") is still found.
     past_titles: HashMap<String, Vec<String>>,
+    /// Held while a call that started as background input falls back to real input (auto
+    /// mode): the overlay shows the controlling border, not the background badge.
+    escalation: Option<activity::ActivityGuard>,
 }
 
 impl ClientSession {
@@ -1565,6 +1568,7 @@ impl ClientSession {
             shown_ids: HashSet::new(),
             journal: journal::Journal::default(),
             past_titles: HashMap::new(),
+            escalation: None,
         }
     }
 
@@ -1835,6 +1839,7 @@ impl ClientSession {
             None => (std::borrow::Cow::Borrowed(args), None),
         };
         let mut result = self.dispatch_tool_inner(name, &args).await;
+        self.escalation = None;
         if let (Some(note), Ok(content)) = (note, result.as_mut()) {
             append_text(content, &note);
         }
@@ -1913,15 +1918,22 @@ impl ClientSession {
         // panic `STOP`, session lock, `--allow-workspace`) never flash the border orange.
         let batch_controlling = name == "desktop_batch"
             && activity::classify_tool(name, args) == Some(activity::Activity::Controlling);
-        let _activity_guard = if batch_controlling {
-            None
-        } else {
-            activity::classify_tool(name, args).map(|kind| {
+        let _activity_guard = match activity::classify_tool(name, args) {
+            Some(kind) if !batch_controlling => {
+                let kind = if self.daemon.activity.publishing() {
+                    self.overlay_activity(name, args, kind, prefetched_windows.as_deref())
+                        .await
+                } else {
+                    kind
+                };
                 let target = self.activity_target_label(name, args, prefetched_windows.as_deref());
-                self.daemon
-                    .activity
-                    .begin_for(kind, &target, &self.client_name)
-            })
+                Some(
+                    self.daemon
+                        .activity
+                        .begin_for(kind, &target, &self.client_name),
+                )
+            }
+            _ => None,
         };
 
         self.dispatch_inner(name, args, prefetched_windows, input_guard.as_deref_mut())
@@ -2076,9 +2088,7 @@ impl ClientSession {
                         .await?;
                 }
             }
-            if let Some(slot) = batch_activity
-                && slot.is_none()
-            {
+            if let Some(slot) = batch_activity {
                 let owned;
                 let ws = match prefetched_windows.as_deref() {
                     Some(w) => Some(w),
@@ -2088,12 +2098,19 @@ impl ClientSession {
                     }
                     None => None,
                 };
-                let label = self.activity_target_label(name, args, ws);
-                *slot = Some(self.daemon.activity.begin_for(
-                    activity::Activity::Controlling,
-                    &label,
-                    &self.client_name,
-                ));
+                let kind = self
+                    .overlay_activity(name, args, activity::Activity::Controlling, ws)
+                    .await;
+                // The first mutating step publishes; a later real-input step after background
+                // ones raises it to controlling (the tracker never lowers a state).
+                if slot.is_none() || kind == activity::Activity::Controlling {
+                    let label = self.activity_target_label(name, args, ws);
+                    *slot = Some(
+                        self.daemon
+                            .activity
+                            .begin_for(kind, &label, &self.client_name),
+                    );
+                }
             }
         }
         if let Some((resolved, notes)) = self.resolve_args_targets(name, args).await? {
@@ -2762,6 +2779,7 @@ impl ClientSession {
             })?;
         if win.focused {
             self.key_window = Some(key);
+            self.escalate_to_real_input(&win.class);
             return Ok(String::new());
         }
         if let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
@@ -2784,6 +2802,7 @@ impl ClientSession {
                 .any(|w| w.id == key && w.focused)
             {
                 self.key_window = Some(key);
+                self.escalate_to_real_input(&win.class);
                 return Ok(format!("focused `{}` first", win.class));
             }
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -2792,6 +2811,59 @@ impl ClientSession {
             "Focusing `{}` did not take{because}. No input was sent",
             win.class
         )
+    }
+
+    /// Auto mode is about to send real input: show the controlling border for the rest of the
+    /// call (the call was published as background work).
+    fn escalate_to_real_input(&mut self, class: &str) {
+        if self.escalation.is_none() {
+            self.escalation = Some(self.daemon.activity.begin_for(
+                activity::Activity::Controlling,
+                class,
+                &self.client_name,
+            ));
+        }
+    }
+
+    /// How the overlay should show `name(args)`, given its plain classification `kind`: work the
+    /// user cannot see (background input, a window on a hidden workspace, calls that read no
+    /// screen at all) is [`activity::Activity::Background`] (a corner badge, no border).
+    async fn overlay_activity(
+        &self,
+        name: &str,
+        args: &Value,
+        kind: activity::Activity,
+        windows: Option<&[WindowInfo]>,
+    ) -> activity::Activity {
+        use activity::Activity;
+        if matches!(
+            name,
+            "desktop_list_windows" | "desktop_cursor" | "desktop_review" | "desktop_wait"
+        ) || (is_mutating_tool(name) && is_background_call(name, args))
+        {
+            return Activity::Background;
+        }
+        let spec = args
+            .get("window_id")
+            .or_else(|| args.get("window"))
+            .and_then(Value::as_str)
+            .or_else(|| args.pointer("/target/window").and_then(Value::as_str))
+            .filter(|s| !s.is_empty() && *s != "all")
+            .or_else(|| self.window_key.as_deref().filter(|k| *k != "all"));
+        let (Some(spec), Some(windows)) = (spec, windows) else {
+            return kind;
+        };
+        // Keys and pointer-mode input go to the focused window, wherever the snapshot was.
+        if kind == Activity::Controlling && !is_background_call(name, args) {
+            return kind;
+        }
+        let Some(win) = windows_matching(windows, spec).first().copied() else {
+            return kind;
+        };
+        match self.daemon.backend.visible_workspaces().await {
+            Ok(Some(visible)) if !visible.contains(&win.workspace) => Activity::Background,
+            _ => kind,
+        }
     }
 
     /// After a real click: keys now belong to whichever window took focus.
@@ -7971,8 +8043,10 @@ mod tests {
         )
         .await;
         assert!(ok["isError"].is_null(), "{}", text_of(&ok));
+        // Background input publishes background work (a badge, never the orange border).
         let agg = activity::aggregate(&dir_ws);
-        assert_eq!(agg.state, activity::State::Controlling);
+        assert_ne!(agg.state, activity::State::Controlling);
+        assert_ne!(agg.state, activity::State::Idle);
         assert_eq!(agg.target, "calc");
         assert_eq!(agg.client, "bg-client");
         daemon_ws.shutdown();

@@ -140,10 +140,11 @@ state in `$XDG_RUNTIME_DIR/linux-desktop-mcp/` and everything below aggregates a
 The first observe/control call auto-starts `linux-desktop-mcp overlay`, a click-through
 wlr-layer-shell frame (5 px, every output, empty input region so it never eats clicks):
 
-| State | Colour | When |
+| State | Shown as | When |
 | --- | --- | --- |
-| observing | blue `#3B82F6` | `desktop_snapshot` / `desktop_list_windows` / `desktop_get_text` |
-| controlling | orange `#F97316` | any input or focus tool (including the follow-up snapshot) |
+| background | teal corner badge "AGENT WORKING IN BACKGROUND", no border | background (AT-SPI) input, any call on a window on a hidden workspace, and calls that read no screen (`desktop_list_windows`, `desktop_cursor`, `desktop_review`, `desktop_wait`): your keyboard and mouse are untouched, keep working |
+| observing | blue `#3B82F6` border | `desktop_snapshot` / `desktop_get_text` / screenshots of a window you can see |
+| controlling | orange `#F97316` border | real keyboard/mouse input or focus (including auto mode falling back to real input): hands off |
 | stopped | red `#EF4444` | the panic-stop file exists, even when idle |
 | idle | none | 2 s after the last activity |
 
@@ -156,7 +157,7 @@ border at the screen edges; the default window-region captures do not (window ga
 ### Status for bars
 
 ```
-linux-desktop-mcp status            # idle | observing | controlling (kitty) | STOPPED
+linux-desktop-mcp status            # idle | background | observing | controlling (kitty) | STOPPED
 linux-desktop-mcp status --waybar   # {"text":"🤖","tooltip":"Agent controlling: kitty","class":"controlling"}
 linux-desktop-mcp status --waybar --follow   # re-prints only on change (250 ms poll)
 ```
@@ -171,6 +172,7 @@ Waybar module (no `interval`, uses `--follow`):
 ```
 
 ```css
+#custom-agent.background  { color: #0f766e; }
 #custom-agent.observing   { color: #3b82f6; }
 #custom-agent.controlling { color: #f97316; }
 #custom-agent.stopped     { color: #ef4444; }
