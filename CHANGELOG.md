@@ -47,6 +47,8 @@ All notable changes to this project are documented here. The format follows
   (every child 0x0) and GTK3 never maps or allocates new widgets (not showing, default 1x1). Such named
   elements are now listed (background press and `desktop_get_text` work; pointer clicks are refused: they
   have no position). An inactive tab's content stays hidden (it keeps its real size).
+- A background action never leaves the user's screen switched: when the app takes focus (Qt opens combo
+  popups as new windows, which Hyprland focuses), focus goes back to the user's window, with a note.
 - `desktop_wait_for` accepts `target` together with `window` (the window scopes the element).
 - A window asked for by a title it had earlier (apps retitle: "Account" -> "LOADED") resolves to that window,
   with a note.

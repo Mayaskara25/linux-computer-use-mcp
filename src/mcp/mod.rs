@@ -255,6 +255,29 @@ fn is_mutating_tool(name: &str) -> bool {
 /// presses, 600 ms apart never did) even though each `DoAction` reported success.
 const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 400;
 
+/// After a background action on `target_id`: the window the user had focused, when focus has
+/// since moved to the target's process or workspace (the app took the user's screen).
+fn focus_to_restore<'a>(
+    target_id: &str,
+    before: &'a [WindowInfo],
+    after: &[WindowInfo],
+) -> Option<&'a WindowInfo> {
+    let target = after
+        .iter()
+        .find(|w| w.id == target_id)
+        .or_else(|| before.iter().find(|w| w.id == target_id))?;
+    let prev = before.iter().find(|w| w.focused)?;
+    let now = after.iter().find(|w| w.focused)?;
+    let prev_is_target = prev.id == target.id
+        || (prev.pid.is_some() && prev.pid == target.pid)
+        || prev.workspace == target.workspace;
+    let now_is_target = now.id == target.id
+        || (now.pid.is_some() && now.pid == target.pid)
+        || now.workspace == target.workspace;
+    (now.id != prev.id && now_is_target && !prev_is_target && after.iter().any(|w| w.id == prev.id))
+        .then_some(prev)
+}
+
 /// New windows (not in `before`) of the same process as `target_id` that are on a different
 /// workspace than it: popups/dialogs a background action opened on the user's workspace.
 fn windows_to_rehome<'a>(
@@ -726,9 +749,9 @@ fn resolve_past_titles(
     let mut out = args.clone();
     let mut notes: Vec<String> = Vec::new();
     let mut fix = |obj: &mut Value| {
-        for key in ["window", "window_id"] {
-            if let Some(spec) = obj.get(key).and_then(Value::as_str)
-                && let Some(w) = resolve(spec)
+        let mut fix_one = |slot: &mut Value, by_title: bool| {
+            if let Some(spec) = slot.as_str().map(str::to_string)
+                && let Some(w) = resolve(&spec)
             {
                 let note = format!(
                     "(window `{spec}` is now titled {:?}: used it, {})",
@@ -737,8 +760,27 @@ fn resolve_past_titles(
                 if !notes.contains(&note) {
                     notes.push(note);
                 }
-                obj[key] = Value::String(w.id.clone());
+                *slot = Value::String(if by_title {
+                    w.title.clone()
+                } else {
+                    w.id.clone()
+                });
             }
+        };
+        for key in ["window", "window_id"] {
+            match obj.get_mut(key) {
+                Some(v) if v.is_string() => fix_one(v, false),
+                // wait_for's `window: {title}` condition.
+                Some(v) if v.is_object() => {
+                    if let Some(t) = v.get_mut("title") {
+                        fix_one(t, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = obj.get_mut("target").and_then(|t| t.get_mut("window")) {
+            fix_one(t, false);
         }
     };
     fix(&mut out);
@@ -2278,10 +2320,25 @@ impl ClientSession {
                     self.recent_action_settled_ms = ms;
                 }
             }
-            if let (Some(key), Some(before)) = (bg_window, windows_before)
-                && let Some(note) = self.rehome_new_windows(&key, &before).await
-            {
-                append_text(content, &note);
+            if let (Some(key), Some(before)) = (bg_window, windows_before) {
+                if let Some(note) = self.rehome_new_windows(&key, &before).await {
+                    append_text(content, &note);
+                }
+                // A background action must not take the user's screen: an app that grabbed
+                // focus (Qt opens combo popups as new windows, which the compositor focuses,
+                // switching workspace) gives it back to the window the user had.
+                if let Ok(after) = self.daemon.backend.list_windows().await
+                    && let Some(prev) = focus_to_restore(&key, &before, &after)
+                    && self.daemon.backend.focus_window(&prev.id).await.is_ok()
+                {
+                    append_text(
+                        content,
+                        &format!(
+                            "(the app took focus during the background action; gave it back to `{}`)",
+                            prev.class
+                        ),
+                    );
+                }
             }
         }
         result
@@ -5311,6 +5368,25 @@ mod tests {
     }
 
     #[test]
+    fn focus_taken_by_a_background_app_goes_back_to_the_user() {
+        let user = win("0xa", "kitty", "1", true);
+        let mut app = win("0xb", "python3", "9", false);
+        app.pid = Some(42);
+        let mut popup = win("0xc", "python3", "9", true);
+        popup.pid = Some(42);
+        let before = vec![user.clone(), app.clone()];
+        let mut user_after = user.clone();
+        user_after.focused = false;
+        let after = vec![user_after.clone(), app.clone(), popup];
+        assert_eq!(focus_to_restore("0xb", &before, &after).unwrap().id, "0xa");
+        // Focus unchanged, or moved by the user to an unrelated window: left alone.
+        assert!(focus_to_restore("0xb", &before, &before).is_none());
+        let mut other = win("0xd", "firefox", "3", true);
+        other.pid = Some(9);
+        assert!(focus_to_restore("0xb", &before, &[user_after, app, other]).is_none());
+    }
+
+    #[test]
     fn windows_are_found_by_an_earlier_title() {
         let mut app = win("0xb", "gtk3_app.py", "9", false);
         app.title = "Account".into();
@@ -5327,6 +5403,14 @@ mod tests {
             json!({"actions": [{"tool": "desktop_snapshot", "args": {"window_id": "account"}}]});
         let (args, _) = resolve_past_titles(&past, &now, &batch).unwrap();
         assert_eq!(args["actions"][0]["args"]["window_id"], "0xb");
+        let (args, _) = resolve_past_titles(
+            &past,
+            &now,
+            &json!({"window": {"title": "Account"}, "target": {"name": "x", "window": "Account"}}),
+        )
+        .unwrap();
+        assert_eq!(args["window"]["title"], "LOADED");
+        assert_eq!(args["target"]["window"], "0xb");
         // A title that still matches, or never existed, is left alone.
         assert!(resolve_past_titles(&past, &now, &json!({"window": "LOADED"})).is_none());
         assert!(resolve_past_titles(&past, &now, &json!({"window": "Signup"})).is_none());
