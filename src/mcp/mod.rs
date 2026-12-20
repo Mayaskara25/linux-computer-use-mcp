@@ -1,3 +1,4 @@
+mod journal;
 mod targets;
 pub mod tools;
 
@@ -1422,6 +1423,8 @@ pub struct ClientSession {
     /// Element IDs that appeared in this session's tool output: only these may be acted on, so a
     /// guessed ID cannot hit an element the agent never saw.
     pub(super) shown_ids: HashSet<String>,
+    /// Input actions of this session, for `desktop_review`.
+    journal: journal::Journal,
 }
 
 impl ClientSession {
@@ -1447,6 +1450,7 @@ impl ClientSession {
             recent_action_settled_ms: 0,
             key_window: None,
             shown_ids: HashSet::new(),
+            journal: journal::Journal::default(),
         }
     }
 
@@ -1973,6 +1977,156 @@ impl ClientSession {
         prefetched_windows: Option<Vec<WindowInfo>>,
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
+        let journal_ctx = if is_mutating_tool(name) {
+            Some(self.journal_begin(name, args).await)
+        } else {
+            None
+        };
+        let result = self
+            .exec_resolved_journaled(name, args, prefetched_windows, input)
+            .await;
+        if let Some(ctx) = journal_ctx {
+            self.journal_end(ctx, &result);
+        }
+        result
+    }
+
+    /// Record what an input action is about to do (see [`journal`]).
+    async fn journal_begin(&mut self, name: &str, args: &Value) -> journal::Entry {
+        let target = args
+            .get("element_id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.elements.get(id))
+            .map(|el| journal::Target {
+                role: el.role.clone(),
+                name: el.match_name().to_string(),
+                bus: el.bus.clone(),
+                path: el.path.clone(),
+            });
+        let before = match &target {
+            Some(t) if !t.bus.is_empty() && !cfg!(test) => match self.daemon.ensure_a11y().await {
+                Ok(a11y) => a11y.element_brief(&t.bus, &t.path).await,
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let windows = self
+            .daemon
+            .backend
+            .list_windows()
+            .await
+            .ok()
+            .map(|ws| ws.iter().map(journal::Win::from_info).collect());
+        if self.journal.baseline.is_none()
+            && let Some(key) = self.window_key.clone().filter(|k| k != "all")
+            && !self.elements.is_empty()
+        {
+            self.journal.baseline = Some(journal::Baseline {
+                window: key,
+                first_seq: self.journal.upcoming_seq(),
+                keys: self
+                    .elements
+                    .elements()
+                    .iter()
+                    .map(|e| (e.bus.clone(), e.path.clone()))
+                    .collect(),
+            });
+        }
+        journal::Entry {
+            seq: 0,
+            tool: name.to_string(),
+            ask: journal::describe_ask(name, args, target.as_ref()),
+            target,
+            outcome: Ok(String::new()),
+            before,
+            windows,
+        }
+    }
+
+    fn journal_end(&mut self, mut entry: journal::Entry, result: &Result<Vec<Value>>) {
+        entry.outcome = match result {
+            Ok(content) => Ok(content
+                .first()
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .and_then(|t| t.lines().next())
+                .unwrap_or("")
+                .to_string()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        entry.seq = self.journal.next_seq();
+        self.journal.push(entry);
+    }
+
+    /// `desktop_review`: the journal since the last review, with each target's state now.
+    async fn tool_review(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let (entries, skipped) = self.journal.take_for_review(all);
+        let a11y = if cfg!(test) {
+            None
+        } else {
+            self.daemon.ensure_a11y().await.ok()
+        };
+        let mut cache: HashMap<(String, String), Option<crate::a11y::ElemBrief>> = HashMap::new();
+        let mut now_states = Vec::with_capacity(entries.len());
+        for e in &entries {
+            let now = match (&e.target, &a11y) {
+                (Some(t), Some(a)) if !t.bus.is_empty() => {
+                    let key = (t.bus.clone(), t.path.clone());
+                    if let Some(v) = cache.get(&key) {
+                        Some(v.clone())
+                    } else {
+                        let v = a.element_brief(&t.bus, &t.path).await;
+                        cache.insert(key, v.clone());
+                        Some(v)
+                    }
+                }
+                _ => None,
+            };
+            now_states.push(now);
+        }
+        let current: Option<Vec<journal::Win>> = self
+            .daemon
+            .backend
+            .list_windows()
+            .await
+            .ok()
+            .map(|ws| ws.iter().map(journal::Win::from_info).collect());
+        // What appeared inside the session window since the first reviewed action.
+        let mut appeared = None;
+        if let Some(base) = self.journal.baseline.take()
+            && let (Some(a), Ok(ws)) = (&a11y, self.daemon.backend.list_windows().await)
+            && let Some(win) = ws.iter().find(|w| w.id == base.window)
+            && let Ok(snap) = a
+                .snapshot_window_in(Some(win), &ws, 500, crate::a11y::DEFAULT_MAX_DEPTH)
+                .await
+        {
+            let new: Vec<(String, String)> = snap
+                .elements
+                .elements()
+                .iter()
+                .filter(|e| !base.keys.contains(&(e.bus.clone(), e.path.clone())))
+                .map(|e| (e.role.clone(), e.match_name().to_string()))
+                .collect();
+            appeared = journal::appeared_line(&format!("`{}`", win.class), base.first_seq, &new);
+        }
+        let text = journal::render(
+            &entries,
+            skipped,
+            &now_states,
+            current.as_deref(),
+            appeared.as_deref(),
+        );
+        Ok(vec![json!({ "type": "text", "text": text })])
+    }
+
+    async fn exec_resolved_journaled(
+        &mut self,
+        name: &str,
+        args: &Value,
+        prefetched_windows: Option<Vec<WindowInfo>>,
+        input: Option<&mut InputState>,
+    ) -> Result<Vec<Value>> {
         let background = is_background_call(name, args);
         // `settle: auto` (default): watch the target app's AT-SPI events from before the action.
         // An explicit `action_settle_ms` keeps the fixed wait.
@@ -2074,6 +2228,7 @@ impl ClientSession {
             "desktop_zoom" => self.tool_zoom(args).await,
             "desktop_ocr" => self.tool_ocr(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
+            "desktop_review" => self.tool_review(args).await,
             "desktop_wait" => self.tool_wait(args).await,
             "desktop_cursor" => self.tool_cursor().await,
             "desktop_focus" => {
@@ -4735,7 +4890,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
 
         let wins = srv
             .handle_request(json!({

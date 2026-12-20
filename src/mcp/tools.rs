@@ -95,6 +95,11 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "desktop_review",
+            "description": "After a task: your input actions, each target's state now, windows opened/closed. Text.",
+            "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" } } }
+        },
+        {
             "name": "desktop_cursor",
             "description": "Cursor position vs. where the agent last put it (user_moved = human took over).",
             "inputSchema": { "type": "object", "properties": {} }
@@ -333,8 +338,9 @@ mod tests {
     /// Serialized `tools/list` size before the token-reduction work (11 tools, verbose text).
     const BYTES_BEFORE: usize = 6924;
 
-    /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor).
-    const BYTES_BUDGET: usize = 12400;
+    /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor)
+    /// plus `desktop_review` (0.3.2).
+    const BYTES_BUDGET: usize = 12650;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -345,7 +351,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -364,6 +370,7 @@ mod tests {
             "desktop_zoom",
             "desktop_ocr",
             "desktop_cursor",
+            "desktop_review",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }

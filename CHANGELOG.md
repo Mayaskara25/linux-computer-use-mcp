@@ -13,6 +13,12 @@ All notable changes to this project are documented here. The format follows
 - **Off-screen page elements:** name-target and wait walks keep web-document elements outside the visible area
   (scrolled away, or not laid out on a hidden workspace), and press them through AT-SPI without scrolling. They
   are never clicked at coordinates. Snapshots say how many page elements lie outside the view.
+- **`desktop_review`: a text action journal.** The server records each input action of a session (what was
+  asked, how it ran, the target's state before it, the windows before it). `desktop_review` lists the actions
+  since the last review with each target's state now (text, value, checked, selected option, renamed, gone),
+  windows opened/closed/retitled after each action, which window keys went to, failures, and what appeared
+  inside the window since the first reviewed action (an in-page panel, a message). One text call after a task
+  instead of screenshots; it shows side effects such as an accidental "Bookmark this page" press.
 - `target.near`: among several matches, pick the one closest to an element mentioning this text (same row
   first), e.g. `{name: "Details", role: "btn", near: "Order #4821"}`.
 - `serve --vision-only` (or `LINUX_DESKTOP_MCP_VISION_ONLY=1`): snapshots carry only a screenshot and input

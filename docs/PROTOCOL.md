@@ -148,6 +148,7 @@ All tools are invoked via `"method": "tools/call"` with `"params": { "name": "<t
 | `desktop_ocr` | Run Tesseract OCR over the screen, window, or region returning word/line boxes. | `[0.2.1 live]` |
 | `desktop_wait_for` | Poll until a `target` or `window` `appears`, `disappears`, becomes `enabled`/`focused`, or matches `value`. | `[0.2.1 live]` |
 | `desktop_cursor` | Compositor cursor position vs. the last position this daemon placed the pointer. | `[0.3]` |
+| `desktop_review` | This session's input actions since the last review, with each target's state now and the windows opened or closed after them (see Action journal). | `[0.3.2]` |
 
 `desktop_cursor` result:
 ```json
@@ -187,6 +188,8 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 - `true`: real input (presses still prefer AT-SPI actions).
 
 **Background reach `[0.3.2]`:** `desktop_type` into a non-editable dropdown selects the option of that name (AT-SPI `Selection`, verified). Name targets also match web-page elements outside the visible area, which are pressed through AT-SPI and never clicked; `target.near` (text) picks, among several matches, the one closest to an element mentioning it (same row first). `serve --vision-only` disables the tree: snapshots carry a screenshot only, and `element_id`/`target` fail with `vision-only mode`.
+
+**Action journal `[0.3.2]`:** `desktop_review` (`all?: bool`, read-only) reports, as text, this session's input actions since the last review (or all, most recent 40): each one's request and first reply line or error; for element actions, the target's state now against before; windows opened, closed or retitled after each action; for keys, the window that had focus; and elements that appeared in the session window since the first reviewed action. Password text is never shown.
 
 **Input safety `[0.3.1]`:** an `element_id` that never appeared in this session's output fails with `was never shown to you` (IDs are not sequential, so a guessed ID can be any element). Keystrokes (`desktop_hotkey`, `desktop_type` without an element) fail with `Keyboard focus moved to` when another window took focus since the session last focused or clicked one, because the user may be typing there.
 

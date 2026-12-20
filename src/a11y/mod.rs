@@ -233,6 +233,19 @@ impl ElementText {
     }
 }
 
+/// One element's state as the action journal records it (see [`A11yClient::element_brief`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElemBrief {
+    pub name: String,
+    pub text: Option<String>,
+    pub value: Option<f64>,
+    pub checked: bool,
+    pub selected: bool,
+    pub expanded: Option<bool>,
+    /// A dropdown's chosen option (read from its list's `Selection`).
+    pub chosen: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SnapshotLimits {
     max_elements: usize,
@@ -1305,6 +1318,74 @@ impl A11yClient {
             }
         }
         (!out.is_empty()).then(|| out.join(" | "))
+    }
+
+    /// A short state read of one element for the action journal: `None` when it is gone
+    /// (defunct, or no longer answering).
+    pub async fn element_brief(&self, bus: &str, path: &str) -> Option<ElemBrief> {
+        let fut = async {
+            let states = get_state(&self.conn, bus, path).await;
+            if states.is_empty() || has_state(&states, STATE_DEFUNCT) {
+                return None;
+            }
+            let (name, text, value) = tokio::join!(
+                get_name(&self.conn, bus, path),
+                get_text_prefix(&self.conn, bus, path, 81, true),
+                get_value(&self.conn, bus, path)
+            );
+            let text = text.filter(|t| !t.is_empty());
+            let chosen = if text.is_none() && value.is_none() {
+                self.chosen_option(bus, path).await
+            } else {
+                None
+            };
+            Some(ElemBrief {
+                chosen,
+                name: name.split_whitespace().collect::<Vec<_>>().join(" "),
+                text,
+                value,
+                checked: has_state(&states, STATE_CHECKED),
+                selected: has_state(&states, STATE_SELECTED),
+                expanded: if has_state(&states, STATE_EXPANDED) {
+                    Some(true)
+                } else if has_state(&states, STATE_COLLAPSED) {
+                    Some(false)
+                } else {
+                    None
+                },
+            })
+        };
+        tokio::time::timeout(Duration::from_millis(600), fut)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The selected child's name of `(bus, path)`'s first child list (a dropdown's option).
+    async fn chosen_option(&self, bus: &str, path: &str) -> Option<String> {
+        let children = get_children(&self.conn, bus, path).await.ok()?;
+        let (lbus, lpath) = children.into_iter().next()?;
+        let lbus = if lbus.is_empty() {
+            bus.to_string()
+        } else {
+            lbus
+        };
+        let reply = self
+            .conn
+            .call_method(
+                Some(lbus.as_str()),
+                lpath.as_str(),
+                Some("org.a11y.atspi.Selection"),
+                "GetSelectedChild",
+                &(0i32,),
+            )
+            .await
+            .ok()?;
+        let (cbus, cpath): (String, zbus::zvariant::OwnedObjectPath) =
+            reply.body().deserialize().ok()?;
+        let cbus = if cbus.is_empty() { lbus } else { cbus };
+        let name = get_name(&self.conn, &cbus, cpath.as_str()).await;
+        (!name.trim().is_empty()).then(|| name.trim().to_string())
     }
 
     /// Whether the object currently has `STATE_SHOWING` (`None` if it cannot be queried).

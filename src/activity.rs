@@ -417,6 +417,7 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_wait_for"
         | "desktop_zoom"
         | "desktop_ocr"
+        | "desktop_review"
         | "desktop_cursor" => Some(Activity::Observing),
         "desktop_batch" => {
             let mut result = None;
