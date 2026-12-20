@@ -80,6 +80,8 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Canvas over approval prompts:** canvas items are hidden while a screen-request card is showing,
+  so an agent can't cover the card's reason or steps with its own text while the click lands on Allow.
 - **Profiles for runtime classes:** windows whose class names a runtime rather than an app (`python3`,
   `java`, `electron`, `wine`, …) get no learned profile, so one PyQt or Swing app's measurements are
   not applied to every other app on that runtime.

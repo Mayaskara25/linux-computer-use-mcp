@@ -1373,6 +1373,24 @@ struct CanvasItemEntry {
 
 type OutputPlacement = (wl_output::WlOutput, (i32, i32), (i32, i32));
 
+/// Which canvas items to put on screen. None while a screen-request prompt card is showing: canvas
+/// surfaces share its layer and stack above it, so an agent could otherwise cover the card's reason
+/// and steps with its own text while the user's click still lands on the real Allow button. Items
+/// of a locked connection stay hidden too. Hidden items are kept and come back afterwards.
+fn visible_canvas_keys<'a>(
+    keys: impl Iterator<Item = &'a CanvasItemKey>,
+    locked: &HashMap<u64, bool>,
+    prompt_showing: bool,
+) -> Vec<usize> {
+    if prompt_showing {
+        return Vec::new();
+    }
+    keys.enumerate()
+        .filter(|(_, k)| !locked.get(&k.0).copied().unwrap_or(false))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 struct DesiredCanvasSurf {
     key: CanvasItemKey,
     output: wl_output::WlOutput,
@@ -1716,7 +1734,13 @@ impl Overlay {
         } else {
             None
         };
+        let prompt_was_showing = self.active_prompt.is_some();
         self.update_prompt(prompt, qh);
+        if self.active_prompt.is_some() != prompt_was_showing {
+            // Hide canvas items under a new prompt card / bring them back when it closes.
+            self.canvas_coalescer.mark_dirty();
+            self.sync_canvas_surfaces(qh);
+        }
     }
 
     fn has_configured_surface(&self) -> bool {
@@ -1927,14 +1951,12 @@ impl Overlay {
     }
 
     fn sync_canvas_surfaces(&mut self, qh: &QueueHandle<Self>) {
-        // Determine visible items (filtering out connections currently locked).
-        let visible_indices: Vec<usize> = self
-            .canvas_items
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !self.canvas_locked.get(&e.key.0).copied().unwrap_or(false))
-            .map(|(i, _)| i)
-            .collect();
+        // Determine visible items (none while a prompt card shows; not those of locked connections).
+        let visible_indices = visible_canvas_keys(
+            self.canvas_items.iter().map(|e| &e.key),
+            &self.canvas_locked,
+            self.active_prompt.is_some(),
+        );
 
         if visible_indices.is_empty() {
             self.clear_canvas_surfaces();
@@ -3305,6 +3327,25 @@ mod tests {
         drop(first);
         assert!(!overlay_running(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prompt_card_hides_every_canvas_item_and_lock_hides_its_connection() {
+        let keys: Vec<CanvasItemKey> = vec![
+            (1, 10, "bubble".into()),
+            (1, 10, "fake-steps".into()),
+            (2, 11, "other".into()),
+        ];
+        let mut locked = HashMap::new();
+        assert_eq!(
+            visible_canvas_keys(keys.iter(), &locked, false),
+            vec![0, 1, 2]
+        );
+        // A pending screen request's card: nothing of any session's canvas may cover it.
+        assert!(visible_canvas_keys(keys.iter(), &locked, true).is_empty());
+        locked.insert(1, true);
+        assert_eq!(visible_canvas_keys(keys.iter(), &locked, false), vec![2]);
+        assert!(visible_canvas_keys(keys.iter(), &locked, true).is_empty());
     }
 
     #[test]

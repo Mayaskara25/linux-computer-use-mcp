@@ -232,6 +232,7 @@ Rules:
 - **Input region:** surfaces are click-through except the `[Stop]`, `[×]` and choice buttons.
 - **`[Stop]`** engages the panic stop in the daemon itself (same code path as `linux-desktop-mcp stop`), then emits `overlay.stop`. It does not depend on the client reacting.
 - **Lock:** while the session is locked, canvas calls are refused and existing items are hidden; they reappear after unlock if their TTL hasn't expired.
+- **Screen-request prompts:** while a `desktop_request_screen` card is showing, every session's canvas items are hidden (calls still succeed), so nothing can cover the card's reason or steps; they reappear when it closes if their TTL hasn't expired.
 - **Limits & identity:** at most 16 simultaneous items per session (updating an existing `id` reuses its slot), max 2000 characters of text and 6 choices per bubble. Canvas surfaces are rendered in a cool slate/cyan style with a mandatory `"agent"` tag (never WP1's pulsing amber screen-request style), and choice clicks can never approve or deny a pending screen request.
 
 Example when no overlay renderer is connected (`capabilities.desktop.overlayCanvas: false`):
