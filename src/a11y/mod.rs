@@ -199,6 +199,9 @@ pub struct ElementText {
     pub name: String,
     pub text: Option<String>,
     pub value: Option<f64>,
+    /// For an element without text of its own (a table row, list item, card): its descendants'
+    /// names in order, e.g. a row's cells.
+    pub contents: Option<String>,
 }
 
 impl ElementText {
@@ -221,6 +224,10 @@ impl ElementText {
         if let Some(v) = self.value {
             out.push_str("\nvalue: ");
             out.push_str(&format_number(v));
+        }
+        if let Some(c) = &self.contents {
+            out.push_str("\ncontents: ");
+            out.push_str(&cap(c, max_chars));
         }
         out
     }
@@ -1248,11 +1255,56 @@ impl A11yClient {
         let (name, text, value) = tokio::time::timeout(Duration::from_secs(2), fut)
             .await
             .context("AT-SPI2 text read timed out (2s)")?;
+        let text = text.filter(|t| !t.is_empty());
+        let contents = if text.is_none() && value.is_none() {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.descendant_names(bus, path, max_chars),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         Ok(ElementText {
             name,
-            text: text.filter(|t| !t.is_empty()),
+            text,
             value,
+            contents,
         })
+    }
+
+    /// Names of `(bus, path)`'s descendants in document order (depth <= 3, <= 80 nodes), skipping
+    /// empty names and a name repeated by its own child (a cell named after its button).
+    async fn descendant_names(&self, bus: &str, path: &str, max_chars: usize) -> Option<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut stack: Vec<(String, String, usize)> = vec![(bus.to_string(), path.to_string(), 0)];
+        let mut visited = 0usize;
+        let mut chars = 0usize;
+        while let Some((b, p, depth)) = stack.pop() {
+            visited += 1;
+            if visited > 80 || chars > max_chars {
+                break;
+            }
+            if depth > 0 {
+                let name = get_name(&self.conn, &b, &p).await;
+                let name = name.trim();
+                if !name.is_empty() && out.last().is_none_or(|l| l != name) {
+                    chars += name.len() + 3;
+                    out.push(name.to_string());
+                }
+            }
+            if depth < 3
+                && let Ok(children) = get_children(&self.conn, &b, &p).await
+            {
+                for (cb, cp) in children.into_iter().rev() {
+                    let cb = if cb.is_empty() { b.clone() } else { cb };
+                    stack.push((cb, cp.as_str().to_string(), depth + 1));
+                }
+            }
+        }
+        (!out.is_empty()).then(|| out.join(" | "))
     }
 
     /// Whether the object currently has `STATE_SHOWING` (`None` if it cannot be queried).
@@ -1521,6 +1573,23 @@ impl A11yClient {
     /// Pick the option named `text` in a non-editable dropdown `(bus, combo)`: exact match
     /// (case-insensitive), else the only option containing it. Returns the chosen option's name.
     pub async fn select_combo_by_text(
+        &self,
+        bus: &str,
+        combo: &str,
+        text: &str,
+    ) -> std::result::Result<String, String> {
+        // Firefox fills a dropdown's option list lazily: the first read can come back empty or
+        // the first selection not take, so one retry follows any failure but a clean miss.
+        match self.select_combo_by_text_once(bus, combo, text).await {
+            Err(e) if !e.starts_with("no single option") => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.select_combo_by_text_once(bus, combo, text).await
+            }
+            other => other,
+        }
+    }
+
+    async fn select_combo_by_text_once(
         &self,
         bus: &str,
         combo: &str,
@@ -4558,8 +4627,18 @@ mod tests {
             name: "Save".into(),
             text: Some("abcdefghij".into()),
             value: Some(5.0),
+            contents: None,
         };
         assert_eq!(t.format(100), "name: Save\ntext: abcdefghij\nvalue: 5");
+        let row = ElementText {
+            name: "Order #4821".into(),
+            contents: Some("Order #4821 | $167.00 | Details | Shipped via UPS".into()),
+            ..Default::default()
+        };
+        assert!(
+            row.format(200)
+                .ends_with("contents: Order #4821 | $167.00 | Details | Shipped via UPS")
+        );
         assert_eq!(t.format(4), "name: Save\ntext: abcd…\nvalue: 5");
         assert_eq!(
             ElementText {

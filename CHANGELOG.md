@@ -18,8 +18,12 @@ All notable changes to this project are documented here. The format follows
 - `serve --vision-only` (or `LINUX_DESKTOP_MCP_VISION_ONLY=1`): snapshots carry only a screenshot and input
   takes only coordinates, for apps without a usable tree or to compare with classic screenshot agents.
 
+- `desktop_get_text` on an element without text of its own (a table row, list item, card) adds `contents:`, its
+  descendants' names in order, so a row's updated cells can be read.
+
 ### Fixed
 - Firefox reports no actions for an off-screen element until asked once: an empty action list is re-read once.
+- Dropdown selection retries once: Firefox fills a dropdown's option list lazily.
 - **Name targets search the snapshot's window** in auto and background mode (only `pointer: true` searches the
   focused window). They searched the focused window before, so with a terminal focused, `target: {name:
   "Bookmarks"}` found nothing in the snapshotted Firefox. A dialog the same app opened and focused is searched
