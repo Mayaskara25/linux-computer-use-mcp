@@ -2,8 +2,8 @@
 
 For a coding agent picking this up without the conversation that produced it. Read it whole first, then
 `docs/PLAN-0.4.md` (ground rules, codebase map) and `docs/PROTOCOL.md` §4 (`desktop_request_screen`). Work
-on one branch, `handover`, from `main`. Where a decision belongs to the maintainer it is under **Open
-questions**: ask, do not guess.
+on one branch, `handover`, from `main`. The maintainer's decisions are under **Decisions** at the end; if
+something else needs a product decision, ask, do not guess.
 
 ## Why
 
@@ -27,8 +27,8 @@ No fixed cap and no countdown bar. How long a task takes depends on the app and 
 - The agent **updates the estimate** while it works, whenever the app's responses change its view of the
   remaining work (`desktop_request_screen {"request_id", "estimate_s"}`). Each update replaces the remaining
   estimate; it can go up or down.
-- If the estimate runs out with no update, the overlay shows "agent's estimate passed" for a short grace
-  (15 s). Without an update in that time the handover ends and the screen goes back to the user. This is
+- If the estimate runs out with no update, the overlay shows "agent's estimate passed" for a grace of
+  **15 s** (decided; a constant, `HANDOVER_GRACE`). Without an update in that time the handover ends and the screen goes back to the user. This is
   the only automatic end: an agent that keeps updating keeps the screen, an agent that stalls or forgets
   loses it.
 - One update may set at most 1800 s (sanity bound on a single value, not a cap on the handover).
@@ -52,6 +52,9 @@ The agent learns of the grant from the `screen` event (`screen.handover`) and fr
 result, which asks it to send `estimate_s` within 20 s (else the handover ends).
 
 **During a handover:**
+- The screen **switches to the agent's workspace** (as a step lease does today) and its window is focused; the
+  agent's window is not moved. When the handover ends, the user's workspace, focused window and pointer come
+  back (decided).
 - Shown on screen: the controlling border plus a badge "AGENT HAS THE SCREEN · ~N min left (estimate)" and a
   Take back button (input region = that button only).
 - The agent's real input goes to its window without screen requests. Input aimed at any other window, focus
@@ -64,13 +67,42 @@ result, which asks it to send `estimate_s` within 20 s (else the handover ends).
 existing `RestoreGuard` path, then notify "Agent finished" or the reason):
 1. the agent calls `desktop_request_screen {"request_id", "done": true}`;
 2. the user presses the take-back hotkey (`linux-desktop-mcp takeback`: safe for anyone to run, it only ends
-   handovers), clicks Take back, or moves the pointer away from where the agent last put it (existing
-   `pointer_moved_away` rule, so grabbing the mouse is enough);
+   handovers) or clicks Take back. **Pointer movement does not end a handover** (decided: a nudge of the
+   mouse must not stop a long task). Unlike a step lease, `pointer_moved_away` is not checked; the agent's
+   next click moves the pointer where it needs it anyway. The badge says "Take back: SUPER+SHIFT+H or click
+   here" so the way out is always visible;
 3. the estimate plus grace passes without an update;
 4. panic stop, screen lock, the agent's session disconnecting, or its window closing.
 
 After the end, the agent's next real-input call gets `Input blocked: handover ended (<reason>)`, so it knows
 to continue in the background or ask again.
+
+## Escalation rule: one background try, then hand over (decided)
+
+Background input stays the first choice, but it only has to be honest, not clever. The server should not
+grow more per-app workarounds to make background input succeed; when it fails, the agent is pointed at real
+input.
+
+- **One honest try.** A background action whose effect the server can check (a radio or checkbox state, a
+  text field's value, a window or dialog that should appear) is checked once after it runs. When the check
+  fails, or the action reported success but the server cannot check it and the agent's next look shows no
+  change, the result says so plainly. It never reports success for an action that did not take.
+- **Then escalate, without more background attempts.** The refusal names the way to real input:
+  - window on a **visible** workspace: auto mode already falls back to real input; keep that.
+  - window on a **hidden** workspace: one or two clicks → a step request (as now); more real input ahead
+    (a file upload, a multi-step dialog, a page that ignored background clicks) → a **handover** request.
+    The refusal text says which, e.g. "…needs real input. If more steps will need it, ask for a handover:
+    desktop_request_screen with mode "handover", reason and estimate_s."
+- **Nudge from repetition.** When one session has had 2 step requests approved within 5 minutes for the
+  same window, the next step request's card also shows **Let it finish** (even without `estimate_s`; the
+  agent is then asked for an estimate as in a user-offered handover), and the tool result of the second
+  approved lease adds a one-line hint to ask for a handover next time.
+- **Server instructions** (the MCP `instructions` text and the `desktop_request_screen` description) get one
+  sentence: "Try background input once; if it does not take, use real input: a step request for a click or
+  two, a handover for more."
+
+Existing background workarounds stay where they already work and are covered by tests; this rule is about
+what to do next time, not about removing them.
 
 ## Where it goes (codebase map)
 
@@ -93,7 +125,10 @@ to continue in the background or ask again.
 2. **Overlay:** Hand over / Let it finish buttons on the card, the handover badge with estimate text and Take
    back, the session-picker card for `linux-desktop-mcp handover`. Reuse WP1's prompt rendering and click path;
    canvas items stay hidden while any approval card is up (existing rule).
-3. **CLI and docs:** `handover` / `takeback` subcommands; README section with a Hyprland bind example
+3. **Escalation rule:** the refusal texts and hints above (background press/type failures, the radio check,
+   the address-bar submit failure, `check_key_focus` refusals on a hidden window), the repetition nudge, and
+   the instructions sentence. Keep the tool-schema byte budget test passing.
+4. **CLI and docs:** `handover` / `takeback` subcommands; README section with a Hyprland bind example
    (`bind = SUPER, H, exec, linux-desktop-mcp handover` and `SUPER SHIFT, H` for `takeback`); PROTOCOL §4
    rows and the `screen.handover` event; CHANGELOG.
 
@@ -104,8 +139,14 @@ to continue in the background or ask again.
   request, from another session it is refused.
 - Estimate update replaces the remaining time; expiry + grace ends it with reason `estimate passed`; an update
   inside the grace keeps it.
-- `done: true`, take-back CLI, pointer moved, panic stop, lock and session drop each end it and run restore
-  (assert on the fake backend's focus/workspace calls).
+- `done: true`, take-back CLI, Take back button, panic stop, lock and session drop each end it and run
+  restore (assert on the fake backend's focus/workspace calls). Pointer movement does **not** end it.
+- Grant switches to the agent's workspace (fake backend records the switch), and the end restores the user's
+  workspace, window and pointer; the agent's window is never moved.
+- Grace: expiry without an update ends it exactly `HANDOVER_GRACE` (15 s) later; use a paused tokio clock.
+- Escalation: a background radio press that does not take returns the handover hint on a hidden window;
+  after 2 approved step requests for one window within 5 minutes, the next card carries Let it finish and
+  the second lease's result carries the hint.
 - `--confirm-before` still refuses a gated click during a handover.
 - A user-offered handover without an estimate within 20 s ends.
 - The `handover` CLI alone never grants (only the overlay click does).
@@ -115,8 +156,9 @@ to continue in the background or ask again.
 
 Use a test daemon and overlay with their own `--socket` and `LINUX_DESKTOP_MCP_STATE_DIR`, the apps in
 `tests/apps/` on workspace 9. List them in the report for the maintainer to run: grant from the card, grant
-from the hotkey card, estimate update shown on the badge, take back by hotkey, by mouse and by button, expiry
-after a missed update, `done`, and that the user's window and workspace come back each time.
+from the hotkey card, estimate update shown on the badge, take back by hotkey and by button, that moving the
+mouse does not end it, expiry 15 s after a missed estimate, `done`, and that the user's window, workspace
+and pointer come back each time.
 
 ## Ground rules
 
@@ -126,10 +168,12 @@ pointer without the maintainer. Kill processes by PID only. Don't touch the user
 (`~/.cargo/bin/linux-desktop-mcp overlay`). Do not merge into main, tag, publish or push: leave the branch for
 review and report what it does, test counts, and the live checks.
 
-## Open questions for the maintainer
+## Decisions (maintainer, 2026-12-20)
 
-1. Grace after a missed estimate: 15 s, or different?
-2. Should pointer movement end a handover (grabbing the mouse = "I'm back"), or only the hotkey and Take back
-   button, so a nudge of the mouse doesn't stop a long task?
-3. Should the agent's window be moved to the user's current workspace for the handover (so the user stays on
-   their workspace), or should the screen switch to the agent's workspace (current lease behaviour)?
+1. **Grace after a missed estimate:** 15 s.
+2. **Pointer movement does not end a handover.** Only the take-back hotkey, the Take back button, `done`, a
+   missed estimate (after the grace), panic stop, screen lock, session drop or the window closing end it.
+3. **The screen switches to the agent's workspace** for the handover (as step leases do); the agent's window
+   is not moved to the user's workspace. Everything is restored at the end.
+4. **Escalation rule:** one honest background try, then real input: a step request for a click or two, a
+   handover for more. No new per-app background workarounds.
