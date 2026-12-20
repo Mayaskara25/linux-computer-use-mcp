@@ -9,8 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - **`--confirm-before "Publish|Save|Post"`** (or `LINUX_DESKTOP_MCP_CONFIRM_BEFORE`): clicks on buttons with
   these labels are refused until the user approves them on the screen-request card, so an agent can't
-  publish past its instructions. Labels come from the element's name, or from OCR under the point for
-  raw coordinates (vision-only clients); keys are not gated. (A Haiku run published a video by clicking
+  publish past its instructions. Labels come from the element's name; for raw coordinates (vision-only
+  clients) from the accessibility element under the point on screen, else OCR (two passes, so white text
+  on a coloured button reads too); keys are not gated. (A Haiku run published a video by clicking
   Next three times without looking.)
 - **Canvas hover fade:** a canvas item fades to 20% while the pointer is over it (not on its buttons), so
   the user can see and click what is underneath (Hyprland: the overlay reads the cursor position while

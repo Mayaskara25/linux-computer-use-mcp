@@ -3504,12 +3504,19 @@ impl ClientSession {
             }
         } else if args.get("x").is_some() {
             let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
-            match self.ocr_text_at(x, y).await {
-                Ok(lines) => seen.extend(lines),
-                Err(e) => bail!(
-                    "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this click \
-                     publishes, saves or posts, ask the user with desktop_request_screen instead."
-                ),
+            // The accessibility tree names the button under the point reliably (also for
+            // vision-only clients, which never see it); OCR covers apps without a tree.
+            if let Some(name) = self.a11y_name_at(x, y).await {
+                seen.push(name);
+            } else {
+                match self.ocr_text_at(x, y).await {
+                    Ok(lines) => seen.extend(lines),
+                    Err(e) => bail!(
+                        "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this \
+                         click publishes, saves or posts, ask the user with desktop_request_screen \
+                         instead."
+                    ),
+                }
             }
         }
         if let Some(text) = seen
@@ -3557,9 +3564,43 @@ impl ClientSession {
         None
     }
 
+    /// Name of the smallest named element under screen point `(x, y)` in the window there (the
+    /// focused window when it contains the point), from a fresh accessibility walk.
+    async fn a11y_name_at(&self, x: i32, y: i32) -> Option<String> {
+        let a11y = self.daemon.ensure_a11y().await.ok()?;
+        let ws = self.daemon.backend.list_windows().await.ok()?;
+        // A click lands on a window of a visible workspace; hidden ones may cover the same point.
+        let visible = self
+            .daemon
+            .backend
+            .visible_workspaces()
+            .await
+            .ok()
+            .flatten();
+        let on_screen = |w: &&WindowInfo| {
+            w.rect.contains(x, y) && visible.as_ref().is_none_or(|v| v.contains(&w.workspace))
+        };
+        let win = ws
+            .iter()
+            .filter(on_screen)
+            .find(|w| w.focused)
+            .or_else(|| ws.iter().find(on_screen))?;
+        let snap = a11y
+            .snapshot_window_in(Some(win), &ws, 2000, crate::a11y::DEFAULT_MAX_DEPTH)
+            .await
+            .ok()?;
+        snap.elements
+            .elements()
+            .iter()
+            .filter(|e| !e.offscreen && !e.name.trim().is_empty() && e.rect.contains(x, y))
+            .min_by_key(|e| u64::from(e.rect.width) * u64::from(e.rect.height))
+            .map(|e| e.name.clone())
+    }
+
     /// OCR the text lines under screen point `(x, y)` (a 320x48 box around it).
     async fn ocr_text_at(&self, x: i32, y: i32) -> Result<Vec<String>> {
-        let rect = Rect::new((x - 160).max(0), (y - 24).max(0), 320, 48);
+        let bounds = self.daemon.desktop_bounds_cached().await?;
+        let rect = ocr_box(x, y, bounds);
         let img = self.daemon.backend.capture_screen(Some(rect)).await?;
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 {
@@ -3572,7 +3613,23 @@ impl ClientSession {
         };
         #[cfg(not(test))]
         let tsv = ocr::run_tesseract_tsv(&img).await?;
-        let lines = ocr::map_lines_to_screen(&ocr::parse_tsv(&tsv, 40.0), rect, w, h);
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut lines = ocr::map_lines_to_screen(&ocr::parse_tsv(&tsv, 40.0), rect, w, h);
+        // Light text on a coloured button (white on blue) reads as nothing in the plain pass:
+        // try a 3x enlarged, thresholded, inverted copy too.
+        #[cfg(not(test))]
+        if !lines.iter().any(|l| l.rect.contains(x, y)) {
+            let big = ocr_contrast_pass(&img);
+            if let Ok(tsv2) = ocr::run_tesseract_tsv(&big).await {
+                let (bw, bh) = big.dimensions();
+                lines.extend(ocr::map_lines_to_screen(
+                    &ocr::parse_tsv(&tsv2, 40.0),
+                    rect,
+                    bw,
+                    bh,
+                ));
+            }
+        }
         Ok(lines
             .into_iter()
             .filter(|l| {
@@ -6896,6 +6953,40 @@ async fn run_session_writer<W: AsyncWriteExt + Unpin>(
     }
 }
 
+/// A 3x enlarged black-on-white copy of `img` for OCR: pixels brighter than the threshold (light
+/// text) become black, the rest white.
+#[cfg_attr(test, allow(dead_code))]
+fn ocr_contrast_pass(img: &image::RgbImage) -> image::RgbImage {
+    let gray = image::imageops::grayscale(img);
+    let big = image::imageops::resize(
+        &gray,
+        gray.width() * 3,
+        gray.height() * 3,
+        image::imageops::FilterType::Lanczos3,
+    );
+    image::RgbImage::from_fn(big.width(), big.height(), |px, py| {
+        let v = if big.get_pixel(px, py).0[0] > 160 {
+            0
+        } else {
+            255
+        };
+        image::Rgb([v, v, v])
+    })
+}
+
+/// The 320x48 OCR box around `(x, y)`, shifted (not cropped) to stay inside `bounds`. A box
+/// hanging off the screen edge comes back cropped from the capture, which skews the mapping of
+/// OCR boxes to screen points: a Save button at the right edge was not recognised under the click.
+fn ocr_box(x: i32, y: i32, bounds: Rect) -> Rect {
+    let w = 320.min(bounds.width as i32).max(1);
+    let h = 48.min(bounds.height as i32).max(1);
+    let max_x = bounds.x + bounds.width as i32 - w;
+    let max_y = bounds.y + bounds.height as i32 - h;
+    let bx = (x - w / 2).clamp(bounds.x, max_x.max(bounds.x));
+    let by = (y - h / 2).clamp(bounds.y, max_y.max(bounds.y));
+    Rect::new(bx, by, w as u32, h as u32)
+}
+
 /// The gated label `text` matches, if any: `text`'s words contain the label's words in sequence
 /// (case-insensitive), so "Save" matches "Save" and "SAVE" but not "Saved" or "Unsaved".
 fn confirm_gate_match<'a>(labels: &'a [String], text: &str) -> Option<&'a str> {
@@ -7066,6 +7157,20 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ldm-mcp-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn ocr_box_stays_inside_the_screen() {
+        let screen = Rect::new(0, 0, 1920, 1080);
+        // Middle: centred on the point.
+        assert_eq!(ocr_box(960, 540, screen), Rect::new(800, 516, 320, 48));
+        // YouTube's Save button near the bottom-right corner: shifted in, full size, point inside.
+        let r = ocr_box(1842, 975, screen);
+        assert_eq!(r, Rect::new(1600, 951, 320, 48));
+        assert!(r.contains(1842, 975));
+        assert_eq!(ocr_box(1915, 1078, screen), Rect::new(1600, 1032, 320, 48));
+        // Top-left corner.
+        assert_eq!(ocr_box(3, 2, screen), Rect::new(0, 0, 320, 48));
     }
 
     #[test]
