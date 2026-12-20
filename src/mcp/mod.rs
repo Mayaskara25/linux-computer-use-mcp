@@ -685,6 +685,74 @@ fn windows_matching<'a>(windows: &'a [WindowInfo], spec: &str) -> Vec<&'a Window
         .collect()
 }
 
+/// Record each open window's current title in `past` (bounded), and forget closed windows.
+fn remember_titles(past: &mut HashMap<String, Vec<String>>, windows: &[WindowInfo]) {
+    past.retain(|id, _| windows.iter().any(|w| &w.id == id));
+    for w in windows {
+        let titles = past.entry(w.id.clone()).or_default();
+        if !w.title.is_empty() && titles.last() != Some(&w.title) {
+            titles.retain(|t| t != &w.title);
+            titles.push(w.title.clone());
+            if titles.len() > 8 {
+                titles.remove(0);
+            }
+        }
+    }
+}
+
+/// When `window`/`window_id` (top level or in batch steps) matches no open window but matches an
+/// earlier title of exactly one, rewrite it to that window's ID. Returns the new args and a note.
+fn resolve_past_titles(
+    past: &HashMap<String, Vec<String>>,
+    windows: &[WindowInfo],
+    args: &Value,
+) -> Option<(Value, String)> {
+    let resolve = |spec: &str| -> Option<&WindowInfo> {
+        if spec == "all" || !windows_matching(windows, spec).is_empty() {
+            return None;
+        }
+        let lower = spec.to_lowercase();
+        let hits: Vec<&WindowInfo> = windows
+            .iter()
+            .filter(|w| {
+                past.get(&w.id).is_some_and(|ts| {
+                    ts.iter()
+                        .any(|t| t != &w.title && t.to_lowercase().contains(&lower))
+                })
+            })
+            .collect();
+        (hits.len() == 1).then(|| hits[0])
+    };
+    let mut out = args.clone();
+    let mut notes: Vec<String> = Vec::new();
+    let mut fix = |obj: &mut Value| {
+        for key in ["window", "window_id"] {
+            if let Some(spec) = obj.get(key).and_then(Value::as_str)
+                && let Some(w) = resolve(spec)
+            {
+                let note = format!(
+                    "(window `{spec}` is now titled {:?}: used it, {})",
+                    w.title, w.id
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                obj[key] = Value::String(w.id.clone());
+            }
+        }
+    };
+    fix(&mut out);
+    if let Some(steps) = out.get_mut("actions").and_then(Value::as_array_mut) {
+        for step in steps {
+            match step.get_mut("args") {
+                Some(a) if a.is_object() => fix(a),
+                _ => fix(step),
+            }
+        }
+    }
+    (!notes.is_empty()).then(|| (out, notes.join(" ")))
+}
+
 fn pick_window(windows: &[WindowInfo], window_arg: Option<&str>) -> Result<Option<WindowInfo>> {
     Ok(match window_arg {
         Some("all") => None,
@@ -1425,6 +1493,9 @@ pub struct ClientSession {
     pub(super) shown_ids: HashSet<String>,
     /// Input actions of this session, for `desktop_review`.
     journal: journal::Journal,
+    /// Earlier titles of open windows (id -> titles, oldest first), so a window asked for by a
+    /// title it had before (apps retitle: "Account" -> "LOADED") is still found.
+    past_titles: HashMap<String, Vec<String>>,
 }
 
 impl ClientSession {
@@ -1451,6 +1522,7 @@ impl ClientSession {
             key_window: None,
             shown_ids: HashSet::new(),
             journal: journal::Journal::default(),
+            past_titles: HashMap::new(),
         }
     }
 
@@ -1709,6 +1781,28 @@ impl ClientSession {
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+        let windows = self.daemon.backend.list_windows().await.ok();
+        let (args, note) = match &windows {
+            Some(ws) => {
+                remember_titles(&mut self.past_titles, ws);
+                match resolve_past_titles(&self.past_titles, ws, args) {
+                    Some((rewritten, note)) => (std::borrow::Cow::Owned(rewritten), Some(note)),
+                    None => (std::borrow::Cow::Borrowed(args), None),
+                }
+            }
+            None => (std::borrow::Cow::Borrowed(args), None),
+        };
+        let mut result = self.dispatch_tool_inner(name, &args).await;
+        if let (Some(note), Ok(content)) = (note, result.as_mut()) {
+            append_text(content, &note);
+        }
+        if let Ok(ws) = self.daemon.backend.list_windows().await {
+            remember_titles(&mut self.past_titles, &ws);
+        }
+        result
+    }
+
+    async fn dispatch_tool_inner(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
         if self.daemon.vision_only() {
             let steps: Vec<&Value> = match args.get("actions").and_then(Value::as_array) {
                 Some(a) if name == "desktop_batch" => a.iter().collect(),
@@ -3210,7 +3304,7 @@ impl ClientSession {
         if snap.offscreen_page_nodes > 0 {
             let _ = writeln!(
                 body,
-                "({} more page elements are outside the visible area: a `target` name reaches them, with `near` naming text on the same row; they are pressed in the background, without scrolling)",
+                "({} more elements are outside the visible area (scrolled out): a `target` name reaches them, with `near` naming text on the same row; they are pressed in the background, without scrolling, and desktop_get_text with a `target` reads them)",
                 snap.offscreen_page_nodes
             );
         }
@@ -5214,6 +5308,28 @@ mod tests {
             focused,
             pid: Some(7),
         }
+    }
+
+    #[test]
+    fn windows_are_found_by_an_earlier_title() {
+        let mut app = win("0xb", "gtk3_app.py", "9", false);
+        app.title = "Account".into();
+        let other = win("0xa", "kitty", "1", true);
+        let mut past = HashMap::new();
+        remember_titles(&mut past, &[other.clone(), app.clone()]);
+        app.title = "LOADED".into();
+        let now = vec![other, app];
+        remember_titles(&mut past, &now);
+        let (args, note) = resolve_past_titles(&past, &now, &json!({"window": "Account"})).unwrap();
+        assert_eq!(args["window"], "0xb");
+        assert!(note.contains("now titled \"LOADED\""), "{note}");
+        let batch =
+            json!({"actions": [{"tool": "desktop_snapshot", "args": {"window_id": "account"}}]});
+        let (args, _) = resolve_past_titles(&past, &now, &batch).unwrap();
+        assert_eq!(args["actions"][0]["args"]["window_id"], "0xb");
+        // A title that still matches, or never existed, is left alone.
+        assert!(resolve_past_titles(&past, &now, &json!({"window": "LOADED"})).is_none());
+        assert!(resolve_past_titles(&past, &now, &json!({"window": "Signup"})).is_none());
     }
 
     #[test]

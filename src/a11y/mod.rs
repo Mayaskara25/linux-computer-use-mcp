@@ -635,7 +635,8 @@ impl A11yClient {
         max_elements: usize,
         max_depth: usize,
     ) -> Result<SnapshotResult> {
-        self.snapshot_window_opts(window, all_windows, max_elements, max_depth, true)
+        // Not a target walk: wait for a young page, list only what is on screen.
+        self.snapshot_window_opts(window, all_windows, max_elements, max_depth, false)
             .await
     }
 
@@ -971,6 +972,8 @@ impl A11yClient {
                     cand.name.clone()
                 };
                 let parent_el = resolve_parent_el(&candidates, &cand_to_el, cand.parent_cand);
+                // Inside a native scroll container (see the live walk).
+                let in_scroll = cand.clip_cand.is_some();
                 let cap = effective_element_cap(
                     &cand.role,
                     &name,
@@ -982,15 +985,20 @@ impl A11yClient {
                     && is_actionable_role(&cand.role, &name)
                     && let Some(rect) = dyn_data
                         .extents
+                        .and_then(usable_extents)
                         .map(|r| normalize_rect(r, cand.origin))
-                        .or_else(|| (limits.offscreen && cand.in_document).then(Rect::default))
+                        .or_else(|| {
+                            (limits.offscreen && (cand.in_document || in_scroll))
+                                .then(Rect::default)
+                        })
                 {
                     let popup_item = is_combo_popup_item(&cand.role, parent_el, &elements);
                     let shown = rect.is_non_empty()
                         && (popup_item
                             || (is_on_screen(rect, cand.origin)
                                 && mostly_visible(rect, parent_clip)));
-                    let offscreen = !shown && cand.in_document;
+                    let offscreen =
+                        !shown && (cand.in_document || in_scroll || !cand.lenient_showing);
                     doc_hidden += usize::from(offscreen);
                     if shown || (offscreen && limits.offscreen) {
                         let el_idx = elements.len();
@@ -1055,6 +1063,7 @@ impl A11yClient {
         let mut visited_nodes = 0usize;
         let mut doc_nodes = 0usize;
         let mut doc_hidden = 0usize;
+        let scrolled_out = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lenient = start_nodes_lenient;
         let window_rect = window.map(|w| w.rect);
 
@@ -1081,10 +1090,19 @@ impl A11yClient {
                 let conn = self.conn.clone();
                 let want_children = node.depth < limits.max_depth;
                 let has_window_rect = window_rect.is_some();
+                let keep_scrolled = limits.offscreen;
+                let scrolled_out = Arc::clone(&scrolled_out);
                 set.spawn(async move {
                     let res = tokio::time::timeout(
                         NODE_CALL_TIMEOUT,
-                        fetch_node_data(conn, node, want_children, has_window_rect),
+                        fetch_node_data(
+                            conn,
+                            node,
+                            want_children,
+                            has_window_rect,
+                            keep_scrolled,
+                            scrolled_out,
+                        ),
                     )
                     .await
                     .ok()
@@ -1153,12 +1171,19 @@ impl A11yClient {
                 if data.node.in_document && is_actionable_role(&data.role, &data.name) {
                     doc_nodes += 1;
                 }
+                // Inside a native scroll container: elements outside its viewport are scrolled
+                // out, not gone (they still answer actions).
+                let in_scroll = data.node.clip.is_some() && !data.node.lenient_showing;
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(rect) = data
                         .extents
+                        .and_then(usable_extents)
                         .map(|r| normalize_rect(r, node_origin))
-                        .or_else(|| (limits.offscreen && data.node.in_document).then(Rect::default))
+                        .or_else(|| {
+                            (limits.offscreen && (data.node.in_document || in_scroll))
+                                .then(Rect::default)
+                        })
                 {
                     let popup_item =
                         is_combo_popup_item(&data.role, data.node.parent_el, &elements);
@@ -1166,7 +1191,10 @@ impl A11yClient {
                         && (popup_item
                             || (is_on_screen(rect, node_origin)
                                 && mostly_visible(rect, data.node.clip)));
-                    let offscreen = !shown && data.node.in_document;
+                    // Native toolkits only place a showing element outside the window by
+                    // scrolling it out (Qt reports its scroll areas as plain fillers).
+                    let offscreen = !shown
+                        && (data.node.in_document || in_scroll || !data.node.lenient_showing);
                     doc_hidden += usize::from(offscreen);
                     if shown || (offscreen && limits.offscreen) {
                         let el_idx = elements.len();
@@ -1244,7 +1272,8 @@ impl A11yClient {
             elements: ElementMap::from_elements(element_map::finalize(elements))
                 .with_modals(modals),
             page_nodes: (lenient && window.is_some()).then_some(doc_nodes),
-            offscreen_page_nodes: doc_hidden,
+            offscreen_page_nodes: doc_hidden
+                + scrolled_out.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -1716,19 +1745,218 @@ impl A11yClient {
                     return Ok(names[i].trim().to_string());
                 }
                 return Err(format!(
-                    "selecting option `{}` did not take",
+                    "selecting option `{}` did not take (some dropdowns, e.g. Qt5 combo boxes, commit a choice only on a real click or Enter: that needs the window on a visible workspace)",
                     names[i].trim()
                 ));
             }
             names_seen.extend(names.into_iter().filter(|n| !n.trim().is_empty()));
         }
         if names_seen.is_empty() {
+            if let Some(r) = self.select_gtk4_dropdown(bus, combo, text).await {
+                return r;
+            }
             return Err("the dropdown exposes no options".to_string());
         }
         Err(format!(
             "no single option matches `{text}` (options: {})",
             names_seen.join(", ")
         ))
+    }
+
+    /// Nodes of `roles` under `(bus, path)` (breadth-first, bounded), as `(bus, path, role)`.
+    async fn find_roles_below(
+        &self,
+        bus: &str,
+        path: &str,
+        roles: &[&str],
+        max_depth: usize,
+        mut budget: usize,
+    ) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        let mut queue: VecDeque<(String, String, usize)> =
+            VecDeque::from([(bus.to_string(), path.to_string(), 0)]);
+        while let Some((b, p, depth)) = queue.pop_front() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if depth > 0
+                && let Some(role) = get_role_name(&self.conn, &b, &p).await
+                && roles.contains(&role.as_ref())
+            {
+                out.push((b.clone(), p.clone(), role.into_owned()));
+            }
+            if depth < max_depth {
+                for (cb, cp) in get_children(&self.conn, &b, &p).await.unwrap_or_default() {
+                    let cb = if cb.is_empty() { b.clone() } else { cb };
+                    queue.push_back((cb, cp.to_string(), depth + 1));
+                }
+            }
+        }
+        out
+    }
+
+    /// Index of the action named `name` on `(bus, path)`.
+    async fn action_index(&self, bus: &str, path: &str, name: &str) -> Option<i32> {
+        let actions = self.list_actions(bus, path).await;
+        actions
+            .iter()
+            .position(|a| a == name)
+            .and_then(|i| i32::try_from(i).ok())
+    }
+
+    /// GTK4 `GtkDropDown`: its options exist only while its popup is open, and selecting one
+    /// in the popup's list does not commit it. Open the popup (the toggle's `click`), select the
+    /// option (`Selection.SelectChild`), commit it (the popover's `default.activate`), and check
+    /// the toggle now shows it. `None` when the dropdown is not built that way.
+    async fn select_gtk4_dropdown(
+        &self,
+        bus: &str,
+        combo: &str,
+        text: &str,
+    ) -> Option<std::result::Result<String, String>> {
+        let toggle = self
+            .find_roles_below(bus, combo, &["toggle button"], 1, 8)
+            .await
+            .into_iter()
+            .next()?;
+        let click = self.action_index(&toggle.0, &toggle.1, "click").await?;
+        if !self.do_action_index(&toggle.0, &toggle.1, click).await {
+            return None;
+        }
+        // The popup's list appears below the dropdown once it is open.
+        let mut list = None;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let found = self
+                .find_roles_below(bus, combo, &["list", "list box"], 12, 400)
+                .await;
+            let l = found.iter().find(|n| n.2 == "list").cloned();
+            let commit = found.iter().find(|n| n.2 == "list box").cloned();
+            if let (Some(l), Some(c)) = (l, commit) {
+                list = Some((l, c));
+                break;
+            }
+        }
+        let Some((list, commit)) = list else {
+            self.do_action_index(&toggle.0, &toggle.1, click).await;
+            return None;
+        };
+        let select = |i: i32| {
+            let list = &list;
+            async move {
+                let reply = self
+                    .conn
+                    .call_method(
+                        Some(list.0.as_str()),
+                        list.1.as_str(),
+                        Some("org.a11y.atspi.Selection"),
+                        "SelectChild",
+                        &(i,),
+                    )
+                    .await
+                    .ok()?;
+                reply.body().deserialize::<bool>().ok()
+            }
+        };
+        let commit_action = self
+            .action_index(&commit.0, &commit.1, "default.activate")
+            .await;
+        // Close the popup without changing the choice: commit the option already selected
+        // (clicking the toggle again does not close a GTK4 popover).
+        let close = || async {
+            for i in 0..64i32 {
+                let reply = self
+                    .conn
+                    .call_method(
+                        Some(list.0.as_str()),
+                        list.1.as_str(),
+                        Some("org.a11y.atspi.Selection"),
+                        "IsChildSelected",
+                        &(i,),
+                    )
+                    .await;
+                let Ok(reply) = reply else { break };
+                if reply.body().deserialize::<bool>().unwrap_or(false) {
+                    if select(i).await == Some(true)
+                        && let Some(a) = commit_action
+                    {
+                        self.do_action_index(&commit.0, &commit.1, a).await;
+                    }
+                    return;
+                }
+            }
+        };
+        let want = text.trim().to_lowercase();
+        let items = get_children(&self.conn, &list.0, &list.1)
+            .await
+            .unwrap_or_default();
+        let mut names = Vec::with_capacity(items.len());
+        for (ib, ip) in &items {
+            let ib = if ib.is_empty() { list.0.as_str() } else { ib };
+            let own = get_name(&self.conn, ib, ip.as_str()).await;
+            names.push(if own.trim().is_empty() {
+                self.descendant_names(ib, ip.as_str(), 200)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                own
+            });
+        }
+        let exact = names.iter().position(|n| n.trim().to_lowercase() == want);
+        let pick = exact.or_else(|| {
+            let mut hits = names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.to_lowercase().contains(&want));
+            match (hits.next(), hits.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        });
+        let Some(i) = pick else {
+            close().await;
+            return Some(Err(format!(
+                "no single option matches `{text}` (options: {})",
+                names
+                    .iter()
+                    .map(|n| n.trim())
+                    .filter(|n| !n.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        };
+        let chosen = names[i].trim().to_string();
+        let selected = select(i32::try_from(i).unwrap_or(i32::MAX)).await == Some(true);
+        let committed = match commit_action {
+            Some(a) if selected => self.do_action_index(&commit.0, &commit.1, a).await,
+            _ => false,
+        };
+        if committed {
+            // The toggle's label (several levels down) shows the committed choice.
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let mut shown = Vec::new();
+                for (lb, lp, _) in self
+                    .find_roles_below(&toggle.0, &toggle.1, &["label"], 8, 40)
+                    .await
+                {
+                    shown.push(get_name(&self.conn, &lb, &lp).await.trim().to_lowercase());
+                }
+                if shown.contains(&chosen.to_lowercase()) {
+                    return Some(Ok(chosen));
+                }
+            }
+        }
+        // Leave the dropdown closed whatever happened.
+        if !self
+            .find_roles_below(bus, combo, &["list"], 12, 400)
+            .await
+            .is_empty()
+        {
+            close().await;
+        }
+        Some(Err(format!("selecting option `{chosen}` did not take")))
     }
 
     /// Smart AT-SPI press: choose action by `explicit_action` (or [`PREFERRED_PRESS_ACTIONS`]),
@@ -3004,6 +3232,20 @@ mod full_name_tests {
     }
 }
 
+/// GTK3 clears `STATE_SHOWING` on list rows scrolled out of their viewport (keeping
+/// `STATE_VISIBLE`); they still answer actions, so target lookups keep them.
+fn scrolled_out_of_view(node: &NodeRef, states: &[u32]) -> bool {
+    node.clip.is_some()
+        && !node.in_document
+        && !node.lenient_showing
+        && has_state(states, STATE_VISIBLE)
+}
+
+/// GTK3 reports `i32::MIN` extents for rows scrolled out of view: no usable position.
+fn usable_extents(r: Rect) -> Option<Rect> {
+    (r.x > i32::MIN / 2 && r.y > i32::MIN / 2).then_some(r)
+}
+
 /// Two-stage node fetch: check `(Role, State)` first so defunct/invisible subtrees
 /// are pruned *before* fetching expensive `Name`, `GetChildren`, or `GetExtents`.
 async fn fetch_node_data(
@@ -3011,6 +3253,8 @@ async fn fetch_node_data(
     node: NodeRef,
     want_children: bool,
     has_window_rect: bool,
+    keep_scrolled: bool,
+    scrolled_out: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Option<NodeData> {
     let bus = node.bus_name.as_ref();
     let path = node.path.as_str();
@@ -3028,7 +3272,14 @@ async fn fetch_node_data(
 
     if should_prune(&role, &states, node.depth, node.lenient_showing) {
         let title = node.window_title.as_deref();
-        if !(title.is_some() && gecko_unshown_tab(&role, &states, node.lenient_showing)) {
+        let scrolled = scrolled_out_of_view(&node, &states);
+        if scrolled && !keep_scrolled {
+            scrolled_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        if !scrolled
+            && !(title.is_some() && gecko_unshown_tab(&role, &states, node.lenient_showing))
+        {
             return None;
         }
         // Only the document whose name the window title carries is the active tab.

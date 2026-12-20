@@ -92,6 +92,33 @@ impl NameTarget {
 /// Order `hits` by closeness to the elements whose name contains `near`: by rect (vertical
 /// distance weighs 4x, so the same row wins) when both rects are known, else by position in the
 /// walk. `None` when no element mentions `near`.
+/// Hops between elements `a` and `b` through their lowest common ancestor (element parents),
+/// when it is at most 3 hops above each; `None` otherwise.
+fn tree_distance(all: &[UiElement], a: usize, b: usize) -> Option<usize> {
+    const MAX_UP: usize = 3;
+    let chain = |mut i: usize| {
+        let mut out = vec![i];
+        while out.len() <= MAX_UP {
+            match all.get(i).and_then(|e| e.parent) {
+                Some(p) => {
+                    out.push(p);
+                    i = p;
+                }
+                None => break,
+            }
+        }
+        out
+    };
+    if a >= all.len() || b >= all.len() {
+        return None;
+    }
+    let (ca, cb) = (chain(a), chain(b));
+    ca.iter()
+        .enumerate()
+        .filter_map(|(da, x)| cb.iter().position(|y| y == x).map(|db| da + db))
+        .min()
+}
+
 fn order_by_near<'a>(
     all: &[UiElement],
     hits: &[&'a UiElement],
@@ -117,11 +144,16 @@ fn order_by_near<'a>(
                     let (hx, hy) = h.rect.center();
                     let (ax, ay) = a.rect.center();
                     u64::from(hy.abs_diff(ay)) * 4 + u64::from(hx.abs_diff(ax))
+                } else if let Some(d) = tree_distance(all, pos(&h.id), *ai) {
+                    // Unknown geometry: the same row in the tree (the anchor is an ancestor,
+                    // or they share one) beats walk order, which is breadth-first in live walks.
+                    (d as u64).saturating_mul(10_000_000)
                 } else {
-                    // Unknown geometry: walk order, scaled past any on-screen distance; on a
-                    // tie the element after the anchor wins (a row's label precedes its buttons).
+                    // Walk order, scaled past any on-screen distance; on a tie the element
+                    // after the anchor wins (a row's label precedes its buttons).
                     let p = pos(&h.id);
                     ((p.abs_diff(*ai) as u64) * 2 + u64::from(p < *ai)).saturating_mul(100_000)
+                        + 1_000_000_000_000
                 }
             })
             .min()
@@ -804,5 +836,20 @@ mod ambiguity_tests {
         }
         let hits: Vec<&UiElement> = flat.iter().filter(|e| e.name == "Details").collect();
         assert_eq!(order_by_near(&flat, &hits, "#4822").unwrap()[0].id, "e6");
+
+        // Live (breadth-first) walk of a scrolled list: every row first, then their buttons, so
+        // walk order misleads; the row being the button's parent decides.
+        let mut bfs: Vec<UiElement> = (0..3)
+            .map(|i| at(&format!("r{i}"), "list item", &format!("Order #482{i}"), 0))
+            .chain((0..3).map(|i| at(&format!("b{i}"), "push button", "Details", 0)))
+            .collect();
+        for (i, e) in bfs.iter_mut().enumerate() {
+            e.rect = crate::types::Rect::default();
+            if i >= 3 {
+                e.parent = Some(i - 3);
+            }
+        }
+        let hits: Vec<&UiElement> = bfs.iter().filter(|e| e.name == "Details").collect();
+        assert_eq!(order_by_near(&bfs, &hits, "#4821").unwrap()[0].id, "b1");
     }
 }

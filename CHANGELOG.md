@@ -36,6 +36,17 @@ All notable changes to this project are documented here. The format follows
 - Name targets match the full name, not the 40-character display cut ("Confirmation code" was cut off).
 - GTK3 lists and other containers that manage their descendants (child count -1, rows never cached) were
   walked as empty: the cache walk now falls back to the live tree for them.
+- **Native lists scrolled out of view:** rows outside a GTK3/GTK4/Qt list's viewport are now reached by
+  `target` lookups (pressed in the background, read with `desktop_get_text`), and the snapshot counts them.
+  GTK3 marks such rows not-showing; Qt reports its scroll areas as plain fillers. With no geometry, `near`
+  now prefers the match in the anchor's own row of the tree (the walk is breadth-first).
+- **GTK4 dropdowns (`GtkDropDown`) in the background:** `desktop_type` opens the popup, selects the option
+  and commits it with the popover's `default.activate`, then checks the dropdown shows it. A non-matching
+  option leaves the popup closed and lists the options.
+- A window asked for by a title it had earlier (apps retitle: "Account" -> "LOADED") resolves to that window,
+  with a note.
+- Ordinary snapshots skipped the wait for a young page and listed off-screen page elements since `df19a98`
+  (a parameter renamed from `wait_young` to `for_targets` kept its old value).
 - **Role table complete:** all 130 AT-SPI roles are named (58 were). An unnamed role id dropped its elements
   from cache walks in every app: list boxes, notifications, info bars, terminals, tool bars, logs, forms...
 - **Name targets search the snapshot's window** in auto and background mode (only `pointer: true` searches the
