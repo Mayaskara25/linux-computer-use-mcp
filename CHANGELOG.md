@@ -89,6 +89,13 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Fewer, steadier screen leases:** a lease starts once the pointer has been still for 0.3 s after Allow
+  (three leases of one run aborted on the hand still moving from the click); an element scrolled out of
+  view is scrolled in through AT-SPI before the real click instead of refused (an agent had asked for a
+  lease just to scroll); a dialog the app opens within 4 s after the screen went back is moved to the
+  agent's workspace and the user's focus restored (a slow file picker opened on the visible workspace);
+  a screen request on a visible window is accepted when a step is a `--confirm-before` click, so vision
+  clients can get gated clicks approved.
 - **File pickers from a hidden workspace:** after its last step a lease keeps the window shown (up to 1.5 s)
   until the app opens or closes a window (Firefox dropped its file picker when the screen went back 0.3 s
   after the click), names the windows the app opened, allows `desktop_wait_for` steps, and sends keys to a

@@ -3540,7 +3540,8 @@ impl ClientSession {
     /// accessible object. Retries briefly while the page lays out after being shown.
     async fn live_center(&self, el: &crate::a11y::element_map::UiElement) -> Option<(i32, i32)> {
         let a11y = self.daemon.ensure_a11y().await.ok()?;
-        for _ in 0..4 {
+        let mut scrolled = false;
+        for _ in 0..5 {
             let ws = self.daemon.backend.list_windows().await.ok()?;
             let win = ws
                 .iter()
@@ -3553,11 +3554,14 @@ impl ClientSession {
                     .elements()
                     .iter()
                     .find(|e| e.bus == el.bus && e.path == el.path)
-                && !now.offscreen
-                && now.rect.width > 1
-                && now.rect.height > 1
             {
-                return Some(now.rect.center());
+                if !now.offscreen && now.rect.width > 1 && now.rect.height > 1 {
+                    return Some(now.rect.center());
+                }
+                // Scrolled out of view: have the app scroll it in (once), then look again.
+                if now.offscreen && !scrolled {
+                    scrolled = a11y.scroll_into_view(&el.bus, &el.path).await;
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -4638,8 +4642,33 @@ impl ClientSession {
             );
         }
 
-        // The window must be on a hidden workspace; if it's already visible, just act directly.
-        if let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
+        // The window must be on a hidden workspace; if it's already visible, just act directly,
+        // unless a step is a click `--confirm-before` refuses: then the request is the approval.
+        let mut gated = false;
+        if let Some(arr) = steps_val.as_array() {
+            for step in arr {
+                let (Some(tool), Some(args)) =
+                    (step.get("tool").and_then(Value::as_str), step.get("args"))
+                else {
+                    continue;
+                };
+                let tool = if tool.starts_with("desktop_") {
+                    tool.to_string()
+                } else {
+                    format!("desktop_{tool}")
+                };
+                if self
+                    .check_confirm_gate(&tool, args)
+                    .await
+                    .is_err_and(|e| e.to_string().contains("needs the user's approval"))
+                {
+                    gated = true;
+                    break;
+                }
+            }
+        }
+        if !gated
+            && let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
             && visible.contains(&win.workspace)
         {
             bail!(

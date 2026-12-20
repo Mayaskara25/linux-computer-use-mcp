@@ -1357,6 +1357,28 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
 
     let mut restore_guard: Option<RestoreGuard> = None;
 
+    // The user just clicked Allow and their hand is often still on the mouse: start once the
+    // pointer has been still for 300 ms (at most 1.5 s), or the first step reads as the user
+    // taking the pointer back (three of 13 leases in a YouTube run aborted that way).
+    if abort_reason.is_none() {
+        let settle_end = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut last = daemon.backend.cursor_pos().await.ok().flatten();
+        let mut still_since = tokio::time::Instant::now();
+        while tokio::time::Instant::now() < settle_end {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = daemon.backend.cursor_pos().await.ok().flatten();
+            if now != last {
+                last = now;
+                still_since = tokio::time::Instant::now();
+            } else if still_since.elapsed() >= Duration::from_millis(300) {
+                break;
+            }
+        }
+    }
+    // Windows of the target app known by the end of the lease (late dialogs are the others).
+    let mut app_pid: Option<i32> = None;
+    let mut known_at_end: Vec<String> = Vec::new();
+
     if abort_reason.is_none() {
         // 1. Record user's focused window, workspace, and pointer position.
         let windows_before = match daemon.backend.list_windows().await {
@@ -1614,8 +1636,10 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            app_pid = target_pid;
             // Windows the app opened during the lease and still has open.
             if let Ok(ws) = daemon.backend.list_windows().await {
+                known_at_end = ws.iter().map(|w| w.id.clone()).collect();
                 let new: Vec<String> = ws
                     .iter()
                     .filter(|w| {
@@ -1632,10 +1656,62 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     }
 
     // 5. Always restore user window, pointer, and visible workspace.
+    let restored = restore_guard.is_some();
     if let Some(mut guard) = restore_guard {
         guard.restore_now(Some(&mut input)).await;
     } else {
         daemon.activity.set_active_lease(None);
+    }
+    // A dialog the app opens after the screen went back (a slow file picker) maps on the user's
+    // workspace: move it to the agent's workspace and give the user their focus back.
+    // Only after a completed lease: `known_at_end` lists every window that existed then, so the
+    // app's other windows elsewhere (a browser's windows on other workspaces) are never moved.
+    if restored && app_pid.is_some() && !known_at_end.is_empty() {
+        let daemon2 = Arc::clone(&daemon);
+        let target_ws = seed.window_workspace.clone();
+        let known = known_at_end.clone();
+        tokio::spawn(async move {
+            let user_focus = daemon2
+                .backend
+                .list_windows()
+                .await
+                .ok()
+                .and_then(|ws| ws.into_iter().find(|w| w.focused).map(|w| w.id));
+            let end = tokio::time::Instant::now() + Duration::from_secs(4);
+            let mut moved: Vec<String> = Vec::new();
+            while tokio::time::Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let Ok(ws) = daemon2.backend.list_windows().await else {
+                    continue;
+                };
+                let late: Vec<String> = ws
+                    .iter()
+                    .filter(|w| {
+                        w.pid == app_pid
+                            && w.workspace != target_ws
+                            && !known.contains(&w.id)
+                            && !moved.contains(&w.id)
+                    })
+                    .map(|w| w.id.clone())
+                    .collect();
+                for id in late {
+                    if matches!(
+                        daemon2
+                            .backend
+                            .move_window_to_workspace(&id, &target_ws)
+                            .await,
+                        Ok(true)
+                    ) {
+                        moved.push(id.clone());
+                        if let Some(ref f) = user_focus
+                            && *f != id
+                        {
+                            let _ = daemon2.backend.focus_window(f).await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     let lease_ms = lease_start.elapsed().as_millis() as u64;

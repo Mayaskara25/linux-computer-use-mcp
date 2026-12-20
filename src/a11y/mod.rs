@@ -2327,6 +2327,21 @@ impl A11yClient {
         None
     }
 
+    /// `Component.ScrollTo(ANYWHERE)`: ask the app to scroll the element into view (no pointer).
+    pub async fn scroll_into_view(&self, bus: &str, path: &str) -> bool {
+        let call = self.conn.call_method(
+            Some(bus),
+            path,
+            Some("org.a11y.atspi.Component"),
+            "ScrollTo",
+            &(6u32,),
+        );
+        match tokio::time::timeout(Duration::from_secs(2), call).await {
+            Ok(Ok(reply)) => reply.body().deserialize::<bool>().unwrap_or(false),
+            _ => false,
+        }
+    }
+
     /// Interface names (`org.a11y.atspi.*`) implemented by `(bus, path)`; empty on error.
     pub async fn interfaces(&self, bus: &str, path: &str) -> Vec<String> {
         let call = self.conn.call_method(
