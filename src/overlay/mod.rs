@@ -1834,6 +1834,9 @@ impl Overlay {
         self.active_prompt = None;
         self.hovered_btn = None;
         self.pressed_btn = None;
+        // Canvas items hidden under the card come back on the next frame, whichever path closed it
+        // (an Allow/Deny click clears the card before the daemon's state catches up).
+        self.canvas_coalescer.mark_dirty();
     }
 
     fn clear_canvas_surfaces(&mut self) {
