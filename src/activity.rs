@@ -38,6 +38,10 @@ pub enum State {
     Background,
     Observing,
     Controlling,
+    /// A screen request is waiting for the user to click Allow or Deny.
+    Asking,
+    /// An approved screen lease is actively running on the user's screen.
+    Lease,
 }
 
 impl State {
@@ -47,8 +51,38 @@ impl State {
             State::Background => "background",
             State::Observing => "observing",
             State::Controlling => "controlling",
+            State::Asking => "asking",
+            State::Lease => "lease",
         }
     }
+}
+
+/// Metadata for a pending screen request published in `state-<pid>.json` so the overlay
+/// (and notification fallback) can display the Allow/Deny prompt and optional deadline bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPrompt {
+    pub request_id: String,
+    pub reason: String,
+    pub window_label: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    /// Wall-clock milliseconds (UNIX epoch) when the request was created.
+    pub created_ms: u64,
+    /// Optional wall-clock milliseconds (UNIX epoch) when the request auto-expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+    /// Daemon PID owning this request (routes approval over `approve-<pid>.sock`).
+    pub daemon_pid: u32,
+}
+
+/// Metadata for an active screen lease published in `state-<pid>.json` so the overlay
+/// can show the solid orange border plus countdown badge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveLease {
+    pub request_id: String,
+    pub window_label: String,
+    /// Wall-clock milliseconds (UNIX epoch) when the lease cap expires.
+    pub ends_at_ms: u64,
 }
 
 /// Contents of `state-<pid>.json`.
@@ -68,6 +102,10 @@ pub struct StateFile {
     /// used to defeat PID reuse when checking liveness. `0` means unspecified (legacy files).
     #[serde(default)]
     pub start_time_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_prompt: Option<PendingPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lease: Option<ActiveLease>,
 }
 
 /// Combined view over all live server processes.
@@ -79,6 +117,10 @@ pub struct Aggregate {
     pub stopped: bool,
     /// Number of live server processes that have a state file.
     pub live: usize,
+    /// Pending screen request to display in the overlay prompt, if any.
+    pub pending_prompt: Option<PendingPrompt>,
+    /// Active screen lease for countdown display, if any.
+    pub active_lease: Option<ActiveLease>,
 }
 
 impl Aggregate {
@@ -89,8 +131,21 @@ impl Aggregate {
             client: String::new(),
             stopped: false,
             live: 0,
+            pending_prompt: None,
+            active_lease: None,
         }
     }
+}
+
+fn effective_file_state(f: &StateFile) -> State {
+    let mut s = f.state;
+    if f.pending_prompt.is_some() {
+        s = s.max(State::Asking);
+    }
+    if f.active_lease.is_some() {
+        s = s.max(State::Lease);
+    }
+    s
 }
 
 fn aggregate_files_by(
@@ -102,24 +157,39 @@ fn aggregate_files_by(
         stopped,
         ..Aggregate::idle()
     };
-    let mut best: Option<&StateFile> = None;
+    let mut best: Option<(State, &StateFile)> = None;
+    let mut best_prompt: Option<&PendingPrompt> = None;
+    let mut best_lease: Option<(u64, &ActiveLease)> = None;
     for f in files.iter().filter(|f| alive(f)) {
         agg.live += 1;
+        let eff = effective_file_state(f);
         let better = match best {
             None => true,
-            Some(b) => (f.state, f.last_activity_ms) > (b.state, b.last_activity_ms),
+            Some((bs, b)) => (eff, f.last_activity_ms) > (bs, b.last_activity_ms),
         };
         if better {
-            best = Some(f);
+            best = Some((eff, f));
+        }
+        if let Some(p) = &f.pending_prompt
+            && best_prompt.is_none_or(|cur| p.created_ms < cur.created_ms)
+        {
+            best_prompt = Some(p);
+        }
+        if let Some(l) = &f.active_lease
+            && best_lease.is_none_or(|(ts, _)| f.last_activity_ms > ts)
+        {
+            best_lease = Some((f.last_activity_ms, l));
         }
     }
-    if let Some(b) = best {
-        agg.state = b.state;
-        if b.state != State::Idle {
+    if let Some((eff, b)) = best {
+        agg.state = eff;
+        if eff != State::Idle {
             agg.target = b.target.clone();
             agg.client = b.client.clone();
         }
     }
+    agg.pending_prompt = best_prompt.cloned();
+    agg.active_lease = best_lease.map(|(_, l)| l.clone());
     agg
 }
 
@@ -252,6 +322,11 @@ pub fn state_file_path(dir: &Path, pid: u32) -> PathBuf {
     dir.join(format!("state-{pid}.json"))
 }
 
+/// Per-daemon Unix socket receiving Allow/Deny decisions from the overlay / notification handler.
+pub fn approve_socket_path(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("approve-{pid}.sock"))
+}
+
 pub fn stop_active(dir: &Path) -> bool {
     stop_path(dir).exists()
 }
@@ -325,6 +400,13 @@ fn parse_state_filename_pid(name: &str) -> Option<u32> {
         .ok()
 }
 
+fn parse_approve_socket_pid(name: &str) -> Option<u32> {
+    name.strip_prefix("approve-")?
+        .strip_suffix(".sock")?
+        .parse::<u32>()
+        .ok()
+}
+
 /// Parse every valid `state-<pid>.json` in `dir` whose filename PID matches its JSON PID.
 pub fn read_state_files(dir: &Path) -> Vec<StateFile> {
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -387,6 +469,10 @@ pub fn prune_dead(dir: &Path) {
             if is_stale {
                 let _ = std::fs::remove_file(&path);
             }
+        } else if let Some(pid) = parse_approve_socket_pid(&name)
+            && !pid_alive(pid)
+        {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -426,6 +512,7 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_ocr"
         | "desktop_review"
         | "desktop_cursor" => Some(Activity::Observing),
+        "desktop_request_screen" => Some(Activity::Background),
         "desktop_batch" => {
             let mut result = None;
             for a in args
@@ -471,6 +558,20 @@ struct Data {
     busy: u32,
     last_overlay_spawn: Option<tokio::time::Instant>,
     linger_task_started: bool,
+    pending_prompt: Option<PendingPrompt>,
+    active_lease: Option<ActiveLease>,
+}
+
+impl Data {
+    fn effective_state(&self) -> State {
+        if self.active_lease.is_some() {
+            State::Lease
+        } else if self.pending_prompt.is_some() {
+            State::Asking
+        } else {
+            self.state
+        }
+    }
 }
 
 struct Inner {
@@ -493,19 +594,41 @@ impl Inner {
         if !self.publish.load(Ordering::Acquire) {
             return;
         }
+        let target = if let Some(l) = &d.active_lease {
+            l.window_label.clone()
+        } else if let Some(p) = &d.pending_prompt {
+            p.window_label.clone()
+        } else {
+            d.target.clone()
+        };
         let file = StateFile {
             pid: self.pid,
-            state: d.state,
+            state: d.effective_state(),
             since_ms: d.since_ms,
             last_activity_ms: d.last_activity_ms,
-            target: d.target.clone(),
+            target,
             client: d.client.clone(),
             read_only: self.read_only,
             start_time_ticks: self.start_time_ticks,
+            pending_prompt: d.pending_prompt.clone(),
+            active_lease: d.active_lease.clone(),
         };
         if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
         }
+    }
+
+    fn maybe_mark_spawn_overlay(&self, d: &mut Data, now_inst: tokio::time::Instant) -> bool {
+        if self.publish.load(Ordering::Acquire) && self.spawn_overlay.load(Ordering::Relaxed) {
+            let due = d
+                .last_overlay_spawn
+                .is_none_or(|t| t.elapsed() >= MIN_OVERLAY_RESPAWN);
+            if due {
+                d.last_overlay_spawn = Some(now_inst);
+                return true;
+            }
+        }
+        false
     }
 
     fn remove_file_if_publishing(&self) {
@@ -641,6 +764,8 @@ impl ActivityTracker {
                 busy: 0,
                 last_overlay_spawn: None,
                 linger_task_started: false,
+                pending_prompt: None,
+                active_lease: None,
             }),
         });
         if publish {
@@ -762,6 +887,50 @@ impl ActivityTracker {
         }
     }
 
+    /// Publish or clear a pending screen-request prompt in `state-<pid>.json`.
+    pub fn set_pending_prompt(&self, prompt: Option<PendingPrompt>) {
+        let should_spawn = {
+            let mut d = self.inner.lock();
+            if d.pending_prompt == prompt {
+                return;
+            }
+            let now_inst = tokio::time::Instant::now();
+            let now = now_ms();
+            let spawn = prompt.is_some() && self.inner.maybe_mark_spawn_overlay(&mut d, now_inst);
+            d.pending_prompt = prompt;
+            d.last_activity = now_inst;
+            d.last_activity_ms = now;
+            d.last_written = now_inst;
+            self.inner.write(&d);
+            spawn
+        };
+        if should_spawn && !crate::overlay::overlay_running(&self.inner.dir) {
+            spawn_overlay_detached(&self.inner.dir);
+        }
+    }
+
+    /// Publish or clear an active screen lease in `state-<pid>.json`.
+    pub fn set_active_lease(&self, lease: Option<ActiveLease>) {
+        let should_spawn = {
+            let mut d = self.inner.lock();
+            if d.active_lease == lease {
+                return;
+            }
+            let now_inst = tokio::time::Instant::now();
+            let now = now_ms();
+            let spawn = lease.is_some() && self.inner.maybe_mark_spawn_overlay(&mut d, now_inst);
+            d.active_lease = lease;
+            d.last_activity = now_inst;
+            d.last_activity_ms = now;
+            d.last_written = now_inst;
+            self.inner.write(&d);
+            spawn
+        };
+        if should_spawn && !crate::overlay::overlay_running(&self.inner.dir) {
+            spawn_overlay_detached(&self.inner.dir);
+        }
+    }
+
     /// Remove this process's state file (clean shutdown).
     pub fn shutdown(&self) {
         self.inner.remove_file_if_publishing();
@@ -848,6 +1017,8 @@ pub fn waybar_json(agg: &Aggregate) -> String {
             ),
             State::Observing => ("\u{1F916}", with_target("observing"), "observing"),
             State::Controlling => ("\u{1F916}", with_target("controlling"), "controlling"),
+            State::Asking => ("\u{23F3}", with_target("asking for your screen"), "asking"),
+            State::Lease => ("\u{1F916}", with_target("using your screen"), "lease"),
         }
     };
     serde_json::json!({ "text": text, "tooltip": tooltip, "class": class }).to_string()
@@ -868,6 +1039,8 @@ mod tests {
             client: String::new(),
             read_only: false,
             start_time_ticks: 0,
+            pending_prompt: None,
+            active_lease: None,
         }
     }
 
@@ -980,6 +1153,8 @@ mod tests {
             client: String::new(),
             read_only: false,
             start_time_ticks: my_start,
+            pending_prompt: None,
+            active_lease: None,
         };
         std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
 
@@ -993,6 +1168,8 @@ mod tests {
             client: "saathi".into(),
             read_only: false,
             start_time_ticks: my_start,
+            pending_prompt: None,
+            active_lease: None,
         };
         write_state_file(&dir, &valid).unwrap();
 
@@ -1069,6 +1246,56 @@ mod tests {
         );
         let b = json!({"actions": [{"tool": "desktop_wait"}]});
         assert_eq!(classify_tool("desktop_batch", &b), None);
+        assert_eq!(
+            classify_tool("desktop_request_screen", &none),
+            Some(Activity::Background)
+        );
+    }
+
+    #[test]
+    fn asking_and_lease_aggregate_above_controlling() {
+        let dir = tmp_dir("asking-lease");
+        let t = ActivityTracker::new(dir.clone(), false, true, false);
+        let _bg = t.begin(Activity::Background, "gtk4_app");
+        assert_eq!(aggregate(&dir).state, State::Background);
+
+        let prompt = PendingPrompt {
+            request_id: "r1".into(),
+            reason: "tick I agree".into(),
+            window_label: "gtk4_app".into(),
+            steps: vec!["click chk \"I agree\"".into()],
+            created_ms: 1000,
+            deadline_ms: Some(6000),
+            daemon_pid: std::process::id(),
+        };
+        t.set_pending_prompt(Some(prompt.clone()));
+        let agg = aggregate(&dir);
+        assert_eq!(agg.state, State::Asking);
+        assert_eq!(agg.pending_prompt, Some(prompt));
+        assert_eq!(status_line(&agg), "asking (gtk4_app)");
+        let wb: Value = serde_json::from_str(&waybar_json(&agg)).unwrap();
+        assert_eq!(wb["class"], "asking");
+
+        let lease = ActiveLease {
+            request_id: "r1".into(),
+            window_label: "gtk4_app".into(),
+            ends_at_ms: 12_000,
+        };
+        t.set_active_lease(Some(lease.clone()));
+        let agg = aggregate(&dir);
+        assert_eq!(agg.state, State::Lease);
+        assert_eq!(agg.active_lease, Some(lease));
+        assert_eq!(status_line(&agg), "lease (gtk4_app)");
+        let wb: Value = serde_json::from_str(&waybar_json(&agg)).unwrap();
+        assert_eq!(wb["class"], "lease");
+
+        // Clearing lease and prompt returns immediately to Background (no linger).
+        t.set_active_lease(None);
+        t.set_pending_prompt(None);
+        assert_eq!(aggregate(&dir).state, State::Background);
+
+        t.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
