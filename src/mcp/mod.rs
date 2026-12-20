@@ -1,3 +1,4 @@
+pub mod canvas;
 pub mod events;
 mod journal;
 pub mod screen_request;
@@ -1201,6 +1202,8 @@ pub struct SharedDaemon {
     pub(crate) screen_requests: screen_request::ScreenRequestManager,
     /// Per-daemon event subscription broker (`desktop/subscribe`, `notifications/desktop/event`).
     pub(crate) events: events::EventBroker,
+    /// Per-daemon companion canvas coordinator (`overlay_*` tools over `overlay.sock`).
+    pub(crate) canvas: canvas::CanvasManager,
     /// Learned per-app measurement profiles (`~/.local/state/linux-desktop-mcp/profiles.json`).
     pub(crate) profiles: ProfileStore,
     /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
@@ -1299,6 +1302,7 @@ impl SharedDaemon {
             vision_only: std::sync::atomic::AtomicBool::new(false),
             screen_requests: screen_request::ScreenRequestManager::new(),
             events: events::EventBroker::new(),
+            canvas: canvas::CanvasManager::new(),
             profiles,
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             next_session_id: AtomicU64::new(1),
@@ -1492,6 +1496,7 @@ impl SharedDaemon {
 
     /// Remove this process's activity state file and approval socket (clean shutdown).
     pub fn shutdown(&self) {
+        self.canvas.shutdown();
         self.events.shutdown();
         self.screen_requests.shutdown(self.activity.dir());
         self.activity.shutdown();
@@ -1919,6 +1924,9 @@ pub struct ClientSession {
 impl Drop for ClientSession {
     fn drop(&mut self) {
         if !self.in_screen_lease {
+            self.daemon
+                .canvas
+                .clear_session_on_disconnect(self.session_id);
             self.daemon.events.unregister_session(self.session_id);
             self.daemon
                 .screen_requests
@@ -2147,9 +2155,10 @@ impl ClientSession {
                         self.client_name = clean;
                     }
                 }
-                let (bg_input, cursor_query) = tokio::join!(
+                let (bg_input, cursor_query, overlay_canvas) = tokio::join!(
                     self.daemon.a11y_available(),
                     self.daemon.cursor_query_available(),
+                    self.daemon.canvas.ensure_connected(&self.daemon),
                 );
                 let event_settle = bg_input && !self.daemon.vision_only();
                 let allowed = self.daemon.allowed_workspaces();
@@ -2167,7 +2176,7 @@ impl ClientSession {
                                 "virtualScreen": false,
                                 "backgroundInput": bg_input,
                                 "cursorQuery": cursor_query,
-                                "overlayCanvas": false,
+                                "overlayCanvas": overlay_canvas,
                                 "events": true,
                                 "eventSettle": event_settle,
                                 "launch": false
@@ -3062,6 +3071,8 @@ impl ClientSession {
                 self.tool_request_screen(args, prefetched_windows.as_deref())
                     .await
             }
+            "overlay_bubble" => self.tool_overlay_bubble(args).await,
+            "overlay_clear" => self.tool_overlay_clear(args).await,
             "desktop_focus" => {
                 let input = input.expect("input_lock acquired for desktop_focus");
                 self.tool_focus(args, prefetched_windows.as_deref(), input)
@@ -3671,6 +3682,181 @@ impl ClientSession {
         bail!(
             "The window you last acted on is gone and {now} has focus. No keys were sent; repeat the call to send them to {now}"
         )
+    }
+
+    /// Enforce §3.1 canvas guards (locked screen refuses and hides items; read-only, panic stop,
+    /// and workspace guard do not block `overlay_*`), then verify a renderer is connected.
+    async fn check_canvas_ready(&self) -> Result<bool> {
+        if let Err(err) = self.daemon.lock_guard().check_unlocked().await {
+            self.daemon.canvas.sync_lock_state(&self.daemon, true);
+            return Err(err);
+        }
+        self.daemon.canvas.sync_lock_state(&self.daemon, false);
+        Ok(self.daemon.canvas.ensure_connected(&self.daemon).await)
+    }
+
+    fn parse_bubble_anchor(&self, args: &Value) -> Result<crate::overlay::protocol::CanvasAnchor> {
+        use crate::overlay::protocol::{AnchorSide, CanvasAnchor};
+        match args.get("anchor") {
+            None | Some(Value::Null) => Ok(CanvasAnchor::Corner),
+            Some(Value::String(s)) if s == "corner" => Ok(CanvasAnchor::Corner),
+            Some(Value::String(el_id)) => {
+                if self.daemon.vision_only() {
+                    bail!(
+                        "vision-only mode: `anchor` element_id is not available (use \"corner\" or {{\"x\", \"y\"}})"
+                    );
+                }
+                let Some(el) = self.elements.get(el_id) else {
+                    bail!("Unknown element: `{el_id}` is unknown or stale in this session");
+                };
+                if !self.shown_ids.contains(el_id) {
+                    bail!(
+                        "`{el_id}` was never shown to you in this session. Use an ID from a snapshot, \"corner\", or {{\"x\", \"y\"}}"
+                    );
+                }
+                Ok(CanvasAnchor::NearRect {
+                    x: el.rect.x,
+                    y: el.rect.y,
+                    width: el.rect.width,
+                    height: el.rect.height,
+                    side: AnchorSide::Below,
+                })
+            }
+            Some(Value::Object(obj)) => {
+                let x = obj
+                    .get("x")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("`anchor.x` must be an integer"))?;
+                let y = obj
+                    .get("y")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow!("`anchor.y` must be an integer"))?;
+                let (sx, sy) = (
+                    i32::try_from(x).context("`anchor.x` out of range")?,
+                    i32::try_from(y).context("`anchor.y` out of range")?,
+                );
+                Ok(CanvasAnchor::Point { x: sx, y: sy })
+            }
+            Some(_) => {
+                bail!("`anchor` must be \"corner\", an element_id string, or {{\"x\", \"y\"}}")
+            }
+        }
+    }
+
+    /// `overlay_bubble`: show or stream an on-screen companion bubble with optional choices & `[Stop]`.
+    async fn tool_overlay_bubble(&mut self, args: &Value) -> Result<Vec<Value>> {
+        use crate::overlay::protocol::{BubbleSpec, BubbleStatus, CanvasItemKind};
+
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+
+        let raw_text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Missing required string `text`"))?;
+        let text = canvas::validate_text(raw_text)?;
+        let explicit_id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let streaming = match args.get("streaming") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`streaming` must be a boolean"),
+        };
+        let status = match args.get("status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(match s.as_str() {
+                "thinking" => BubbleStatus::Thinking,
+                "speaking" => BubbleStatus::Speaking,
+                "acting" => BubbleStatus::Acting,
+                "asking" => BubbleStatus::Asking,
+                other => bail!(
+                    "Invalid `status` `{other}`: expected thinking, speaking, acting, or asking"
+                ),
+            }),
+            Some(_) => bail!("`status` must be a string"),
+        };
+        let anchor = self.parse_bubble_anchor(args)?;
+        let choices = canvas::parse_choices(args)?;
+        let show_stop = match args.get("show_stop") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`show_stop` must be a boolean"),
+        };
+        let wait = match args.get("wait") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`wait` must be a boolean"),
+        };
+        let timeout_ms = canvas::parse_timeout_ms(args)?;
+        let default_ttl = if wait {
+            timeout_ms
+        } else {
+            canvas::DEFAULT_TTL_MS
+        };
+        let ttl_ms = canvas::parse_ttl_ms(args, default_ttl)?;
+
+        let spec = CanvasItemKind::Bubble(BubbleSpec {
+            text,
+            streaming,
+            status,
+            anchor,
+            choices,
+            show_stop,
+        });
+        let (id, rx) = self.daemon.canvas.upsert(
+            &self.daemon,
+            self.session_id,
+            explicit_id,
+            "b",
+            spec,
+            Some(ttl_ms),
+            wait,
+        )?;
+
+        let out = if wait {
+            let rx = rx.expect("wait=true produces receiver");
+            self.daemon
+                .canvas
+                .wait_for_choice(&self.daemon, self.session_id, &id, rx, timeout_ms)
+                .await
+        } else {
+            json!({
+                "supported": true,
+                "id": id,
+                "ttl_ms": ttl_ms
+            })
+        };
+        Ok(vec![json!({ "type": "text", "text": out.to_string() })])
+    }
+
+    /// `overlay_clear`: remove one of this session's canvas items by `id`, or all of them if omitted.
+    async fn tool_overlay_clear(&mut self, args: &Value) -> Result<Vec<Value>> {
+        if !self.check_canvas_ready().await? {
+            return Ok(vec![json!({
+                "type": "text",
+                "text": json!({"supported": false}).to_string()
+            })]);
+        }
+        let id = match args.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => bail!("`id` must be a string"),
+        };
+        let cleared = self
+            .daemon
+            .canvas
+            .clear(&self.daemon, self.session_id, id)?;
+        Ok(vec![json!({
+            "type": "text",
+            "text": json!({ "supported": true, "cleared": cleared }).to_string()
+        })])
     }
 
     /// `desktop_request_screen`: create, poll, wait for, or cancel a screen-access lease.
@@ -6178,7 +6364,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 19);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 21);
 
         let wins = srv
             .handle_request(json!({

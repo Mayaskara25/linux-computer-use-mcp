@@ -56,7 +56,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 19 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 21 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -359,6 +359,34 @@ pub fn tool_definitions() -> &'static Value {
                     "cancel": { "type": "boolean", "description": "Cancel request_id." }
                 }
             }
+        },
+        {
+            "name": "overlay_bubble",
+            "description": "Show an on-screen agent bubble (streaming text, status, choices, Stop); non-input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "streaming": { "type": "boolean" },
+                    "status": { "type": "string", "enum": ["thinking", "speaking", "acting", "asking"] },
+                    "anchor": { "description": "'corner', element_id, or {x,y}." },
+                    "choices": { "type": "array", "items": { "type": "string" } },
+                    "show_stop": { "type": "boolean" },
+                    "wait": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "overlay_clear",
+            "description": "Remove one of this session's canvas items by id, or all of them if omitted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } }
+            }
         }
     ])
     })
@@ -372,8 +400,9 @@ mod tests {
     const BYTES_BEFORE: usize = 6924;
 
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
-    /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), and `settle` (0.4 WP3).
-    const BYTES_BUDGET: usize = 14120;
+    /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3), and
+    /// `overlay_bubble` / `overlay_clear` (0.4 WP5a).
+    const BYTES_BUDGET: usize = 14880;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -384,7 +413,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 21);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -405,6 +434,8 @@ mod tests {
             "desktop_cursor",
             "desktop_review",
             "desktop_request_screen",
+            "overlay_bubble",
+            "overlay_clear",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));
         }

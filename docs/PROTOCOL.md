@@ -232,6 +232,15 @@ Rules:
 - **Input region:** surfaces are click-through except the `[Stop]`, `[×]` and choice buttons.
 - **`[Stop]`** engages the panic stop in the daemon itself (same code path as `linux-desktop-mcp stop`), then emits `overlay.stop`. It does not depend on the client reacting.
 - **Lock:** while the session is locked, canvas calls are refused and existing items are hidden; they reappear after unlock if their TTL hasn't expired.
+- **Limits & identity:** at most 16 simultaneous items per session (updating an existing `id` reuses its slot), max 2000 characters of text and 6 choices per bubble. Canvas surfaces are rendered in a cool slate/cyan style with a mandatory `"agent"` tag (never WP1's pulsing amber screen-request style), and choice clicks can never approve or deny a pending screen request.
+
+Example when no overlay renderer is connected (`capabilities.desktop.overlayCanvas: false`):
+```json request
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"overlay_clear","arguments":{}}}
+```
+```json response
+{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"{\"supported\":false}"}]}}
+```
 
 **Getting a choice back.** A bubble with `choices` (or `show_stop`) reports clicks in one of two ways:
 1. **Synchronous (`wait: true`)** — for plain MCP clients that can't receive notifications. The call returns when a choice is clicked, the bubble is dismissed, or `timeout_ms` (default 15000, max 120000) passes:

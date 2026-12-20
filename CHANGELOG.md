@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Companion canvas bubble & `overlay.sock` (`overlay_bubble`, `overlay_clear`, `capabilities.desktop.overlayCanvas`, `overlay` event topic):**
+  adds the local `overlay.sock` (`0600` in the private runtime dir, same-UID `SO_PEERCRED` check)
+  served by `linux-desktop-mcp overlay` when `wlr-layer-shell` is available, reporting
+  `capabilities.desktop.overlayCanvas: true` only while a renderer is actually connected (and
+  returning `{"supported":false}` otherwise). Supports `overlay_bubble` (streaming text updates
+  coalesced to ≤60 fps, status indicator, `"corner"` / `element_id` / `{x,y}` anchor, clickable
+  choices, `[×]` dismiss, `[Stop]` engaging daemon-side panic stop directly and broadcasting
+  `overlay.stop`, synchronous `wait: true` without holding `input_lock`, default 8 s / max 600 s
+  TTL, 16 items/session and 2000-char limits) and `overlay_clear`. Enforces strict per-session
+  ownership with disconnect cleanup, hides items on screen lock (refusing calls and restoring
+  unexpired items after unlock), routes `overlay.choice` / `overlay.dismissed` / `overlay.expired`
+  to the owning session over WP2's event broker, and renders canvas bubbles in a distinct cool-slate
+  style with a mandatory `"agent"` tag completely isolated from WP1's screen-request prompt.
 - **Learned app profiles (`--no-profiles`, `LINUX_DESKTOP_MCP_NO_PROFILES=1`):** persists compact
   per-app measurements (never titles, text, hostnames, URLs, or history) in
   `~/.local/state/linux-desktop-mcp/profiles.json` (`0600`, atomic writes, 28-day expiry), keyed by

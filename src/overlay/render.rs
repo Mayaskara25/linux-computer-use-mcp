@@ -9,6 +9,7 @@ use cosmic_text::{
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::activity::PendingPrompt;
+use crate::overlay::protocol::{BubbleSpec, BubbleStatus};
 
 /// Logical pixel rectangle on a layer surface (used for Wayland input regions and hit testing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,53 @@ impl LogicalRect {
             && py < f64::from(self.y + self.height)
     }
 }
+
+/// Interactive buttons on a companion-canvas surface (`overlay_bubble`, dismissable cards).
+/// Completely separate from [`PromptButton`] so canvas clicks can never reach `ScreenRequestManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasButton {
+    Dismiss,
+    Stop,
+    Choice(usize),
+}
+
+/// Computed logical layout and interactive button regions for a companion-canvas surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasLayout {
+    pub width: u32,
+    pub height: u32,
+    pub buttons: Vec<(LogicalRect, CanvasButton)>,
+    pub agent_tag_rect: LogicalRect,
+    pub body_y: i32,
+    pub body_max_h: i32,
+}
+
+impl CanvasLayout {
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<CanvasButton> {
+        self.buttons
+            .iter()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, btn)| *btn)
+    }
+
+    pub fn input_rects(&self) -> impl Iterator<Item = LogicalRect> + '_ {
+        self.buttons.iter().map(|(r, _)| *r)
+    }
+}
+
+/// Companion-canvas cool accent RGB by bubble status. Never amber/orange so canvas items
+/// cannot visually imitate a WP1 screen-request prompt.
+pub fn bubble_accent_rgb(status: Option<BubbleStatus>) -> [u8; 3] {
+    match status {
+        None | Some(BubbleStatus::Speaking) => [0x38, 0xBD, 0xF8], // sky
+        Some(BubbleStatus::Thinking) => [0x81, 0x8C, 0xF8],        // indigo
+        Some(BubbleStatus::Acting) => [0x2D, 0xD4, 0xBF],          // teal
+        Some(BubbleStatus::Asking) => [0xA7, 0x8B, 0xFA],          // violet
+    }
+}
+
+/// Label rendered in the mandatory agent-content pill on every companion canvas surface.
+pub const CANVAS_AGENT_TAG: &str = "agent";
 
 /// Interactive buttons on the screen-request prompt card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,6 +664,307 @@ impl CanvasRenderer {
         Self::copy_pixmap_to_argb8888(&pixmap, dst);
     }
 
+    /// Compute logical layout and clickable button rects for an `overlay_bubble` surface.
+    pub fn layout_bubble(&mut self, spec: &BubbleSpec) -> CanvasLayout {
+        const CARD_W: u32 = 360;
+        const PAD: i32 = 14;
+        const HEADER_H: i32 = 22;
+        const MAX_BODY_H: i32 = 340;
+        const CONTENT_W: f32 = (CARD_W as i32 - PAD * 2) as f32;
+
+        let mut buttons = Vec::new();
+        let agent_tag_rect = LogicalRect::new(PAD, PAD, 46, 18);
+        let dismiss_rect = LogicalRect::new(CARD_W as i32 - PAD - 22, PAD - 2, 22, 22);
+        buttons.push((dismiss_rect, CanvasButton::Dismiss));
+
+        let mut y = PAD + HEADER_H + 8;
+        let body_y = y;
+        let (_, raw_body_h) = self.measure_text(&spec.text, Some(CONTENT_W), 13.5, 19.0, false);
+        let body_h = (raw_body_h.ceil() as i32).clamp(19, MAX_BODY_H);
+        y += body_h + 10;
+
+        if !spec.choices.is_empty() || spec.show_stop {
+            let btn_h = 30;
+            let gap = 8;
+            let max_x = CARD_W as i32 - PAD;
+            let mut cx = PAD;
+            for (idx, label) in spec.choices.iter().enumerate() {
+                let (tw, _) = self.measure_text(label, None, 12.5, 16.0, true);
+                let bw = (tw.ceil() as i32 + 24).clamp(64, max_x - PAD);
+                if cx > PAD && cx + bw > max_x {
+                    cx = PAD;
+                    y += btn_h + gap;
+                }
+                buttons.push((
+                    LogicalRect::new(cx, y, bw, btn_h),
+                    CanvasButton::Choice(idx),
+                ));
+                cx += bw + gap;
+            }
+            if spec.show_stop {
+                let stop_w = 68;
+                if cx > PAD && cx + stop_w > max_x {
+                    cx = PAD;
+                    y += btn_h + gap;
+                }
+                let sx = if cx == PAD {
+                    max_x - stop_w
+                } else {
+                    cx.max(max_x - stop_w)
+                };
+                buttons.push((LogicalRect::new(sx, y, stop_w, btn_h), CanvasButton::Stop));
+            }
+            y += btn_h + PAD;
+        } else {
+            y += PAD - 6;
+        }
+
+        CanvasLayout {
+            width: CARD_W,
+            height: y.max(76) as u32,
+            buttons,
+            agent_tag_rect,
+            body_y,
+            body_max_h: body_h,
+        }
+    }
+
+    /// Render the mandatory small `"agent"` pill tag onto `pixmap` at logical `rect`.
+    pub fn draw_agent_tag(&mut self, pixmap: &mut Pixmap, rect: LogicalRect, scale: f32) {
+        Self::fill_rounded_rect(
+            pixmap,
+            rect.x as f32 * scale,
+            rect.y as f32 * scale,
+            rect.width as f32 * scale,
+            rect.height as f32 * scale,
+            9.0 * scale,
+            Color::from_rgba8(0x0C, 0x4A, 0x6E, 235),
+        );
+        Self::stroke_rounded_rect(
+            pixmap,
+            rect.x as f32 * scale,
+            rect.y as f32 * scale,
+            rect.width as f32 * scale,
+            rect.height as f32 * scale,
+            9.0 * scale,
+            1.0 * scale,
+            Color::from_rgba8(0x38, 0xBD, 0xF8, 160),
+        );
+        self.draw_text(
+            pixmap,
+            CANVAS_AGENT_TAG,
+            rect.x as f32 + 7.0,
+            rect.y as f32 + 2.0,
+            None,
+            10.5,
+            14.0,
+            true,
+            [0xBA, 0xE6, 0xFD, 255],
+            scale,
+        );
+    }
+
+    /// Render an `overlay_bubble` surface into a Wayland ARGB8888 buffer.
+    /// Styled in cool slate/sky-indigo tones with a mandatory `"agent"` pill tag so it is
+    /// visually distinct from WP1's pulsing amber screen-request prompt.
+    pub fn render_bubble(
+        &mut self,
+        dst: &mut [u8],
+        layout: &CanvasLayout,
+        scale: u32,
+        spec: &BubbleSpec,
+        hovered: Option<CanvasButton>,
+    ) {
+        let s_u = scale.max(1);
+        let s = s_u as f32;
+        let (bw, bh) = (layout.width * s_u, layout.height * s_u);
+        let Some(mut pixmap) = Pixmap::new(bw, bh) else {
+            return;
+        };
+        let (wf, hf) = (bw as f32, bh as f32);
+        let pad = 14.0;
+        let content_w = layout.width as f32 - pad * 2.0;
+        let accent = bubble_accent_rgb(spec.status);
+
+        // Cool slate-navy card fill + subtle non-amber accent border.
+        Self::fill_rounded_rect(
+            &mut pixmap,
+            1.0 * s,
+            1.0 * s,
+            wf - 2.0 * s,
+            hf - 2.0 * s,
+            14.0 * s,
+            Color::from_rgba8(0x1B, 0x23, 0x32, 242),
+        );
+        Self::stroke_rounded_rect(
+            &mut pixmap,
+            1.5 * s,
+            1.5 * s,
+            wf - 3.0 * s,
+            hf - 3.0 * s,
+            13.5 * s,
+            1.5 * s,
+            Color::from_rgba8(accent[0], accent[1], accent[2], 210),
+        );
+
+        // Mandatory "agent" tag pill.
+        self.draw_agent_tag(&mut pixmap, layout.agent_tag_rect, s);
+
+        // Optional status dot + label beside the "agent" tag.
+        if let Some(status) = spec.status {
+            let sx = (layout.agent_tag_rect.x + layout.agent_tag_rect.width + 10) as f32;
+            let sy = layout.agent_tag_rect.y as f32 + 9.0;
+            Self::fill_circle(
+                &mut pixmap,
+                sx * s,
+                sy * s,
+                4.0 * s,
+                Color::from_rgba8(accent[0], accent[1], accent[2], 255),
+            );
+            self.draw_text(
+                &mut pixmap,
+                status.as_str(),
+                sx + 8.0,
+                layout.agent_tag_rect.y as f32 + 1.0,
+                Some(content_w - 96.0),
+                11.5,
+                16.0,
+                false,
+                [0x94, 0xA3, 0xB8, 255],
+                s,
+            );
+        }
+
+        // Body text (clipped vertically to body_max_h so long text never overflows buttons).
+        self.draw_text_clipped(
+            &mut pixmap,
+            &spec.text,
+            pad,
+            layout.body_y as f32,
+            Some(content_w),
+            layout.body_max_h as f32,
+            13.5,
+            19.0,
+            false,
+            [0xF1, 0xF5, 0xF9, 255],
+            s,
+        );
+
+        // Interactive buttons: [×] dismiss, choice pills, and optional [Stop].
+        for &(rect, btn) in &layout.buttons {
+            let is_hover = hovered == Some(btn);
+            match btn {
+                CanvasButton::Dismiss => {
+                    let bg = if is_hover {
+                        [0x47, 0x55, 0x69, 255]
+                    } else {
+                        [0x2B, 0x36, 0x4B, 220]
+                    };
+                    Self::fill_rounded_rect(
+                        &mut pixmap,
+                        rect.x as f32 * s,
+                        rect.y as f32 * s,
+                        rect.width as f32 * s,
+                        rect.height as f32 * s,
+                        6.0 * s,
+                        Color::from_rgba8(bg[0], bg[1], bg[2], bg[3]),
+                    );
+                    self.draw_text(
+                        &mut pixmap,
+                        "×",
+                        rect.x as f32 + 6.0,
+                        rect.y as f32 + 1.0,
+                        None,
+                        14.0,
+                        18.0,
+                        true,
+                        [0xCB, 0xD5, 0xE1, 255],
+                        s,
+                    );
+                }
+                CanvasButton::Stop => {
+                    let bg = if is_hover {
+                        [0xE1, 0x1D, 0x48, 255]
+                    } else {
+                        [0xBE, 0x12, 0x3C, 255]
+                    };
+                    self.draw_button(&mut pixmap, rect, "Stop", bg, s);
+                }
+                CanvasButton::Choice(idx) => {
+                    if let Some(label) = spec.choices.get(idx) {
+                        let bg = if is_hover {
+                            [0x3B, 0x4D, 0x6B, 255]
+                        } else {
+                            [0x2E, 0x3B, 0x52, 255]
+                        };
+                        self.draw_button(&mut pixmap, rect, label, bg, s);
+                        Self::stroke_rounded_rect(
+                            &mut pixmap,
+                            rect.x as f32 * s,
+                            rect.y as f32 * s,
+                            rect.width as f32 * s,
+                            rect.height as f32 * s,
+                            7.0 * s,
+                            1.0 * s,
+                            Color::from_rgba8(accent[0], accent[1], accent[2], 110),
+                        );
+                    }
+                }
+            }
+        }
+
+        Self::copy_pixmap_to_argb8888(&pixmap, dst);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_clipped(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: Option<f32>,
+        max_h: f32,
+        font_size: f32,
+        line_height: f32,
+        bold: bool,
+        rgba: [u8; 4],
+        scale: f32,
+    ) {
+        let s = scale.max(1.0);
+        let buffer = self.build_buffer(
+            text,
+            max_w.map(|w| w * s),
+            font_size * s,
+            line_height * s,
+            bold,
+        );
+        let ox = (x * s).round() as i32;
+        let oy = (y * s).round() as i32;
+        let y_limit = ((y + max_h) * s).ceil() as i32;
+        let tc = TextColor::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            tc,
+            |gx, gy, gw, gh, c| {
+                let a = c.a();
+                if a == 0 {
+                    return;
+                }
+                for dy in 0..gh as i32 {
+                    let py = oy + gy + dy;
+                    if py >= y_limit {
+                        continue;
+                    }
+                    for dx in 0..gw as i32 {
+                        blend_pixel(pixmap, ox + gx + dx, py, c.r(), c.g(), c.b(), a);
+                    }
+                }
+            },
+        );
+    }
+
     fn draw_button(
         &mut self,
         pixmap: &mut Pixmap,
@@ -756,5 +1105,52 @@ mod tests {
         assert_eq!(bbuf[3], 0);
         let mid = (((bh / 2) * bw + (bw / 2)) * 4) as usize;
         assert!(bbuf[mid + 3] > 200);
+    }
+
+    #[test]
+    fn bubble_layout_and_style_distinct_from_screen_prompt() {
+        let mut r = CanvasRenderer::new();
+        // Verify no bubble status produces WP1's amber/orange border colours.
+        for status in [
+            None,
+            Some(BubbleStatus::Thinking),
+            Some(BubbleStatus::Speaking),
+            Some(BubbleStatus::Acting),
+            Some(BubbleStatus::Asking),
+        ] {
+            let rgb = bubble_accent_rgb(status);
+            // WP1 amber is high-R, mid-G, low-B (#F59E0B / #D97706); companion canvas uses cool hues (high B).
+            assert!(
+                rgb[2] > rgb[0],
+                "bubble accent for {status:?} must be cool-toned, not amber: {rgb:?}"
+            );
+        }
+
+        let spec = BubbleSpec {
+            text: "Hello from the companion canvas".into(),
+            streaming: false,
+            status: Some(BubbleStatus::Asking),
+            anchor: crate::overlay::protocol::CanvasAnchor::Corner,
+            choices: vec!["Continue".into(), "Skip".into()],
+            show_stop: true,
+        };
+        let layout = r.layout_bubble(&spec);
+        assert_eq!(layout.width, 360);
+        assert!(layout.agent_tag_rect.width > 0 && layout.agent_tag_rect.height > 0);
+        // Must have Dismiss + 2 choices + Stop = 4 clickable regions.
+        assert_eq!(layout.buttons.len(), 4);
+        for (rect, expected) in &layout.buttons {
+            let cx = f64::from(rect.x + rect.width / 2);
+            let cy = f64::from(rect.y + rect.height / 2);
+            assert_eq!(layout.hit_test(cx, cy), Some(*expected));
+        }
+        // Body area is click-through (not in input_rects).
+        assert_eq!(layout.hit_test(40.0, f64::from(layout.body_y + 4)), None);
+
+        let mut buf = vec![0u8; (layout.width * layout.height * 4) as usize];
+        r.render_bubble(&mut buf, &layout, 1, &spec, Some(CanvasButton::Choice(0)));
+        assert_eq!(buf[3], 0);
+        let center = (((layout.height / 2) * layout.width + (layout.width / 2)) * 4) as usize;
+        assert!(buf[center + 3] > 200);
     }
 }
