@@ -2067,6 +2067,14 @@ impl A11yClient {
         if let Some((idx, chosen_name)) =
             choose_press_action(&actions, explicit_action, role.as_deref())?
         {
+            // `select` only selects: web tiles (Google Docs/Forms templates) that expose just
+            // `select` open on a click handled by a child, which `select` never triggers.
+            if explicit_action.is_none()
+                && chosen_name.eq_ignore_ascii_case("select")
+                && let Some(done) = self.click_covering_child(bus, path).await
+            {
+                return Ok(Some(PressViaAtspi::Action(done)));
+            }
             if self.do_action_index(bus, path, idx).await {
                 return Ok(Some(PressViaAtspi::Action(chosen_name)));
             }
@@ -2212,6 +2220,51 @@ impl A11yClient {
                 && self.do_action_index(&rbus, rpath.as_str(), idx).await
             {
                 return Some(format!("{name} (on {kind})"));
+            }
+        }
+        None
+    }
+
+    /// Run a real click (`click`, `press`, `jump` or `activate`) on one of the first few children
+    /// covering the element's centre. Only children: a parent is usually a container whose
+    /// click would "succeed" without picking this element.
+    async fn click_covering_child(&self, bus: &str, path: &str) -> Option<String> {
+        let me = get_extents(&self.conn, bus, path, 0).await?;
+        let (cx, cy) = (
+            i64::from(me.x) + i64::from(me.width) / 2,
+            i64::from(me.y) + i64::from(me.height) / 2,
+        );
+        for (cbus, cpath) in get_children(&self.conn, bus, path)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .take(4)
+        {
+            let cbus = if cbus.is_empty() {
+                bus.to_string()
+            } else {
+                cbus
+            };
+            let Some(r) = get_extents(&self.conn, &cbus, cpath.as_str(), 0).await else {
+                continue;
+            };
+            let covers = i64::from(r.x) <= cx
+                && cx < i64::from(r.x) + i64::from(r.width)
+                && i64::from(r.y) <= cy
+                && cy < i64::from(r.y) + i64::from(r.height);
+            if !covers {
+                continue;
+            }
+            let actions = self.list_actions(&cbus, cpath.as_str()).await;
+            if let Some((idx, name)) = actions.iter().enumerate().find(|(_, a)| {
+                ["click", "press", "jump", "activate"]
+                    .iter()
+                    .any(|s| a.trim().eq_ignore_ascii_case(s))
+            }) && self
+                .do_action_index(&cbus, cpath.as_str(), idx as i32)
+                .await
+            {
+                return Some(format!("{} (on child)", name.trim()));
             }
         }
         None

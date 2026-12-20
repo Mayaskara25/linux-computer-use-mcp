@@ -324,6 +324,14 @@ pub(super) fn validate_steps(
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("step {step_num}: missing required string `tool`"))?;
+        // Accept the short names models often use (`press` for `desktop_press`).
+        let full_name;
+        let tool = if tool.starts_with("desktop_") {
+            tool
+        } else {
+            full_name = format!("desktop_{tool}");
+            full_name.as_str()
+        };
         if !is_allowed_lease_tool(tool) {
             bail!(
                 "step {step_num}: tool `{tool}` is not allowed in a screen lease (allowed: desktop_press, desktop_double_click, desktop_type, desktop_hotkey, desktop_scroll, desktop_drag)"
@@ -2294,7 +2302,7 @@ mod tests {
                 "{outside}"
             );
         }
-        // Inside the window: accepted (pending).
+        // Inside the window: accepted (pending), also with the short tool name `drag`.
         let inside = result_json(
             &call_tool(
                 &mut s1,
@@ -2302,7 +2310,7 @@ mod tests {
                 json!({
                     "window_id": "0xagent",
                     "reason": "inside",
-                    "steps": [{"tool": "desktop_drag", "args": {"x1": 10, "y1": 10, "x2": 700, "y2": 500}}]
+                    "steps": [{"tool": "drag", "args": {"x1": 10, "y1": 10, "x2": 700, "y2": 500}}]
                 }),
             )
             .await,

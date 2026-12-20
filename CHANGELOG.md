@@ -83,6 +83,10 @@ All notable changes to this project are documented here. The format follows
   `status` / `--waybar` report `background`.
 
 ### Fixed
+- **Web tiles that only expose `select`:** a background press on an element whose best action is
+  `select` first runs a real click on a child covering it (Google Forms' "Blank form" tile opens on its
+  preview's click; `select` did nothing). List rows without such a child are selected as before.
+- **Screen request steps** accept short tool names (`press` for `desktop_press`).
 - **Canvas over approval prompts:** canvas items are hidden while a screen-request card is showing,
   so an agent can't cover the card's reason or steps with its own text while the click lands on Allow.
 - **Profiles for runtime classes:** windows whose class names a runtime rather than an app (`python3`,
