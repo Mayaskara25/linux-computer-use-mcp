@@ -43,6 +43,11 @@ All notable changes to this project are documented here. The format follows
 - **GTK4 dropdowns (`GtkDropDown`) in the background:** `desktop_type` opens the popup, selects the option
   and commits it with the popover's `default.activate`, then checks the dropdown shows it. A non-matching
   option leaves the popup closed and lists the options.
+- **Content added while a window is on a hidden workspace:** GTK4 never lays out a tab page shown there
+  (every child 0x0) and GTK3 never maps or allocates new widgets (not showing, default 1x1). Such named
+  elements are now listed (background press and `desktop_get_text` work; pointer clicks are refused: they
+  have no position). An inactive tab's content stays hidden (it keeps its real size).
+- `desktop_wait_for` accepts `target` together with `window` (the window scopes the element).
 - A window asked for by a title it had earlier (apps retitle: "Account" -> "LOADED") resolves to that window,
   with a note.
 - Ordinary snapshots skipped the wait for a young page and listed off-screen page elements since `df19a98`

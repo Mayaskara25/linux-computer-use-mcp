@@ -988,15 +988,18 @@ impl A11yClient {
                         .and_then(usable_extents)
                         .map(|r| normalize_rect(r, cand.origin))
                         .or_else(|| {
-                            (limits.offscreen && (cand.in_document || in_scroll))
-                                .then(Rect::default)
+                            ((limits.offscreen && (cand.in_document || in_scroll))
+                                || not_laid_out(Rect::default(), cand.lenient_showing, &name))
+                            .then(Rect::default)
                         })
                 {
                     let popup_item = is_combo_popup_item(&cand.role, parent_el, &elements);
-                    let shown = rect.is_non_empty()
-                        && (popup_item
-                            || (is_on_screen(rect, cand.origin)
-                                && mostly_visible(rect, parent_clip)));
+                    let unlaid = not_laid_out(rect, cand.lenient_showing, &name);
+                    let shown = unlaid
+                        || (rect.is_non_empty()
+                            && (popup_item
+                                || (is_on_screen(rect, cand.origin)
+                                    && mostly_visible(rect, parent_clip))));
                     let offscreen =
                         !shown && (cand.in_document || in_scroll || !cand.lenient_showing);
                     doc_hidden += usize::from(offscreen);
@@ -1016,7 +1019,7 @@ impl A11yClient {
                             parent_el,
                             cand.modal,
                         ));
-                        elements[el_idx].offscreen = offscreen;
+                        elements[el_idx].offscreen = offscreen || unlaid;
                         if elements.len() >= limits.max_elements {
                             break;
                         }
@@ -1181,16 +1184,23 @@ impl A11yClient {
                         .and_then(usable_extents)
                         .map(|r| normalize_rect(r, node_origin))
                         .or_else(|| {
-                            (limits.offscreen && (data.node.in_document || in_scroll))
-                                .then(Rect::default)
+                            ((limits.offscreen && (data.node.in_document || in_scroll))
+                                || not_laid_out(
+                                    Rect::default(),
+                                    data.node.lenient_showing,
+                                    &data.name,
+                                ))
+                            .then(Rect::default)
                         })
                 {
                     let popup_item =
                         is_combo_popup_item(&data.role, data.node.parent_el, &elements);
-                    let shown = rect.is_non_empty()
-                        && (popup_item
-                            || (is_on_screen(rect, node_origin)
-                                && mostly_visible(rect, data.node.clip)));
+                    let unlaid = not_laid_out(rect, data.node.lenient_showing, &data.name);
+                    let shown = unlaid
+                        || (rect.is_non_empty()
+                            && (popup_item
+                                || (is_on_screen(rect, node_origin)
+                                    && mostly_visible(rect, data.node.clip))));
                     // Native toolkits only place a showing element outside the window by
                     // scrolling it out (Qt reports its scroll areas as plain fillers).
                     let offscreen = !shown
@@ -1212,7 +1222,7 @@ impl A11yClient {
                             data.node.parent_el,
                             my_modal,
                         ));
-                        elements[el_idx].offscreen = offscreen;
+                        elements[el_idx].offscreen = offscreen || unlaid;
                     }
                 }
 
@@ -3241,6 +3251,14 @@ fn scrolled_out_of_view(node: &NodeRef, states: &[u32]) -> bool {
         && has_state(states, STATE_VISIBLE)
 }
 
+/// A named native element that passed the showing check but reports a 0x0 rect: GTK4 never
+/// lays out a page shown while its window is on a hidden workspace (no frame clock), so a tab
+/// switched to there has only 0x0 children. Listed, and marked `offscreen` (no position to
+/// click; background actions and reads work).
+fn not_laid_out(rect: Rect, lenient_showing: bool, name: &str) -> bool {
+    !lenient_showing && rect.width == 0 && rect.height == 0 && !name.trim().is_empty()
+}
+
 /// GTK3 reports `i32::MIN` extents for rows scrolled out of view: no usable position.
 fn usable_extents(r: Rect) -> Option<Rect> {
     (r.x > i32::MIN / 2 && r.y > i32::MIN / 2).then_some(r)
@@ -3273,11 +3291,23 @@ async fn fetch_node_data(
     if should_prune(&role, &states, node.depth, node.lenient_showing) {
         let title = node.window_title.as_deref();
         let scrolled = scrolled_out_of_view(&node, &states);
-        if scrolled && !keep_scrolled {
+        // GTK3 widgets added while the window is on a hidden workspace are never mapped
+        // (not showing) nor allocated (GTK's default 1x1): new content, not a hidden page.
+        let unallocated = !node.lenient_showing
+            && !node.in_document
+            && has_state(&states, STATE_VISIBLE)
+            && get_extents(&conn, bus, path, 1)
+                .await
+                .is_some_and(|r| r.width == 1 && r.height == 1 && r.x <= i32::MIN / 2);
+        if unallocated {
+            // Listed: falls through as if showing (its rect is unusable, so it counts as not
+            // laid out).
+        } else if scrolled && !keep_scrolled {
             scrolled_out.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
         if !scrolled
+            && !unallocated
             && !(title.is_some() && gecko_unshown_tab(&role, &states, node.lenient_showing))
         {
             return None;
@@ -4886,6 +4916,18 @@ mod tests {
         assert!(
             cache_walk_candidates(&gtk3, &app, Some(&main_win), &[], DEFAULT_MAX_DEPTH).is_none()
         );
+    }
+
+    #[test]
+    fn named_zero_size_native_elements_count_as_not_laid_out() {
+        assert!(not_laid_out(
+            Rect::new(20, 83, 0, 0),
+            false,
+            "INV-207: $91.70"
+        ));
+        assert!(!not_laid_out(Rect::new(20, 83, 0, 0), false, "  "));
+        assert!(!not_laid_out(Rect::new(20, 83, 0, 0), true, "Gecko"));
+        assert!(!not_laid_out(Rect::new(20, 83, 40, 0), false, "thin"));
     }
 
     #[test]

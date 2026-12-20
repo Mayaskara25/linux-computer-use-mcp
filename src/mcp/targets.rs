@@ -238,7 +238,19 @@ impl Condition {
                 }
                 Subject::Window { class, title }
             }
-            _ => bail!("Provide exactly one of `target` or `window`"),
+            // Both: the window scopes the element (an ID or title string, or {class|title}).
+            (Some(t), Some(w)) => {
+                let mut target = NameTarget::parse(t)?;
+                if target.window.is_none() {
+                    target.window = w
+                        .as_str()
+                        .or_else(|| w.get("title").and_then(Value::as_str))
+                        .or_else(|| w.get("class").and_then(Value::as_str))
+                        .map(str::to_string);
+                }
+                Subject::Element(target)
+            }
+            (None, None) => bail!("Provide `target` (an element) or `window`"),
         };
         let value = v.get("value").and_then(Value::as_str).map(str::to_string);
         if state == State::Value && value.is_none() {
@@ -812,6 +824,25 @@ mod ambiguity_tests {
             rect: crate::types::Rect::new(40, y, 100, 30),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wait_condition_takes_a_target_scoped_by_a_window() {
+        let c = Condition::parse(
+            &serde_json::json!({"target": {"name": "INV-207"}, "window": "0xb"}),
+            1000,
+        )
+        .unwrap();
+        assert!(matches!(&c.subject, Subject::Element(t) if t.window.as_deref() == Some("0xb")));
+        let c = Condition::parse(
+            &serde_json::json!({"target": {"name": "x"}, "window": {"title": "Account"}}),
+            1000,
+        )
+        .unwrap();
+        assert!(
+            matches!(&c.subject, Subject::Element(t) if t.window.as_deref() == Some("Account"))
+        );
+        assert!(Condition::parse(&serde_json::json!({}), 1000).is_err());
     }
 
     #[test]
