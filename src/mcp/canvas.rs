@@ -6,10 +6,18 @@
 //! activation directly inside the daemon.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Cursor, Read as _};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ImageEncoder, ImageFormat, ImageReader, Limits};
+use rustix::fs::{Mode, OFlags};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -42,6 +50,20 @@ pub const MAX_TTL_MS: u64 = 600_000;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 /// Hard maximum `wait: true` timeout (2 min, `docs/PROTOCOL.md` §4.3).
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+/// Hard maximum `overlay_image` file size (20 MiB, `docs/PROTOCOL.md` §4.3).
+pub const MAX_IMAGE_FILE_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum decoded image dimension (guards against decompression bombs).
+pub const MAX_IMAGE_DECODE_DIM: u32 = 8192;
+/// Maximum decoded image allocation (64 MiB).
+pub const MAX_IMAGE_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Maximum display dimensions for `overlay_image` cards.
+pub const DEFAULT_IMAGE_MAX_W: u32 = 480;
+pub const DEFAULT_IMAGE_MAX_H: u32 = 480;
+pub const HARD_IMAGE_MAX_W: u32 = 1280;
+pub const HARD_IMAGE_MAX_H: u32 = 1024;
+/// Maximum character length for draw labels / image captions.
+pub const MAX_CAPTION_CHARS: usize = 200;
+pub const MAX_LABEL_CHARS: usize = 120;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const HELLO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -875,6 +897,177 @@ pub fn parse_choices(args: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Sanitized, downscaled PNG payload produced by [`load_validated_image`].
+/// Never returned to the MCP client; sent only to the local overlay renderer over `overlay.sock`.
+#[derive(Debug, Clone)]
+pub struct ValidatedImage {
+    pub png_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Open `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fstat` the open descriptor to ensure
+/// it is a regular file ≤ 20 MiB (rejecting symlinks, FIFOs, devices, sockets, and directories),
+/// decode as PNG or JPEG with strict dimension and memory limits, and downscale to fit
+/// `(max_width, max_height)`.
+pub fn load_validated_image(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Result<ValidatedImage> {
+    if path.as_os_str().is_empty() {
+        bail!("overlay_image: `path` must not be empty");
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            bail!(
+                "overlay_image: symlinks are not allowed ({})",
+                path.display()
+            );
+        }
+        Err(err) => {
+            bail!("overlay_image: cannot open {}: {err}", path.display());
+        }
+    };
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .with_context(|| format!("overlay_image: fstat failed for {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "overlay_image: {} must be a regular file (FIFOs, devices, sockets, and directories are refused)",
+            path.display()
+        );
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        bail!("overlay_image: {} is empty", path.display());
+    }
+    if file_len > MAX_IMAGE_FILE_BYTES as u64 {
+        bail!(
+            "overlay_image: file exceeds {} MiB limit ({file_len} bytes)",
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        );
+    }
+
+    let mut bytes = Vec::with_capacity((file_len as usize).min(1024 * 1024));
+    file.take((MAX_IMAGE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("overlay_image: failed reading {}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("overlay_image: {} is empty", path.display());
+    }
+    if bytes.len() > MAX_IMAGE_FILE_BYTES {
+        bail!(
+            "overlay_image: file exceeds {} MiB limit",
+            MAX_IMAGE_FILE_BYTES / (1024 * 1024)
+        );
+    }
+
+    let mut reader = ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .context("overlay_image: failed inspecting image header")?;
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg) => {}
+        other => {
+            bail!(
+                "overlay_image: unsupported image format ({other:?}); only PNG and JPEG are allowed"
+            );
+        }
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let decoded = reader
+        .decode()
+        .context("overlay_image: failed decoding PNG/JPEG within size limits")?;
+    let max_w = max_width.clamp(32, HARD_IMAGE_MAX_W);
+    let max_h = max_height.clamp(32, HARD_IMAGE_MAX_H);
+    let resized = if decoded.width() > max_w || decoded.height() > max_h {
+        decoded.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        bail!("overlay_image: decoded image has zero dimensions");
+    }
+
+    let mut png_out = Vec::new();
+    let enc =
+        PngEncoder::new_with_quality(&mut png_out, CompressionType::Fast, PngFilterType::NoFilter);
+    enc.write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+        .context("overlay_image: failed encoding sanitized PNG")?;
+
+    Ok(ValidatedImage {
+        png_base64: BASE64.encode(&png_out),
+        width: w,
+        height: h,
+    })
+}
+
+/// Validate an optional single-line label or caption string.
+pub fn validate_short_text(raw: &str, max_chars: usize, field: &str) -> Result<String> {
+    if raw.chars().count() > max_chars {
+        bail!("`{field}` exceeds maximum length of {max_chars} characters");
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    Ok(cleaned.trim().to_string())
+}
+
+/// Parse an `overlay_draw` color (named or `#RRGGBB`), rejecting WP1's reserved amber/orange
+/// screen-request hues.
+pub fn parse_draw_color(raw: Option<&str>) -> Result<[u8; 3]> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok([0x38, 0xBD, 0xF8]); // sky/cyan default
+    };
+    let lower = s.to_ascii_lowercase();
+    if lower == "amber" || lower == "orange" {
+        bail!(
+            "`color` `{s}` is reserved for screen-request prompts; use cyan, blue, indigo, teal, green, purple, pink, red, or white"
+        );
+    }
+    let rgb = match lower.as_str() {
+        "cyan" | "sky" => [0x38, 0xBD, 0xF8],
+        "blue" => [0x60, 0xA5, 0xFA],
+        "indigo" => [0x81, 0x8C, 0xF8],
+        "teal" => [0x2D, 0xD4, 0xBF],
+        "green" | "emerald" => [0x34, 0xD3, 0x99],
+        "purple" | "violet" => [0xA7, 0x8B, 0xFA],
+        "pink" | "rose" => [0xF4, 0x72, 0xB6],
+        "red" => [0xF8, 0x71, 0x71],
+        "white" => [0xF8, 0xFA, 0xFC],
+        "slate" | "gray" | "grey" => [0x94, 0xA3, 0xB8],
+        hex if hex.starts_with('#') && hex.len() == 7 => {
+            let r = u8::from_str_radix(&hex[1..3], 16)
+                .map_err(|_| anyhow!("Invalid hex color `{s}`"))?;
+            let g = u8::from_str_radix(&hex[3..5], 16)
+                .map_err(|_| anyhow!("Invalid hex color `{s}`"))?;
+            let b = u8::from_str_radix(&hex[5..7], 16)
+                .map_err(|_| anyhow!("Invalid hex color `{s}`"))?;
+            if r >= 180 && (75..=195).contains(&g) && b <= 65 {
+                bail!(
+                    "`color` `{s}` is in the amber/orange band reserved for screen-request prompts"
+                );
+            }
+            [r, g, b]
+        }
+        _ => bail!(
+            "Invalid `color` `{s}`: expected a named color (cyan, blue, green, purple, red, white) or #RRGGBB"
+        ),
+    };
+    Ok(rgb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,7 +1452,9 @@ mod tests {
             match renderer.next_cmd().await {
                 CanvasCommand::Upsert { item } => {
                     assert_eq!(item.id, "i0");
-                    let CanvasItemKind::Bubble(b) = item.kind;
+                    let CanvasItemKind::Bubble(b) = item.kind else {
+                        panic!("expected Bubble, got {:?}", item.kind);
+                    };
                     assert_eq!(b.text, chunk);
                     assert!(b.streaming);
                     assert_eq!(b.status, Some(BubbleStatus::Speaking));
@@ -1684,7 +1879,9 @@ mod tests {
         assert!(!err, "overlay_bubble must be allowed: {res}");
         match renderer.next_cmd().await {
             CanvasCommand::Upsert { item } => {
-                let CanvasItemKind::Bubble(b) = item.kind;
+                let CanvasItemKind::Bubble(b) = item.kind else {
+                    panic!("expected Bubble, got {:?}", item.kind);
+                };
                 assert_eq!(b.anchor, CanvasAnchor::Point { x: 100, y: 120 });
             }
             other => panic!("unexpected cmd: {other:?}"),
@@ -1704,6 +1901,236 @@ mod tests {
         let (err, res) = call_tool(&mut s, "overlay_clear", json!({"id": "why-stopped"})).await;
         assert!(!err, "{res}");
         assert_eq!(res["cleared"], 1);
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_image_enforces_nofollow_regular_file_size_and_format_limits() {
+        let dir = fresh_dir("img-sec");
+        activity::ensure_dir(&dir).unwrap();
+
+        // 1. Create a valid PNG and a valid JPEG.
+        let png_path = dir.join("sample.png");
+        let jpg_path = dir.join("sample.jpg");
+        let img = image::RgbImage::from_pixel(640, 320, image::Rgb([0x10, 0x80, 0xE0]));
+        img.save_with_format(&png_path, ImageFormat::Png).unwrap();
+        img.save_with_format(&jpg_path, ImageFormat::Jpeg).unwrap();
+
+        // Valid PNG downscales preserving aspect ratio (640x320 -> 200x100).
+        let ok_png = load_validated_image(&png_path, 200, 200).unwrap();
+        assert_eq!((ok_png.width, ok_png.height), (200, 100));
+        assert!(!ok_png.png_base64.is_empty());
+
+        // Valid JPEG succeeds.
+        let ok_jpg = load_validated_image(&jpg_path, 160, 160).unwrap();
+        assert_eq!((ok_jpg.width, ok_jpg.height), (160, 80));
+
+        // 2. Symlink to valid PNG MUST be rejected via O_NOFOLLOW.
+        let link_path = dir.join("link.png");
+        std::os::unix::fs::symlink(&png_path, &link_path).unwrap();
+        let err = load_validated_image(&link_path, 200, 200).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "got: {err:#}");
+
+        // 3. FIFO MUST be rejected via O_NONBLOCK + fstat without hanging.
+        let fifo_path = dir.join("trap.fifo");
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status();
+        if mk.is_ok_and(|s| s.success()) {
+            let err = load_validated_image(&fifo_path, 200, 200).unwrap_err();
+            assert!(err.to_string().contains("regular file"), "got: {err:#}");
+        }
+
+        // 4. Device (/dev/null) and directory MUST be rejected.
+        let dev_err = load_validated_image(Path::new("/dev/null"), 200, 200).unwrap_err();
+        assert!(
+            dev_err.to_string().contains("regular file"),
+            "got: {dev_err:#}"
+        );
+        let dir_err = load_validated_image(&dir, 200, 200).unwrap_err();
+        assert!(
+            dir_err.to_string().contains("regular file"),
+            "got: {dir_err:#}"
+        );
+
+        // 5. File exceeding 20 MiB MUST be rejected (sparse file: 0 disk blocks).
+        let big_path = dir.join("huge.png");
+        let f = File::create(&big_path).unwrap();
+        f.set_len((MAX_IMAGE_FILE_BYTES + 1) as u64).unwrap();
+        drop(f);
+        let big_err = load_validated_image(&big_path, 200, 200).unwrap_err();
+        assert!(big_err.to_string().contains("20 MiB"), "got: {big_err:#}");
+
+        // 6. Non-PNG/JPEG file MUST be rejected.
+        let txt_path = dir.join("not_an_image.png");
+        std::fs::write(&txt_path, b"not a png file at all").unwrap();
+        let fmt_err = load_validated_image(&txt_path, 200, 200).unwrap_err();
+        assert!(
+            fmt_err.to_string().contains("PNG and JPEG"),
+            "got: {fmt_err:#}"
+        );
+
+        // 7. End-to-end tool call never returns image bytes to the MCP client.
+        let mut renderer = MockOverlayRenderer::start(&dir).await;
+        let daemon =
+            SharedDaemon::with_state_dir(Box::new(DummyCanvasBackend::new()), false, dir.clone());
+        let mut s = ClientSession::new(Arc::clone(&daemon), "img-client");
+        let (is_err, res) = call_tool(
+            &mut s,
+            "overlay_image",
+            json!({
+                "id": "pic1",
+                "path": png_path.to_str().unwrap(),
+                "x": 120,
+                "y": 140,
+                "max_width": 200,
+                "max_height": 200,
+                "caption": "Architecture",
+                "pinned": true
+            }),
+        )
+        .await;
+        assert!(!is_err, "{res}");
+        assert_eq!(res["id"], "pic1");
+        assert_eq!(res["width"], 200);
+        assert_eq!(res["height"], 100);
+        assert_eq!(res["pinned"], true);
+        let raw_reply = res.to_string();
+        assert!(!raw_reply.contains("png_base64"));
+        assert!(!raw_reply.contains("iVBOR"));
+
+        match renderer.next_cmd().await {
+            CanvasCommand::Upsert { item } => {
+                assert_eq!(item.id, "pic1");
+                match item.kind {
+                    CanvasItemKind::Image(spec) => {
+                        assert_eq!((spec.image_width, spec.image_height), (200, 100));
+                        assert_eq!(spec.caption.as_deref(), Some("Architecture"));
+                        assert!(spec.pinned);
+                    }
+                    other => panic!("expected Image, got {other:?}"),
+                }
+            }
+            other => panic!("expected Upsert, got {other:?}"),
+        }
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_text_and_draw_cover_pinned_near_id_shapes_and_color_guards() {
+        use crate::overlay::protocol::{AnchorSide, DrawShape};
+
+        let dir = fresh_dir("text-draw");
+        let mut renderer = MockOverlayRenderer::start(&dir).await;
+        let daemon =
+            SharedDaemon::with_state_dir(Box::new(DummyCanvasBackend::new()), false, dir.clone());
+        let mut s = ClientSession::new(Arc::clone(&daemon), "draw-client");
+
+        // 1. overlay_draw: point, box, circle, arrow.
+        let (err, res) = call_tool(
+            &mut s,
+            "overlay_draw",
+            json!({"id": "b1", "kind": "box", "x": 100, "y": 120, "width": 200, "height": 80, "label": "Target", "color": "teal"}),
+        )
+        .await;
+        assert!(!err, "{res}");
+        match renderer.next_cmd().await {
+            CanvasCommand::Upsert { item } => match item.kind {
+                CanvasItemKind::Draw(d) => {
+                    assert_eq!(
+                        d.shape,
+                        DrawShape::Box {
+                            x: 100,
+                            y: 120,
+                            width: 200,
+                            height: 80
+                        }
+                    );
+                    assert_eq!(d.label.as_deref(), Some("Target"));
+                    assert_eq!(d.rgb, [0x2D, 0xD4, 0xBF]);
+                }
+                other => panic!("expected Draw, got {other:?}"),
+            },
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // Amber/orange draw colors are rejected to preserve WP1 screen-request distinction.
+        for bad in ["amber", "orange", "#F59E0B", "#EA580C"] {
+            let (err, res) = call_tool(
+                &mut s,
+                "overlay_draw",
+                json!({"kind": "point", "x": 50, "y": 50, "color": bad}),
+            )
+            .await;
+            assert!(err, "color {bad} must be rejected: {res}");
+        }
+
+        // Point, circle, arrow succeed.
+        for args in [
+            json!({"kind": "point", "x": 200, "y": 210}),
+            json!({"kind": "circle", "x": 300, "y": 310, "radius": 35, "color": "#60A5FA"}),
+            json!({"kind": "arrow", "x1": 100, "y1": 100, "x2": 220, "y2": 180}),
+        ] {
+            let (err, res) = call_tool(&mut s, "overlay_draw", args).await;
+            assert!(!err, "{res}");
+            assert!(matches!(
+                renderer.next_cmd().await,
+                CanvasCommand::Upsert { .. }
+            ));
+        }
+
+        // 2. overlay_text anchored near our existing canvas box "b1" on the right, pinned.
+        let (err, res) = call_tool(
+            &mut s,
+            "overlay_text",
+            json!({
+                "id": "note1",
+                "text": "# Summary\n- **Done** `step 1`",
+                "near_id": "b1",
+                "side": "right",
+                "max_width": 300,
+                "pinned": true
+            }),
+        )
+        .await;
+        assert!(!err, "{res}");
+        assert_eq!(res["pinned"], true);
+        assert!(res["ttl_ms"].is_null());
+        match renderer.next_cmd().await {
+            CanvasCommand::Upsert { item } => match item.kind {
+                CanvasItemKind::Text(t) => {
+                    assert!(t.pinned);
+                    assert_eq!(t.max_width, 300);
+                    assert_eq!(
+                        t.anchor,
+                        CanvasAnchor::NearRect {
+                            x: 100,
+                            y: 120,
+                            width: 200,
+                            height: 80,
+                            side: AnchorSide::Right
+                        }
+                    );
+                }
+                other => panic!("expected Text, got {other:?}"),
+            },
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // 3. In --vision-only mode, overlay_draw(element_id) is refused while coordinates still work.
+        daemon.set_vision_only(true);
+        let (err, res) = call_tool(
+            &mut s,
+            "overlay_draw",
+            json!({"kind": "box", "element_id": "e1"}),
+        )
+        .await;
+        assert!(err);
+        assert!(res.as_str().unwrap().contains("vision-only"));
 
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

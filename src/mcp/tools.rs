@@ -56,7 +56,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 21 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 24 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -381,6 +381,72 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "overlay_text",
+            "description": "Display a floating markdown text card on screen (pinned or timed); non-input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "coord_space": coord_space(),
+                    "near_id": { "type": "string" },
+                    "side": { "type": "string", "enum": ["above", "below", "left", "right"] },
+                    "max_width": { "type": "integer" },
+                    "pinned": { "type": "boolean" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "overlay_image",
+            "description": "Display a local PNG/JPEG image card on screen (<=20 MiB regular file); non-input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "coord_space": coord_space(),
+                    "max_width": { "type": "integer" },
+                    "max_height": { "type": "integer" },
+                    "caption": { "type": "string" },
+                    "pinned": { "type": "boolean" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["path", "x", "y"]
+            }
+        },
+        {
+            "name": "overlay_draw",
+            "description": "Draw a click-through point, box, circle or arrow annotation on screen; non-input.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["point", "box", "circle", "arrow"] },
+                    "element_id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "radius": { "type": "integer" },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "coord_space": coord_space(),
+                    "label": { "type": "string" },
+                    "color": { "type": "string" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["kind"]
+            }
+        },
+        {
             "name": "overlay_clear",
             "description": "Remove one of this session's canvas items by id, or all of them if omitted.",
             "inputSchema": {
@@ -400,9 +466,9 @@ mod tests {
     const BYTES_BEFORE: usize = 6924;
 
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
-    /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3), and
-    /// `overlay_bubble` / `overlay_clear` (0.4 WP5a).
-    const BYTES_BUDGET: usize = 14880;
+    /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3),
+    /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), and `overlay_text`/`overlay_image`/`overlay_draw` (WP5b).
+    const BYTES_BUDGET: usize = 16721;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -413,7 +479,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 24);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -435,6 +501,9 @@ mod tests {
             "desktop_review",
             "desktop_request_screen",
             "overlay_bubble",
+            "overlay_text",
+            "overlay_image",
+            "overlay_draw",
             "overlay_clear",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name));

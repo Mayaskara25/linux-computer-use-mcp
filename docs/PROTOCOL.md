@@ -228,7 +228,7 @@ Rules:
 - **Ownership:** items belong to the session that created them. A session can update or clear only its own `id`s; all of a session's items are removed when it disconnects.
 - **Lifetime:** unpinned items require `ttl_ms` (default 8000, max 600000). Pinned items stay until cleared or the session ends.
 - **Streaming:** repeated `overlay_bubble` calls with the same `id` and `streaming: true` replace the text in place; the renderer coalesces to at most 60 frames/s.
-- **`overlay_image`:** `path` must be a regular file (no FIFOs or devices) of at most 20 MiB, PNG or JPEG, readable by the daemon's user.
+- **`overlay_image`:** `path` must be a regular file opened with `O_NOFOLLOW` + `fstat` (no symlinks, FIFOs, devices, sockets, or directories) of at most 20 MiB, PNG or JPEG decoded with dimension/memory limits, readable by the daemon's user; image bytes are never returned to the client.
 - **Input region:** surfaces are click-through except the `[Stop]`, `[×]` and choice buttons.
 - **`[Stop]`** engages the panic stop in the daemon itself (same code path as `linux-desktop-mcp stop`), then emits `overlay.stop`. It does not depend on the client reacting.
 - **Lock:** while the session is locked, canvas calls are refused and existing items are hidden; they reappear after unlock if their TTL hasn't expired.

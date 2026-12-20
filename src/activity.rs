@@ -520,7 +520,9 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         "desktop_request_screen" => Some(Activity::Background),
         // Companion canvas tools never send input or read the screen; they render their own
         // "agent"-tagged surfaces without flashing the screen border or background badge.
-        "overlay_bubble" | "overlay_clear" => None,
+        "overlay_bubble" | "overlay_clear" | "overlay_text" | "overlay_image" | "overlay_draw" => {
+            None
+        }
         "desktop_batch" => {
             let mut result = None;
             for a in args
@@ -1260,6 +1262,9 @@ mod tests {
         );
         assert_eq!(classify_tool("overlay_bubble", &none), None);
         assert_eq!(classify_tool("overlay_clear", &none), None);
+        assert_eq!(classify_tool("overlay_text", &none), None);
+        assert_eq!(classify_tool("overlay_image", &none), None);
+        assert_eq!(classify_tool("overlay_draw", &none), None);
     }
 
     #[test]

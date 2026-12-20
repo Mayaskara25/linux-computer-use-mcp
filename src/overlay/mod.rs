@@ -1835,6 +1835,9 @@ impl Overlay {
     fn layout_canvas_spec(&mut self, spec: &CanvasItemSpec) -> CanvasLayout {
         match &spec.kind {
             CanvasItemKind::Bubble(b) => self.renderer.layout_bubble(b),
+            CanvasItemKind::Text(t) => self.renderer.layout_text_card(t),
+            CanvasItemKind::Image(img) => self.renderer.layout_image_card(img),
+            CanvasItemKind::Draw(d) => self.renderer.layout_draw(d),
         }
     }
 
@@ -1881,9 +1884,15 @@ impl Overlay {
         }
     }
 
-    fn canvas_anchor_for(spec: &CanvasItemSpec) -> &CanvasAnchor {
+    fn canvas_anchor_for(spec: &CanvasItemSpec, layout: &CanvasLayout) -> CanvasAnchor {
         match &spec.kind {
-            CanvasItemKind::Bubble(b) => &b.anchor,
+            CanvasItemKind::Bubble(b) => b.anchor.clone(),
+            CanvasItemKind::Text(t) => t.anchor.clone(),
+            CanvasItemKind::Image(img) => CanvasAnchor::Point { x: img.x, y: img.y },
+            CanvasItemKind::Draw(_) => CanvasAnchor::Point {
+                x: layout.origin.0,
+                y: layout.origin.1,
+            },
         }
     }
 
@@ -1949,7 +1958,7 @@ impl Overlay {
             let entry = &self.canvas_items[idx];
             let layout = entry.layout.clone();
             let key = entry.key.clone();
-            match Self::canvas_anchor_for(&entry.spec) {
+            match Self::canvas_anchor_for(&entry.spec, &layout) {
                 CanvasAnchor::Corner => {
                     let margins = (0, CANVAS_CORNER_MARGIN, corner_bottom_offset, 0);
                     corner_bottom_offset += layout.height as i32 + CANVAS_STACK_GAP;
@@ -1965,10 +1974,10 @@ impl Overlay {
                 }
                 CanvasAnchor::Point { x, y } => {
                     if let Some((out, (ox, oy), (ow, oh))) =
-                        self.pick_output_for_point(&outputs, *x, *y)
+                        self.pick_output_for_point(&outputs, x, y)
                     {
-                        let lx = (*x - ox).clamp(8, (ow - layout.width as i32 - 8).max(8));
-                        let ly = (*y - oy).clamp(8, (oh - layout.height as i32 - 8).max(8));
+                        let lx = (x - ox).clamp(0, (ow - layout.width as i32).max(0));
+                        let ly = (y - oy).clamp(0, (oh - layout.height as i32).max(0));
                         desired.push(DesiredCanvasSurf {
                             key,
                             output: out,
@@ -1986,10 +1995,10 @@ impl Overlay {
                     side,
                 } => {
                     let (px, py) = match side {
-                        AnchorSide::Below => (*x, *y + *height as i32 + 8),
-                        AnchorSide::Above => (*x, *y - layout.height as i32 - 8),
-                        AnchorSide::Right => (*x + *width as i32 + 8, *y),
-                        AnchorSide::Left => (*x - layout.width as i32 - 8, *y),
+                        AnchorSide::Below => (x, y + height as i32 + 8),
+                        AnchorSide::Above => (x, y - layout.height as i32 - 8),
+                        AnchorSide::Right => (x + width as i32 + 8, y),
+                        AnchorSide::Left => (x - layout.width as i32 - 8, y),
                     };
                     if let Some((out, (ox, oy), (ow, oh))) =
                         self.pick_output_for_point(&outputs, px, py)
@@ -2143,6 +2152,17 @@ impl Overlay {
                 self.renderer
                     .render_bubble(canvas, &layout, scale, b, hovered);
             }
+            CanvasItemKind::Text(t) => {
+                self.renderer
+                    .render_text_card(canvas, &layout, scale, t, hovered);
+            }
+            CanvasItemKind::Image(img) => {
+                self.renderer
+                    .render_image_card(canvas, &layout, scale, img, hovered);
+            }
+            CanvasItemKind::Draw(d) => {
+                self.renderer.render_draw(canvas, &layout, scale, d);
+            }
         }
         let surf = &self.canvas_surfaces[s_idx];
         let wl = surf.layer.wl_surface();
@@ -2166,6 +2186,9 @@ impl Overlay {
             CanvasButton::Choice(idx) => {
                 let label = match &entry.spec.kind {
                     CanvasItemKind::Bubble(b) => b.choices.get(idx).cloned(),
+                    CanvasItemKind::Text(_)
+                    | CanvasItemKind::Image(_)
+                    | CanvasItemKind::Draw(_) => None,
                 };
                 let Some(choice) = label else {
                     return;

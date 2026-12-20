@@ -7,6 +7,14 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Companion canvas text, image, and vector annotations (`overlay_text`, `overlay_image`, `overlay_draw`):**
+  extends the companion canvas over `overlay.sock` with floating markdown text cards (`# heading`,
+  `**bold**`, `*italic*`, `` `code` ``, bullets, `near_id` + `side`, `pinned` or timed, `[×]` dismiss),
+  local PNG/JPEG image cards (opened with `O_NOFOLLOW | O_NONBLOCK` then `fstat` regular-file check
+  rejecting symlinks/FIFOs/devices, ≤20 MiB cap, decoded with strict dimension/memory limits,
+  downscaled and sent only to the local renderer, never returned to the client), and click-through
+  `tiny-skia` vector annotations (`point`, `box`, `circle`, `arrow` with `element_id` or
+  screen/screenshot coordinates, label, non-amber color validation, and mandatory `"agent"` tag).
 - **Companion canvas bubble & `overlay.sock` (`overlay_bubble`, `overlay_clear`, `capabilities.desktop.overlayCanvas`, `overlay` event topic):**
   adds the local `overlay.sock` (`0600` in the private runtime dir, same-UID `SO_PEERCRED` check)
   served by `linux-desktop-mcp overlay` when `wlr-layer-shell` is available, reporting

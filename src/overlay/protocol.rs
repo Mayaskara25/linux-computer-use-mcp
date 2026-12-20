@@ -84,11 +84,75 @@ pub struct BubbleSpec {
     pub show_stop: bool,
 }
 
+/// Payload for an `overlay_text` floating markdown card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextSpec {
+    pub text: String,
+    pub anchor: CanvasAnchor,
+    pub max_width: u32,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Payload for an `overlay_image` card (validated & downscaled PNG bytes encoded as base64;
+/// the overlay renderer never opens arbitrary filesystem paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSpec {
+    pub png_base64: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Vector geometry for `overlay_draw`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum DrawShape {
+    Point {
+        x: i32,
+        y: i32,
+    },
+    Box {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    Circle {
+        x: i32,
+        y: i32,
+        radius: u32,
+    },
+    Arrow {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+}
+
+/// Payload for an `overlay_draw` click-through vector annotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawSpec {
+    pub shape: DrawShape,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub rgb: [u8; 3],
+}
+
 /// Renderable companion-canvas item variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CanvasItemKind {
     Bubble(BubbleSpec),
+    Text(TextSpec),
+    Image(ImageSpec),
+    Draw(DrawSpec),
 }
 
 /// Item upserted by a daemon session onto the companion canvas.
