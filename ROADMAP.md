@@ -149,6 +149,17 @@ See [`docs/SAATHI_STACK_PLAN.md`](docs/SAATHI_STACK_PLAN.md) §2–3 and [`docs/
 
 ### 0.4.0: companion canvas
 Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
+- **Background and screen handoff (from the 0.3.2 toolkit rounds):** the overlay shows where input goes, by
+  shape as well as colour: a corner badge for background work on another workspace (the user keeps working),
+  thin blue border while reading the visible screen, pulsing amber while asking for the screen, solid orange
+  with a countdown while using it, red when stopped. Background work no longer shows the orange border.
+  When real input is needed (no tree, GTK4 check buttons, Qt5 combo boxes), the server asks the user (desktop
+  notification Allow/Deny or a hotkey; never approvable from the chat) for a short lease naming the steps;
+  on Allow it saves the user's window and cursor, switches to the agent's workspace, acts, verifies, and
+  always switches back; user mouse/keyboard activity aborts the lease. Requests return `pending` (the model
+  keeps working) and wait indefinitely by default; only time-bound tasks (a queue slot, a ticket) pass a
+  `deadline`, shown as a draining progress bar in the notification, and expiry is reported as "not approved
+  in time". Long-pending requests also show on the badge. Leases go into the `desktop_review` journal.
 - `overlay.sock` (`0600`, `SO_PEERCRED`) for 20–60 Hz updates; `inotify` on the state file stays for the border.
 - Renderer: `smithay-client-toolkit` layer-shell + `cosmic-text` + `tiny-skia`, HiDPI, click-through by default.
 - Tools: `overlay_bubble` (streaming text, status, `choices`, `show_stop`), `overlay_text`, `overlay_image`
