@@ -144,6 +144,9 @@ pub struct SnapshotResult {
     /// For a Gecko (Firefox) window: how many elements its web documents held. Zero usually
     /// means the page is still being built (right after launch or navigation).
     pub page_nodes: Option<usize>,
+    /// Web-document elements left out because they lie outside the visible area (scrolled away,
+    /// or not laid out on a hidden workspace).
+    pub offscreen_page_nodes: usize,
 }
 
 impl SnapshotResult {
@@ -228,6 +231,9 @@ struct SnapshotLimits {
     max_elements: usize,
     max_depth: usize,
     deadline: Instant,
+    /// Also keep web-document elements outside the visible area (marked `offscreen`): name
+    /// targets reach them, and their AT-SPI actions work without scrolling.
+    offscreen: bool,
 }
 
 /// Roles that take typed text even without an `Editable` marker.
@@ -466,6 +472,8 @@ struct CacheCandidate {
     clip_only: bool,
     /// Screen rect of the toplevel this candidate lives in (see [`NodeRef::origin`]).
     origin: Option<Rect>,
+    /// Inside a web document.
+    in_document: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,16 +619,18 @@ impl A11yClient {
             .await
     }
 
-    /// [`Self::snapshot_window_in`] with `wait_young: false`: no wait for a young window's page
-    /// (name-target and wait walks poll on their own; waiting there made each poll ~3 s).
+    /// [`Self::snapshot_window_in`] for name-target and wait walks (`for_targets`): no wait for
+    /// a young window's page (those walks poll on their own; waiting made each poll ~3 s), and
+    /// web-document elements outside the visible area are kept, marked `offscreen`.
     pub async fn snapshot_window_opts(
         &self,
         window: Option<&WindowInfo>,
         all_windows: &[WindowInfo],
         max_elements: usize,
         max_depth: usize,
-        wait_young: bool,
+        for_targets: bool,
     ) -> Result<SnapshotResult> {
+        let wait_young = !for_targets;
         let tops = toplevel_origins(window, all_windows);
         // A popup window of the same process (Qt menus are separate toplevels): its rect is the
         // origin of the popup's window-relative extents.
@@ -636,7 +646,14 @@ impl A11yClient {
         let walk = || {
             tokio::time::timeout(
                 SNAPSHOT_TIMEOUT,
-                self.snapshot_window_inner(window, &tops, popup_origin, max_elements, max_depth),
+                self.snapshot_window_inner(
+                    window,
+                    &tops,
+                    popup_origin,
+                    max_elements,
+                    max_depth,
+                    for_targets,
+                ),
             )
         };
         let mut result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
@@ -674,11 +691,13 @@ impl A11yClient {
         popup_origin: Option<Rect>,
         max_elements: usize,
         max_depth: usize,
+        offscreen: bool,
     ) -> Result<SnapshotResult> {
         let limits = SnapshotLimits {
             max_elements,
             max_depth,
             deadline: Instant::now() + SOFT_SNAPSHOT_DEADLINE,
+            offscreen,
         };
 
         let root_children = get_children(
@@ -696,6 +715,7 @@ impl A11yClient {
                 visited_nodes: 0,
                 elements: ElementMap::default(),
                 page_nodes: None,
+                offscreen_page_nodes: 0,
             });
         }
 
@@ -756,7 +776,7 @@ impl A11yClient {
         // Fast path: for a single matched application, try `org.a11y.atspi.Cache.GetItems()`
         // (1 RTT for the entire tree) before falling back to live BFS.
         if start_nodes.len() == 1
-            && let Some((visited_nodes, elements, doc_nodes)) = self
+            && let Some((visited_nodes, elements, doc_nodes, doc_hidden)) = self
                 .try_snapshot_via_cache(&start_nodes[0], window, tops, limits)
                 .await
         {
@@ -766,6 +786,7 @@ impl A11yClient {
                 elements,
                 page_nodes: (start_nodes[0].lenient_showing && window.is_some())
                     .then_some(doc_nodes),
+                offscreen_page_nodes: doc_hidden,
             });
         }
 
@@ -827,7 +848,7 @@ impl A11yClient {
         window: Option<&WindowInfo>,
         tops: &[TopOrigin],
         limits: SnapshotLimits,
-    ) -> Option<(usize, ElementMap, usize)> {
+    ) -> Option<(usize, ElementMap, usize, usize)> {
         let remaining = limits.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
@@ -841,6 +862,7 @@ impl A11yClient {
 
         let (candidates, modals, visited_nodes, doc_nodes) =
             cache_walk_candidates(&cache, app_node, window, tops, limits.max_depth)?;
+        let mut doc_hidden = 0usize;
 
         let window_rect = window.map(|w| w.rect);
         let coord_type: u32 = if window_rect.is_some() { 1 } else { 0 };
@@ -938,15 +960,19 @@ impl A11yClient {
                 );
                 if elements.len() < cap
                     && is_actionable_role(&cand.role, &name)
-                    && let Some(raw_rect) = dyn_data.extents
+                    && let Some(rect) = dyn_data
+                        .extents
+                        .map(|r| normalize_rect(r, cand.origin))
+                        .or_else(|| (limits.offscreen && cand.in_document).then(Rect::default))
                 {
-                    let rect = normalize_rect(raw_rect, cand.origin);
                     let popup_item = is_combo_popup_item(&cand.role, parent_el, &elements);
-                    if rect.is_non_empty()
+                    let shown = rect.is_non_empty()
                         && (popup_item
                             || (is_on_screen(rect, cand.origin)
-                                && mostly_visible(rect, parent_clip)))
-                    {
+                                && mostly_visible(rect, parent_clip)));
+                    let offscreen = !shown && cand.in_document;
+                    doc_hidden += usize::from(offscreen);
+                    if shown || (offscreen && limits.offscreen) {
                         let el_idx = elements.len();
                         cand_to_el[idx] = Some(el_idx);
                         elements.push(build_ui_element(
@@ -962,6 +988,7 @@ impl A11yClient {
                             parent_el,
                             cand.modal,
                         ));
+                        elements[el_idx].offscreen = offscreen;
                         if elements.len() >= limits.max_elements {
                             break;
                         }
@@ -975,6 +1002,7 @@ impl A11yClient {
             visited_nodes,
             ElementMap::from_elements(element_map::finalize(elements)).with_modals(modals),
             doc_nodes,
+            doc_hidden,
         ))
     }
 
@@ -1006,6 +1034,7 @@ impl A11yClient {
         let mut modals: Vec<String> = Vec::new();
         let mut visited_nodes = 0usize;
         let mut doc_nodes = 0usize;
+        let mut doc_hidden = 0usize;
         let lenient = start_nodes_lenient;
         let window_rect = window.map(|w| w.rect);
 
@@ -1106,16 +1135,20 @@ impl A11yClient {
                 }
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
-                    && let Some(raw_rect) = data.extents
+                    && let Some(rect) = data
+                        .extents
+                        .map(|r| normalize_rect(r, node_origin))
+                        .or_else(|| (limits.offscreen && data.node.in_document).then(Rect::default))
                 {
-                    let rect = normalize_rect(raw_rect, node_origin);
                     let popup_item =
                         is_combo_popup_item(&data.role, data.node.parent_el, &elements);
-                    if rect.is_non_empty()
+                    let shown = rect.is_non_empty()
                         && (popup_item
                             || (is_on_screen(rect, node_origin)
-                                && mostly_visible(rect, data.node.clip)))
-                    {
+                                && mostly_visible(rect, data.node.clip)));
+                    let offscreen = !shown && data.node.in_document;
+                    doc_hidden += usize::from(offscreen);
+                    if shown || (offscreen && limits.offscreen) {
                         let el_idx = elements.len();
                         child_parent = Some(el_idx);
                         elements.push(build_ui_element(
@@ -1131,6 +1164,7 @@ impl A11yClient {
                             data.node.parent_el,
                             my_modal,
                         ));
+                        elements[el_idx].offscreen = offscreen;
                     }
                 }
 
@@ -1190,6 +1224,7 @@ impl A11yClient {
             elements: ElementMap::from_elements(element_map::finalize(elements))
                 .with_modals(modals),
             page_nodes: (lenient && window.is_some()).then_some(doc_nodes),
+            offscreen_page_nodes: doc_hidden,
         }
     }
 
@@ -1423,6 +1458,129 @@ impl A11yClient {
             .unwrap_or(false)
     }
 
+    /// `Selection.SelectChild(idx)` on `(bus, list)`, confirmed with `IsChildSelected`.
+    async fn select_and_verify(&self, bus: &str, list: &str, idx: i32) -> bool {
+        let call = |method: &'static str| async move {
+            let reply = self
+                .conn
+                .call_method(
+                    Some(bus),
+                    list,
+                    Some("org.a11y.atspi.Selection"),
+                    method,
+                    &(idx,),
+                )
+                .await
+                .ok()?;
+            reply.body().deserialize::<bool>().ok()
+        };
+        let fut = async {
+            if call("SelectChild").await != Some(true) {
+                return false;
+            }
+            // Firefox updates the selection a moment after answering SelectChild.
+            for _ in 0..8 {
+                if call("IsChildSelected").await == Some(true) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap_or(false)
+    }
+
+    /// An option of a closed dropdown (`<select>`: combo box > list/menu > option): select it with
+    /// the list's `Selection` interface. Firefox's own `select` action on the option returns true
+    /// but changes nothing while the dropdown is closed. `None` when `(bus, path)` is not such an
+    /// option; `Some(verified)` otherwise.
+    pub async fn select_combo_option(&self, bus: &str, path: &str) -> Option<bool> {
+        let (pbus, ppath) = get_parent(&self.conn, bus, path).await?;
+        let pbus = if pbus.is_empty() {
+            bus.to_string()
+        } else {
+            pbus
+        };
+        let (gbus, gpath) = get_parent(&self.conn, &pbus, ppath.as_str()).await?;
+        let gbus = if gbus.is_empty() { pbus.clone() } else { gbus };
+        if get_role_name(&self.conn, &gbus, gpath.as_str())
+            .await
+            .as_deref()
+            != Some("combo box")
+        {
+            return None;
+        }
+        let idx = get_index_in_parent(&self.conn, bus, path)
+            .await
+            .filter(|i| *i >= 0)?;
+        Some(self.select_and_verify(&pbus, ppath.as_str(), idx).await)
+    }
+
+    /// Pick the option named `text` in a non-editable dropdown `(bus, combo)`: exact match
+    /// (case-insensitive), else the only option containing it. Returns the chosen option's name.
+    pub async fn select_combo_by_text(
+        &self,
+        bus: &str,
+        combo: &str,
+        text: &str,
+    ) -> std::result::Result<String, String> {
+        let want = text.trim().to_lowercase();
+        let lists = get_children(&self.conn, bus, combo)
+            .await
+            .map_err(|e| format!("cannot read the dropdown's options: {e:#}"))?;
+        let mut names_seen = Vec::new();
+        for (lbus, lpath) in lists {
+            let lbus = if lbus.is_empty() {
+                bus.to_string()
+            } else {
+                lbus
+            };
+            let Ok(opts) = get_children(&self.conn, &lbus, lpath.as_str()).await else {
+                continue;
+            };
+            let mut names = Vec::with_capacity(opts.len());
+            for (obus, opath) in &opts {
+                let obus = if obus.is_empty() {
+                    lbus.as_str()
+                } else {
+                    obus.as_str()
+                };
+                names.push(get_name(&self.conn, obus, opath.as_str()).await);
+            }
+            let exact = names.iter().position(|n| n.trim().to_lowercase() == want);
+            let pick = exact.or_else(|| {
+                let mut hits = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.to_lowercase().contains(&want));
+                match (hits.next(), hits.next()) {
+                    (Some((i, _)), None) => Some(i),
+                    _ => None,
+                }
+            });
+            if let Some(i) = pick {
+                let idx = i32::try_from(i).map_err(|_| "too many options".to_string())?;
+                if self.select_and_verify(&lbus, lpath.as_str(), idx).await {
+                    return Ok(names[i].trim().to_string());
+                }
+                return Err(format!(
+                    "selecting option `{}` did not take",
+                    names[i].trim()
+                ));
+            }
+            names_seen.extend(names.into_iter().filter(|n| !n.trim().is_empty()));
+        }
+        if names_seen.is_empty() {
+            return Err("the dropdown exposes no options".to_string());
+        }
+        Err(format!(
+            "no single option matches `{text}` (options: {})",
+            names_seen.join(", ")
+        ))
+    }
+
     /// Smart AT-SPI press: choose action by `explicit_action` (or [`PREFERRED_PRESS_ACTIONS`]),
     /// falling back to `Selection.SelectChild` on the parent when no action matches and
     /// `allow_selection` is true.
@@ -1434,7 +1592,16 @@ impl A11yClient {
         allow_selection: bool,
         allow_menu: bool,
     ) -> std::result::Result<Option<PressViaAtspi>, String> {
-        let actions = self.list_actions(bus, path).await;
+        if explicit_action.is_none() && self.select_combo_option(bus, path).await == Some(true) {
+            return Ok(Some(PressViaAtspi::Selection));
+        }
+        let mut actions = self.list_actions(bus, path).await;
+        if actions.is_empty() {
+            // Firefox reports no actions for an element outside the visible area until it has
+            // been asked once; the second query answers.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            actions = self.list_actions(bus, path).await;
+        }
         // "Show Menu" only for pointer presses: XWayland apps open the popup on the visible
         // workspace, which a background (`pointer:false`) press must not do.
         let role = if allow_menu && explicit_action.is_none() {
@@ -2351,6 +2518,7 @@ fn cache_walk_candidates(
                 clip_cand: entry.clip_cand,
                 clip_only: true,
                 origin: entry_origin,
+                in_document: entry.in_document,
             });
         }
         if entry.in_document && is_potentially_actionable_role(&role) {
@@ -2386,6 +2554,7 @@ fn cache_walk_candidates(
                 clip_cand: entry.clip_cand,
                 clip_only: false,
                 origin: entry_origin,
+                in_document: entry.in_document,
             });
         }
 
@@ -2638,6 +2807,7 @@ fn build_ui_element(
         value,
         parent,
         modal,
+        offscreen: false,
     }
 }
 

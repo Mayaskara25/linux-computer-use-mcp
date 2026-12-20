@@ -6,7 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Dropdowns in the background:** `desktop_type` into a non-editable dropdown (`<select>`) selects the option
+  with that name (exact, else the only one containing it) through the list's AT-SPI `Selection`, verified;
+  a miss lists the options. Firefox's own `select` action on an option returns true but changes nothing.
+- **Off-screen page elements:** name-target and wait walks keep web-document elements outside the visible area
+  (scrolled away, or not laid out on a hidden workspace), and press them through AT-SPI without scrolling. They
+  are never clicked at coordinates. Snapshots say how many page elements lie outside the view.
+- `target.near`: among several matches, pick the one closest to an element mentioning this text (same row
+  first), e.g. `{name: "Details", role: "btn", near: "Order #4821"}`.
+- `serve --vision-only` (or `LINUX_DESKTOP_MCP_VISION_ONLY=1`): snapshots carry only a screenshot and input
+  takes only coordinates, for apps without a usable tree or to compare with classic screenshot agents.
+
 ### Fixed
+- Firefox reports no actions for an off-screen element until asked once: an empty action list is re-read once.
 - **Name targets search the snapshot's window** in auto and background mode (only `pointer: true` searches the
   focused window). They searched the focused window before, so with a terminal focused, `target: {name:
   "Bookmarks"}` found nothing in the snapshotted Firefox. A dialog the same app opened and focused is searched

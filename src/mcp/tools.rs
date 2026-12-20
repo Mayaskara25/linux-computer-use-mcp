@@ -20,13 +20,14 @@ fn observed(mut props: Value) -> Value {
 fn target_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Find by name instead of element_id (fresh walk, dialogs first).",
+        "description": "By name (fresh walk, dialogs first); near = same-row text.",
         "properties": {
-            "name": { "type": "string", "description": "Substring, case-insensitive." },
+            "name": { "type": "string", "description": "Substring, any case." },
             "role": { "type": "string", "description": "btn, in, cmb, mi, tab, chk... or full role." },
-            "nth": { "type": "integer", "description": "Match index (default 0)." },
+            "nth": { "type": "integer", "description": "Match index." },
             "exact": { "type": "boolean" },
-            "timeout_ms": { "type": "integer", "description": "Retry until found (default 1500, max 10000)." }
+            "near": { "type": "string" },
+            "timeout_ms": { "type": "integer", "description": "Retry ms (default 1500, max 10000)." }
         }
     })
 }

@@ -21,8 +21,8 @@ const WAIT_MAX_TIMEOUT_MS: u64 = 30_000;
 const POLL_MS: u64 = 120;
 const NAME_POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 8;
-/// Element cap of a name-target / wait walk (the snapshot maximum).
-const WALK_MAX_ELEMENTS: usize = 500;
+/// Element cap of a name-target / wait walk (it also keeps off-screen page elements).
+const WALK_MAX_ELEMENTS: usize = 2000;
 
 /// Parsed `target` object.
 #[derive(Debug, Clone)]
@@ -31,6 +31,9 @@ pub(super) struct NameTarget {
     nth: Option<usize>,
     timeout_ms: u64,
     window: Option<String>,
+    /// Text of a nearby element (e.g. the row's label): among several matches, the one closest
+    /// to it wins (same row first).
+    near: Option<String>,
 }
 
 impl NameTarget {
@@ -61,6 +64,7 @@ impl NameTarget {
                 .unwrap_or(TARGET_DEFAULT_TIMEOUT_MS)
                 .min(TARGET_MAX_TIMEOUT_MS),
             window: str_of("window"),
+            near: str_of("near"),
         })
     }
 
@@ -78,8 +82,54 @@ impl NameTarget {
         if let Some(n) = self.nth {
             let _ = write!(s, " #{n}");
         }
+        if let Some(n) = &self.near {
+            let _ = write!(s, " near {n:?}");
+        }
         s
     }
+}
+
+/// Order `hits` by closeness to the elements whose name contains `near`: by rect (vertical
+/// distance weighs 4x, so the same row wins) when both rects are known, else by position in the
+/// walk. `None` when no element mentions `near`.
+fn order_by_near<'a>(
+    all: &[UiElement],
+    hits: &[&'a UiElement],
+    near: &str,
+) -> Option<Vec<&'a UiElement>> {
+    let want = near.to_lowercase();
+    let anchors: Vec<(usize, &UiElement)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.name.to_lowercase().contains(&want) && !hits.iter().any(|h| h.id == e.id)
+        })
+        .collect();
+    if anchors.is_empty() {
+        return None;
+    }
+    let pos = |id: &str| all.iter().position(|e| e.id == id).unwrap_or(usize::MAX);
+    let cost = |h: &UiElement| -> u64 {
+        anchors
+            .iter()
+            .map(|(ai, a)| {
+                if h.rect.is_non_empty() && a.rect.is_non_empty() {
+                    let (hx, hy) = h.rect.center();
+                    let (ax, ay) = a.rect.center();
+                    u64::from(hy.abs_diff(ay)) * 4 + u64::from(hx.abs_diff(ax))
+                } else {
+                    // Unknown geometry: walk order, scaled past any on-screen distance; on a
+                    // tie the element after the anchor wins (a row's label precedes its buttons).
+                    let p = pos(&h.id);
+                    ((p.abs_diff(*ai) as u64) * 2 + u64::from(p < *ai)).saturating_mul(100_000)
+                }
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    };
+    let mut ordered = hits.to_vec();
+    ordered.sort_by_key(|h| cost(h));
+    Some(ordered)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +343,7 @@ impl ClientSession {
                         &windows,
                         WALK_MAX_ELEMENTS,
                         DEFAULT_MAX_DEPTH,
-                        false,
+                        true,
                     )
                     .await
                 {
@@ -308,7 +358,7 @@ impl ClientSession {
                                 &windows,
                                 WALK_MAX_ELEMENTS,
                                 DEFAULT_MAX_DEPTH,
-                                false,
+                                true,
                             )
                             .await?
                     }
@@ -380,16 +430,35 @@ impl ClientSession {
             match self.fresh_map(t.window.as_deref()).await {
                 Ok(()) => {
                     last_err = None;
-                    let hits = self.elements.find(&t.q);
+                    let mut hits = self.elements.find(&t.q);
+                    let mut near_used = false;
+                    if let Some(near) = &t.near
+                        && hits.len() > 1
+                    {
+                        match order_by_near(self.elements.elements(), &hits, near) {
+                            Some(ordered) => {
+                                hits = ordered;
+                                near_used = true;
+                            }
+                            None => bail!(
+                                "Target {}: no element mentions {near:?}, so `near` cannot pick among {} matches. No input was sent",
+                                t.describe(),
+                                hits.len()
+                            ),
+                        }
+                    }
                     if t.nth.is_none()
+                        && !near_used
                         && let Some(msg) = ambiguity_error(&t.describe(), &hits)
                     {
                         bail!(msg);
                     }
                     if let Some(el) = hits.get(want) {
-                        let note = if hits.len() > 1 && t.nth.is_none() {
+                        let note = if near_used {
+                            format!("target {}: closest of {} matches", t.describe(), hits.len())
+                        } else if hits.len() > 1 && t.nth.is_none() {
                             format!(
-                                "target {}: matched {}; used first",
+                                "target {}: matched {}; used first (add `near` with text on the same row to pick another)",
                                 t.describe(),
                                 hits.len()
                             )
@@ -444,6 +513,23 @@ impl ClientSession {
             )
         };
         let cands = self.elements.near_candidates(&t.q, MAX_CANDIDATES);
+        let dropdowns: Vec<&str> = self
+            .elements
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.role == "combo box" && e.value.as_deref().is_none_or(|v| !v.contains("://"))
+            })
+            .map(|e| e.name.as_str())
+            .take(3)
+            .collect();
+        if hits == 0 && !dropdowns.is_empty() {
+            let _ = write!(
+                msg,
+                "; options of a closed dropdown are not listed: to pick one, desktop_type its name into the dropdown ({})",
+                dropdowns.join(", ")
+            );
+        }
         if self.elements.is_empty() {
             let gecko = match t.window.as_deref() {
                 Some(w) => self
@@ -684,5 +770,39 @@ mod ambiguity_tests {
         assert!(msg.contains("No input was sent"), "{msg}");
         assert!(ambiguity_error("\"History\"", &[&a, &item]).is_none());
         assert!(ambiguity_error("\"History\"", &[&a]).is_none());
+    }
+
+    fn at(id: &str, role: &str, name: &str, y: i32) -> UiElement {
+        UiElement {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: crate::types::Rect::new(40, y, 100, 30),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn near_picks_the_match_on_the_anchor_row() {
+        // 3 rows: label + Details button each; the page lies far below the viewport.
+        let all = vec![
+            at("e1", "table cell", "Order #4820", 4778),
+            at("e2", "push button", "Details", 4778),
+            at("e3", "table cell", "Order #4821", 4816),
+            at("e4", "push button", "Details", 4816),
+            at("e5", "table cell", "Order #4822", 4854),
+            at("e6", "push button", "Details", 4854),
+        ];
+        let hits: Vec<&UiElement> = all.iter().filter(|e| e.name == "Details").collect();
+        let ordered = order_by_near(&all, &hits, "order #4821").unwrap();
+        assert_eq!(ordered[0].id, "e4");
+        assert!(order_by_near(&all, &hits, "Order #9999").is_none());
+        // Unknown geometry (hidden workspace): walk order decides.
+        let mut flat = all.clone();
+        for e in &mut flat {
+            e.rect = crate::types::Rect::new(-1, -1, 0, 0);
+        }
+        let hits: Vec<&UiElement> = flat.iter().filter(|e| e.name == "Details").collect();
+        assert_eq!(order_by_near(&flat, &hits, "#4822").unwrap()[0].id, "e6");
     }
 }

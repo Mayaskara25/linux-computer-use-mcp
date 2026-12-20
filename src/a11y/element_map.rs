@@ -45,6 +45,10 @@ pub struct UiElement {
     /// Index into the map's `modals` of the innermost enclosing modal dialog, if any.
     #[serde(skip)]
     pub modal: Option<usize>,
+    /// A web-document element outside the visible area (kept only by name-target walks): act on
+    /// it through AT-SPI; its rect is not a click target.
+    #[serde(skip)]
+    pub offscreen: bool,
 }
 
 const EMPTY_NOTE: &str =

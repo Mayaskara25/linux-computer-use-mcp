@@ -549,6 +549,13 @@ fn parse_pointer(args: &Value) -> Result<InputMode> {
     }
 }
 
+/// An off-screen page element has no on-screen point to click.
+fn offscreen_no_click(name: &str) -> String {
+    format!(
+        "`{name}` is outside the visible part of the page, so it has no point to click, and its accessibility action did not work. No input was sent. Scroll it into view (desktop_scroll on the page, on a visible workspace), snapshot, and retry"
+    )
+}
+
 /// Reply suffix for auto mode falling back to real input.
 fn auto_note(why: &str, focused: &str) -> String {
     let focused = if focused.is_empty() {
@@ -836,6 +843,8 @@ pub struct SharedDaemon {
     lock_guard: std::sync::RwLock<Arc<SessionLockGuard>>,
     pub(super) read_only: bool,
     allowed_workspaces: std::sync::RwLock<Vec<String>>,
+    /// `--vision-only`: snapshots carry only a screenshot and input takes only coordinates.
+    vision_only: std::sync::atomic::AtomicBool,
     next_session_id: AtomicU64,
     /// Test seam: maps returned by successive fresh/snapshot walks (the last one repeats).
     #[cfg(test)]
@@ -903,6 +912,7 @@ impl SharedDaemon {
             lock_guard: std::sync::RwLock::new(Arc::new(guard)),
             read_only,
             allowed_workspaces: std::sync::RwLock::new(Vec::new()),
+            vision_only: std::sync::atomic::AtomicBool::new(false),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
             fake_walks: Default::default(),
@@ -915,6 +925,15 @@ impl SharedDaemon {
 
     /// Restrict input to windows on these workspaces (`serve --allow-workspace`).
     /// Comma-separated entries (e.g. `"9,10"`) are split automatically. Empty = off.
+    pub fn set_vision_only(&self, on: bool) {
+        self.vision_only
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn vision_only(&self) -> bool {
+        self.vision_only.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn set_allowed_workspaces(&self, workspaces: Vec<String>) {
         let parsed = workspaces
             .into_iter()
@@ -1686,6 +1705,29 @@ impl ClientSession {
     }
 
     async fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+        if self.daemon.vision_only() {
+            let steps: Vec<&Value> = match args.get("actions").and_then(Value::as_array) {
+                Some(a) if name == "desktop_batch" => a.iter().collect(),
+                _ => vec![args],
+            };
+            for step in steps {
+                let a = step.get("args").unwrap_or(step);
+                for key in [
+                    "element_id",
+                    "target",
+                    "from_id",
+                    "to_id",
+                    "from_target",
+                    "to_target",
+                ] {
+                    if a.get(key).is_some_and(|v| !v.is_null()) {
+                        bail!(
+                            "vision-only mode: `{key}` is not available (there is no accessibility tree). Use x/y from the screenshot with coord_space:\"screenshot\". No input was sent"
+                        );
+                    }
+                }
+            }
+        }
         let daemon = Arc::clone(&self.daemon);
         // Serialize all mutating tools and entire batches on the single daemon-wide `input_lock`.
         // Read-only tools never acquire `input_lock` and run concurrently across sessions.
@@ -2315,6 +2357,9 @@ impl ClientSession {
                     "Unknown element: `{el_id}` is unknown or stale in this session (run `desktop_snapshot` first)"
                 )
             })?;
+            if el.offscreen {
+                bail!("{}", offscreen_no_click(&el.name));
+            }
             return Ok(el.rect.center());
         }
         let x = args.get(x_key).and_then(Value::as_i64).ok_or_else(|| {
@@ -2511,6 +2556,9 @@ impl ClientSession {
                     }
                 }
             }
+            if el.offscreen {
+                bail!("{}", offscreen_no_click(&el.name));
+            }
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             input
@@ -2614,10 +2662,12 @@ impl ClientSession {
         prefetched_windows: Option<Vec<WindowInfo>>,
     ) -> Result<Vec<Value>> {
         let window_arg = args.get("window_id").and_then(Value::as_str);
-        let include_screenshot = args
-            .get("include_screenshot")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let vision = self.daemon.vision_only();
+        let include_screenshot = vision
+            || args
+                .get("include_screenshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let annotate_som = args
             .get("annotate_som")
             .and_then(Value::as_bool)
@@ -2735,6 +2785,12 @@ impl ClientSession {
         let fake_walk = self.daemon.pop_fake_walk();
         #[cfg(not(test))]
         let fake_walk: Option<ElementMap> = None;
+        // `--vision-only`: no accessibility tree at all, only the screenshot.
+        let fake_walk = if vision {
+            Some(ElementMap::default())
+        } else {
+            fake_walk
+        };
 
         let (snap, captured_img) = if let Some(elements) = fake_walk {
             let img = if include_screenshot {
@@ -2747,6 +2803,7 @@ impl ClientSession {
                 visited_nodes: elements.len(),
                 elements,
                 page_nodes: None,
+                offscreen_page_nodes: 0,
             };
             (snap, img)
         } else {
@@ -2976,7 +3033,11 @@ impl ClientSession {
             );
         }
         body.push_str("\n\n");
-        if let Some(hint) = sparse_tree_hint(
+        if vision {
+            body.push_str(
+                "(vision-only mode: no accessibility tree; act at x/y from the screenshot with coord_space:\"screenshot\")\n",
+            );
+        } else if let Some(hint) = sparse_tree_hint(
             self.elements.len(),
             snap.visited_nodes,
             snap.matched_app.is_some(),
@@ -2984,6 +3045,13 @@ impl ClientSession {
             target_window.as_ref().map(|w| w.class.as_str()),
         ) {
             let _ = writeln!(body, "({hint})");
+        }
+        if snap.offscreen_page_nodes > 0 {
+            let _ = writeln!(
+                body,
+                "({} more page elements are outside the visible area: a `target` name reaches them, with `near` naming text on the same row; they are pressed in the background, without scrolling)",
+                snap.offscreen_page_nodes
+            );
         }
         if snap.page_nodes == Some(0) {
             body.push_str(
@@ -3367,6 +3435,9 @@ impl ClientSession {
                 // A named action is never replaced by a click.
                 bail!("{refusal}");
             }
+            if el.offscreen {
+                bail!("{} ({refusal})", offscreen_no_click(&el.name));
+            }
             let focused = self.focus_for_real_input(Some(&refusal)).await?;
             auto = Some(auto_note(&refusal, &focused));
         }
@@ -3391,6 +3462,9 @@ impl ClientSession {
                 }
             }
 
+            if el.offscreen {
+                bail!("{}", offscreen_no_click(&el.name));
+            }
             let (x, y) = el.rect.center();
             self.daemon.check_point_workspace(x, y, prefetched).await?;
 
@@ -3735,10 +3809,11 @@ impl ClientSession {
             bail!("pointer:false requires `element_id` or `target`");
         }
         let mut auto_suffix = String::new();
+        let mut bg_refusal: Option<String> = None;
         if let (true, Some(id)) = (mode != InputMode::Real, el_id) {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
-            let written = if is_secret_role(&el.role) {
+            let mut written = if is_secret_role(&el.role) {
                 Err(format!(
                     "`{}` is a password field; the write cannot be verified without reading it",
                     el.name
@@ -3750,6 +3825,25 @@ impl ClientSession {
                     .try_write_text(&el.bus, &el.path, text, replace)
                     .await
             };
+            // A non-editable dropdown (`<select>`): typing its option's name selects it.
+            if let Err(why) = &written
+                && el.role == "combo box"
+                && !el.bus.is_empty()
+                && let Ok(a11y) = self.daemon.ensure_a11y().await
+            {
+                match a11y.select_combo_by_text(&el.bus, &el.path, text).await {
+                    Ok(chosen) => {
+                        return Ok(vec![json!({
+                            "type": "text",
+                            "text": format!(
+                                "Selected option `{chosen}` in `{}` via AT-SPI Selection (background)",
+                                el.name
+                            )
+                        })]);
+                    }
+                    Err(e) => written = Err(format!("{why}; as a dropdown: {e}")),
+                }
+            }
             match written {
                 Ok(()) => {
                     let mut msg = format!(
@@ -3802,7 +3896,10 @@ impl ClientSession {
                     return Ok(vec![json!({ "type": "text", "text": msg })]);
                 }
                 Err(m) if mode == InputMode::Background => bail!("pointer:false refused: {m}"),
-                Err(m) => auto_suffix = auto_note(&m, ""),
+                Err(m) => {
+                    auto_suffix = auto_note(&m, "");
+                    bg_refusal = Some(m);
+                }
             }
         }
         if let Some(id) = el_id {
@@ -3811,7 +3908,7 @@ impl ClientSession {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
             let why = (!auto_suffix.is_empty()).then_some(auto_suffix.clone());
-            let focused = self.focus_for_real_input(None).await?;
+            let focused = self.focus_for_real_input(bg_refusal.as_deref()).await?;
             if !focused.is_empty() {
                 auto_suffix = match why {
                     Some(_) => auto_suffix.replacen(')', &format!("; {focused})"), 1),
@@ -3821,6 +3918,9 @@ impl ClientSession {
             let grabbed =
                 !el.bus.is_empty() && self.daemon.try_grab_focus(&el.bus, &el.path).await.is_ok();
             if !grabbed {
+                if el.offscreen {
+                    bail!("{}", offscreen_no_click(&el.name));
+                }
                 let (x, y) = el.rect.center();
                 self.daemon.check_point_workspace(x, y, prefetched).await?;
                 input
@@ -4052,6 +4152,11 @@ impl McpServer {
     /// Comma-separated entries (e.g. `"9,10"`) are split automatically. Empty = off.
     pub fn set_allowed_workspaces(&mut self, workspaces: Vec<String>) {
         self.daemon.set_allowed_workspaces(workspaces);
+    }
+
+    /// `--vision-only`: screenshots and coordinates only (no accessibility tree).
+    pub fn set_vision_only(&mut self, on: bool) {
+        self.daemon.set_vision_only(on);
     }
 
     /// Override the session lock guard (used by unit tests to inject a fake lock probe).
@@ -7167,6 +7272,54 @@ mod tests {
         .await;
         assert!(text_of(&r).contains("is gone"), "{}", text_of(&r));
         assert!(sess.key_window.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vision_only_refuses_element_targets_and_lists_no_tree() {
+        let (daemon, dir) = bg_daemon("vision", Box::new(TwoWsBackend), false);
+        daemon.set_vision_only(true);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let snap = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x2" })).await;
+        let t = text_of(&snap);
+        assert!(t.contains("vision-only mode") && !t.contains("e1 "), "{t}");
+        for (tool, args) in [
+            ("desktop_press", json!({ "element_id": "e1" })),
+            ("desktop_press", json!({ "target": { "name": "Go" } })),
+            (
+                "desktop_batch",
+                json!({ "actions": [{ "tool": "desktop_type", "args": { "element_id": "e2", "text": "x" } }] }),
+            ),
+        ] {
+            let r = call_session(&mut sess, tool, args).await;
+            assert_eq!(r["isError"], true, "{tool}");
+            assert!(text_of(&r).contains("vision-only mode"), "{}", text_of(&r));
+        }
+        assert!(daemon.fake_atspi_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offscreen_elements_are_never_clicked() {
+        let (daemon, dir) = bg_daemon("offscreen", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x2" })).await;
+        // `NoActions` (e1) lies outside the visible part of its page.
+        let mut els: Vec<UiElement> = sess.elements.elements().to_vec();
+        els[0].offscreen = true;
+        sess.elements = ElementMap::from_elements(els);
+        let r = call_session(
+            &mut sess,
+            "desktop_press",
+            json!({ "element_id": "e1", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        assert!(
+            text_of(&r).contains("outside the visible part"),
+            "{}",
+            text_of(&r)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

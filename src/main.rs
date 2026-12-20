@@ -171,6 +171,12 @@ enum Commands {
         /// these workspaces. Read-only tools are unaffected. Recommended for test runs.
         #[arg(long = "allow-workspace", value_name = "NAME")]
         allow_workspace: Vec<String>,
+
+        /// Screenshots and coordinates only: snapshots carry no accessibility tree, and element
+        /// IDs and name targets are refused (also: LINUX_DESKTOP_MCP_VISION_ONLY=1). For apps
+        /// without a usable tree, or to compare against classic screenshot agents.
+        #[arg(long)]
+        vision_only: bool,
     },
 
     /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
@@ -466,6 +472,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             socket,
             no_overlay,
             allow_workspace,
+            vision_only,
         } => {
             let mut server = McpServer::new(read_only)?;
             let (ws_explicit, raw_allowed) = if !allow_workspace.is_empty() {
@@ -488,6 +495,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 bail!("Workspace allow-list was specified but contained no valid workspace names");
             }
             server.set_allowed_workspaces(parsed_allowed);
+            server.set_vision_only(
+                vision_only
+                    || std::env::var("LINUX_DESKTOP_MCP_VISION_ONLY").is_ok_and(|v| v == "1"),
+            );
             let overlay_disabled =
                 std::env::var("LINUX_DESKTOP_MCP_NO_OVERLAY").is_ok_and(|v| v == "1");
             server.enable_activity(!no_overlay && !overlay_disabled);
