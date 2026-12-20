@@ -145,7 +145,9 @@ wlr-layer-shell frame (5 px, every output, empty input region so it never eats c
 | background | teal corner badge "AGENT WORKING IN BACKGROUND", no border | background (AT-SPI) input, any call on a window on a hidden workspace, and calls that read no screen (`desktop_list_windows`, `desktop_cursor`, `desktop_review`, `desktop_wait`): your keyboard and mouse are untouched, keep working |
 | observing | blue `#3B82F6` border | `desktop_snapshot` / `desktop_get_text` / screenshots of a window you can see |
 | controlling | orange `#F97316` border | real keyboard/mouse input or focus (including auto mode falling back to real input): hands off |
-| stopped | red `#EF4444` | the panic-stop file exists, even when idle |
+| asking | pulsing amber `#F59E0B` border, amber badge "AGENT WAITING FOR YOUR SCREEN", and an **Allow / Deny** card | a `desktop_request_screen` call is waiting for you to approve a short screen lease (real uinput input is refused until answered; only the two buttons accept clicks) |
+| lease | solid orange `#F97316` border + countdown badge ("Agent using your screen: N s") | an approved screen lease is running its declared steps (capped by `--lease-max-ms`, default 10 s, max 30 s); moving the mouse or switching focus aborts and restores your screen immediately |
+| stopped | red `#EF4444` | the panic-stop file exists, even when idle (also denies pending screen requests and aborts any active lease) |
 | idle | none | 2 s after the last activity |
 
 The overlay is single-instance (`flock`), exits 60 s after the last server goes away, and handles
@@ -175,6 +177,8 @@ Waybar module (no `interval`, uses `--follow`):
 #custom-agent.background  { color: #0f766e; }
 #custom-agent.observing   { color: #3b82f6; }
 #custom-agent.controlling { color: #f97316; }
+#custom-agent.asking      { color: #f59e0b; }
+#custom-agent.lease       { color: #f97316; }
 #custom-agent.stopped     { color: #ef4444; }
 ```
 
