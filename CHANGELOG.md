@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Learned app profiles (`--no-profiles`, `LINUX_DESKTOP_MCP_NO_PROFILES=1`):** persists compact
+  per-app measurements (never titles, text, hostnames, URLs, or history) in
+  `~/.local/state/linux-desktop-mcp/profiles.json` (`0600`, atomic writes, 28-day expiry), keyed by
+  normalized window class (plus a salted SHA-256 hash of the domain for browsers using a per-state-dir
+  `0600` random salt). Remembers apps silent for 3 consecutive background actions (still subscribing
+  to their events with a 120 ms cap so any reaction resets the streak, while keeping the
+  no-accessibility-events note), parent/child relative AT-SPI action handlers, young-page build time
+  after launch, popups that open on the wrong workspace, pixels per scroll notch, and Qt5-style
+  dropdowns that need real input (suggesting `desktop_request_screen` immediately on hidden
+  workspaces).
 - **Event-driven observation settling (`settle: "auto"`, `capabilities.desktop.eventSettle`):** all
   mutating tools and `desktop_batch` now accept `settle: "fixed" | "auto"` (default `"fixed"` for
   backwards compatibility). With `settle: "auto"`, the daemon watches AT-SPI change events

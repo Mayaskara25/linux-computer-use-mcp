@@ -147,6 +147,8 @@ pub struct SnapshotResult {
     /// Web-document elements left out because they lie outside the visible area (scrolled away,
     /// or not laid out on a hidden workspace).
     pub offscreen_page_nodes: usize,
+    /// Measured time (ms) spent waiting for a young browser page to build after launch, if any.
+    pub page_build_ms: Option<u64>,
 }
 
 impl SnapshotResult {
@@ -674,6 +676,28 @@ impl A11yClient {
         max_depth: usize,
         for_targets: bool,
     ) -> Result<SnapshotResult> {
+        self.snapshot_window_with_page_wait(
+            window,
+            all_windows,
+            max_elements,
+            max_depth,
+            for_targets,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::snapshot_window_opts`], with an optional learned upper bound for the young-page
+    /// stabilization wait (from [`crate::profiles::ProfileStore`]).
+    pub async fn snapshot_window_with_page_wait(
+        &self,
+        window: Option<&WindowInfo>,
+        all_windows: &[WindowInfo],
+        max_elements: usize,
+        max_depth: usize,
+        for_targets: bool,
+        learned_page_wait: Option<Duration>,
+    ) -> Result<SnapshotResult> {
         let wait_young = !for_targets;
         let tops = toplevel_origins(window, all_windows);
         // A popup window of the same process (Qt menus are separate toplevels): its rect is the
@@ -713,16 +737,25 @@ impl A11yClient {
             };
             // Wait while the page is empty, then until two walks agree (Gecko names labels and
             // fields a moment after creating them).
-            let until = Instant::now() + PAGE_WAIT;
+            let max_wait = learned_page_wait
+                .map(|d| d.clamp(Duration::from_millis(300), PAGE_WAIT))
+                .unwrap_or(PAGE_WAIT);
+            let wait_start = Instant::now();
+            let until = wait_start + max_wait;
             let mut prev: Option<(usize, usize)> = None;
+            let mut waited_for_page = false;
             while young && result.page_nodes.is_some() && Instant::now() < until {
                 let now = (result.page_nodes.unwrap_or(0), result.elements.len());
                 if now.0 > 0 && prev == Some(now) {
                     break;
                 }
                 prev = (now.0 > 0).then_some(now);
+                waited_for_page = true;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
+            }
+            if waited_for_page && result.page_nodes.unwrap_or(0) > 0 {
+                result.page_build_ms = Some(wait_start.elapsed().as_millis() as u64);
             }
         }
         Ok(result)
@@ -760,6 +793,7 @@ impl A11yClient {
                 elements: ElementMap::default(),
                 page_nodes: None,
                 offscreen_page_nodes: 0,
+                page_build_ms: None,
             });
         }
 
@@ -831,6 +865,7 @@ impl A11yClient {
                 page_nodes: (start_nodes[0].lenient_showing && window.is_some())
                     .then_some(doc_nodes),
                 offscreen_page_nodes: doc_hidden,
+                page_build_ms: None,
             });
         }
 
@@ -1307,6 +1342,7 @@ impl A11yClient {
             page_nodes: (lenient && window.is_some()).then_some(doc_nodes),
             offscreen_page_nodes: doc_hidden
                 + scrolled_out.load(std::sync::atomic::Ordering::Relaxed),
+            page_build_ms: None,
         }
     }
 
@@ -2002,6 +2038,7 @@ impl A11yClient {
         explicit_action: Option<&str>,
         allow_selection: bool,
         allow_menu: bool,
+        prefer_parent_first: bool,
     ) -> std::result::Result<Option<PressViaAtspi>, String> {
         if explicit_action.is_none() && self.select_combo_option(bus, path).await == Some(true) {
             return Ok(Some(PressViaAtspi::Selection));
@@ -2039,7 +2076,9 @@ impl A11yClient {
             return Ok(Some(PressViaAtspi::Selection));
         }
         if explicit_action.is_none()
-            && let Some(done) = self.press_overlapping_relative(bus, path).await
+            && let Some(done) = self
+                .press_overlapping_relative(bus, path, prefer_parent_first)
+                .await
         {
             return Ok(Some(PressViaAtspi::Action(done)));
         }
@@ -2092,7 +2131,7 @@ impl A11yClient {
                             return Ok(name.trim().to_string());
                         }
                         if self
-                            .press_overlapping_relative(&nbus, npath.as_str())
+                            .press_overlapping_relative(&nbus, npath.as_str(), false)
                             .await
                             .is_some()
                         {
@@ -2119,20 +2158,30 @@ impl A11yClient {
     /// tree names, e.g. YouTube's guide links (`<a>` around a `tp-yt-paper-item`). When the
     /// element itself has no usable action, run the primary action of a child (first few) or
     /// the parent that covers the element's centre. Returns e.g. `click (on child)`.
-    async fn press_overlapping_relative(&self, bus: &str, path: &str) -> Option<String> {
+    async fn press_overlapping_relative(
+        &self,
+        bus: &str,
+        path: &str,
+        prefer_parent_first: bool,
+    ) -> Option<String> {
         let me = get_extents(&self.conn, bus, path, 0).await?;
         let (cx, cy) = (
             i64::from(me.x) + i64::from(me.width) / 2,
             i64::from(me.y) + i64::from(me.height) / 2,
         );
-        let mut relatives: Vec<(ObjRef, &str)> = get_children(&self.conn, bus, path)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .take(4)
-            .map(|c| (c, "child"))
-            .collect();
-        if let Some(parent) = get_parent(&self.conn, bus, path).await {
+        let mut relatives: Vec<(ObjRef, &str)> = Vec::new();
+        if prefer_parent_first && let Some(parent) = get_parent(&self.conn, bus, path).await {
+            relatives.push((parent, "parent"));
+        }
+        relatives.extend(
+            get_children(&self.conn, bus, path)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .take(4)
+                .map(|c| (c, "child")),
+        );
+        if !prefer_parent_first && let Some(parent) = get_parent(&self.conn, bus, path).await {
             relatives.push((parent, "parent"));
         }
         for ((rbus, rpath), kind) in relatives {

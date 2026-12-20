@@ -39,6 +39,7 @@ use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
 use crate::input::uinput::{UinputDriver, is_direct_typeable, parse_key_with_shift};
+use crate::profiles::{self, ProfileStore, RelativeActionHint};
 use crate::session_lock::SessionLockGuard;
 use crate::types::{Rect, WindowInfo};
 use crate::vision::{ocr, som};
@@ -361,6 +362,20 @@ fn sparse_tree_hint(
 const MAX_SCROLL_NOTCHES: i64 = 10;
 /// Pause before re-walking to measure a scroll (smooth scrolling animates for ~100-200 ms).
 const SCROLL_MEASURE_DELAY_MS: u64 = 250;
+
+/// Median vertical pixel shift of elements that moved between `before` and `after`.
+fn median_scroll_shift_px(before: &HashMap<String, i32>, after: &[(String, i32)]) -> Option<i32> {
+    let mut shifts: Vec<i32> = after
+        .iter()
+        .filter_map(|(k, y)| before.get(k).map(|b| y - b))
+        .filter(|d| *d != 0)
+        .collect();
+    if shifts.is_empty() {
+        return None;
+    }
+    shifts.sort_unstable();
+    Some(shifts[shifts.len() / 2])
+}
 
 /// How far the content moved, from element `y`s keyed by identity before and after a scroll:
 /// the median shift of the elements that moved (fixed headers and toolbars stay put).
@@ -1186,6 +1201,8 @@ pub struct SharedDaemon {
     pub(crate) screen_requests: screen_request::ScreenRequestManager,
     /// Per-daemon event subscription broker (`desktop/subscribe`, `notifications/desktop/event`).
     pub(crate) events: events::EventBroker,
+    /// Learned per-app measurement profiles (`~/.local/state/linux-desktop-mcp/profiles.json`).
+    pub(crate) profiles: ProfileStore,
     /// Max duration (ms) for an approved screen lease (`--lease-max-ms`, clamped 1..=30000).
     lease_max_ms: AtomicU64,
     next_session_id: AtomicU64,
@@ -1204,6 +1221,10 @@ pub struct SharedDaemon {
     /// Test seam: synthetic event stream for `settle: "auto"` quiet-detector tests.
     #[cfg(test)]
     fake_settle_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
+    /// Test seam: synthetic AT-SPI event receivers consumed by successive background actions.
+    #[cfg(test)]
+    fake_bg_event_rxs:
+        std::sync::Mutex<std::collections::VecDeque<tokio::sync::mpsc::Receiver<()>>>,
 }
 
 #[cfg(test)]
@@ -1233,13 +1254,27 @@ impl SharedDaemon {
     }
 
     pub fn with_backend(backend: Box<dyn CompositorBackend>, read_only: bool) -> Arc<Self> {
-        Self::with_state_dir(backend, read_only, activity::state_dir())
+        #[cfg(test)]
+        let profiles = ProfileStore::disabled();
+        #[cfg(not(test))]
+        let profiles = ProfileStore::load(profiles::default_profiles_path());
+        Self::with_state_dir_and_profiles(backend, read_only, activity::state_dir(), profiles)
     }
 
     pub fn with_state_dir(
         backend: Box<dyn CompositorBackend>,
         read_only: bool,
         state_dir: PathBuf,
+    ) -> Arc<Self> {
+        let profiles = ProfileStore::load(state_dir.join("profiles.json"));
+        Self::with_state_dir_and_profiles(backend, read_only, state_dir, profiles)
+    }
+
+    fn with_state_dir_and_profiles(
+        backend: Box<dyn CompositorBackend>,
+        read_only: bool,
+        state_dir: PathBuf,
+        profiles: ProfileStore,
     ) -> Arc<Self> {
         #[cfg(not(test))]
         let guard = SessionLockGuard::system();
@@ -1264,6 +1299,7 @@ impl SharedDaemon {
             vision_only: std::sync::atomic::AtomicBool::new(false),
             screen_requests: screen_request::ScreenRequestManager::new(),
             events: events::EventBroker::new(),
+            profiles,
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
@@ -1276,7 +1312,34 @@ impl SharedDaemon {
             fake_uinput: std::sync::Mutex::new(None),
             #[cfg(test)]
             fake_settle_rx: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fake_bg_event_rxs: Default::default(),
         })
+    }
+
+    /// Enable or disable learned per-app measurement profiles (`--no-profiles`).
+    pub fn set_profiles_enabled(&self, enabled: bool) {
+        self.profiles.set_enabled(enabled);
+    }
+
+    pub fn profiles_enabled(&self) -> bool {
+        self.profiles.is_enabled()
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_fake_bg_event_rx(&self, rx: tokio::sync::mpsc::Receiver<()>) {
+        self.fake_bg_event_rxs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(rx);
+    }
+
+    #[cfg(test)]
+    fn pop_fake_bg_event_rx(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+        self.fake_bg_event_rxs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
     /// Restrict input to windows on these workspaces (`serve --allow-workspace`).
@@ -1509,6 +1572,7 @@ impl SharedDaemon {
         explicit_action: Option<&str>,
         allow_selection: bool,
         allow_menu: bool,
+        prefer_parent_first: bool,
     ) -> std::result::Result<Option<PressViaAtspi>, String> {
         #[cfg(test)]
         {
@@ -1544,6 +1608,7 @@ impl SharedDaemon {
                     explicit_action,
                     allow_selection,
                     allow_menu,
+                    prefer_parent_first,
                 )
                 .await
             }
@@ -1816,6 +1881,8 @@ pub struct ClientSession {
     pub(super) elements: ElementMap,
     pub(super) ids: IdRegistry,
     pub(super) window_key: Option<String>,
+    /// Window class of `window_key` (for learned app profile lookups without re-listing windows).
+    window_class: Option<String>,
     prev_view: Option<PrevView>,
     pub(super) last_window_arg: Option<String>,
     pub(super) last_shot: Option<ShotTransform>,
@@ -1876,6 +1943,7 @@ impl ClientSession {
             elements: ElementMap::default(),
             ids: IdRegistry::default(),
             window_key: None,
+            window_class: None,
             prev_view: None,
             last_window_arg: None,
             last_shot: None,
@@ -1905,6 +1973,7 @@ impl ClientSession {
             elements: seed.elements.clone(),
             ids: IdRegistry::default(),
             window_key: Some(seed.window_id.clone()),
+            window_class: Some(seed.window_class.clone()),
             prev_view: None,
             last_window_arg: Some(seed.window_id.clone()),
             last_shot: seed.last_shot,
@@ -2758,6 +2827,52 @@ impl ClientSession {
         Ok(vec![json!({ "type": "text", "text": text })])
     }
 
+    /// Extract a bare URL from an address-bar-like element in `self.elements`, if any (used only
+    /// to extract the hostname/domain for browser profile keys; full URLs are never stored).
+    fn browser_url_hint(&self) -> Option<&str> {
+        self.elements.elements().iter().find_map(|e| {
+            if matches!(
+                e.role.as_str(),
+                "entry" | "text" | "combo box" | "autocomplete"
+            ) {
+                let v = e.value.as_deref()?;
+                if v.starts_with("http://") || v.starts_with("https://") {
+                    return Some(v);
+                }
+            }
+            None
+        })
+    }
+
+    /// Profile key (`<class>` or `<class>#<salted-domain-hash>` for browsers) for `win`.
+    fn profile_key_for_window(&self, win: Option<&WindowInfo>) -> Option<String> {
+        let class = win.map(|w| w.class.as_str())?;
+        let url = profiles::is_browser_class(class)
+            .then(|| self.browser_url_hint())
+            .flatten();
+        self.daemon.profiles.key_for(class, url)
+    }
+
+    /// Profile key for the session's active/snapshotted window from `windows` (or cached class).
+    fn profile_key_from_windows(&self, windows: Option<&[WindowInfo]>) -> Option<String> {
+        if let Some(ws) = windows {
+            let win = self
+                .window_key
+                .as_deref()
+                .filter(|k| *k != "all")
+                .and_then(|k| ws.iter().find(|w| w.id == k))
+                .or_else(|| ws.iter().find(|w| w.focused));
+            if let Some(k) = self.profile_key_for_window(win) {
+                return Some(k);
+            }
+        }
+        let class = self.window_class.as_deref()?;
+        let url = profiles::is_browser_class(class)
+            .then(|| self.browser_url_hint())
+            .flatten();
+        self.daemon.profiles.key_for(class, url)
+    }
+
     async fn exec_resolved_journaled(
         &mut self,
         name: &str,
@@ -2766,48 +2881,95 @@ impl ClientSession {
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
         let background = is_background_call(name, args);
-        // 0.3 background settle: watch the target app's AT-SPI events from before the action
-        // (80 ms quiet / 1500 ms max). An explicit `action_settle_ms` keeps the fixed wait.
-        // `settle: "auto"` only replaces the post-action observation settle, never this step.
-        let mut watch = None;
-        if background && args.get("action_settle_ms").is_none() {
-            let bus = args
-                .get("element_id")
-                .and_then(Value::as_str)
-                .and_then(|id| self.elements.get(id))
-                .map(|el| el.bus.clone())
-                .filter(|b| !b.is_empty());
-            if let Some(bus) = bus
-                && let Ok(a11y) = self.daemon.ensure_a11y().await
-            {
-                watch = a11y.watch_app_events(&bus).await;
-            }
-        }
         // Apps whose window is in the background may open popups/dialogs as new windows on the
         // user's visible workspace; remember the windows so those can be moved back afterwards.
         let bg_window = background
             .then(|| self.window_key.clone())
             .flatten()
             .filter(|k| k != "all");
-        let windows_before = match &bg_window {
-            Some(_) => self.daemon.backend.list_windows().await.ok(),
-            None => None,
+        let windows_before = match (&bg_window, prefetched_windows.as_ref()) {
+            (Some(_), Some(ws)) => Some(ws.clone()),
+            (Some(_), None) => self.daemon.backend.list_windows().await.ok(),
+            (None, _) => None,
         };
+        let profile_key = self
+            .profile_key_from_windows(windows_before.as_deref().or(prefetched_windows.as_deref()));
+        let learned_silent = profile_key
+            .as_deref()
+            .is_some_and(|k| self.daemon.profiles.sends_no_atspi_events(k));
+        let learned_wrong_ws_popups = profile_key
+            .as_deref()
+            .is_some_and(|k| self.daemon.profiles.popups_wrong_workspace(k));
+
+        // 0.3 background settle: always subscribe to the target app's AT-SPI events from before
+        // the action (unless explicit `action_settle_ms` was passed). Even when the app has been
+        // learned as silent (3 consecutive silent actions), we still subscribe with the short cap
+        // so any reaction resets the streak.
+        let mut watch = None;
+        #[cfg(test)]
+        let mut fake_bg_rx: Option<tokio::sync::mpsc::Receiver<()>> = None;
+        if background && args.get("action_settle_ms").is_none() {
+            #[cfg(test)]
+            {
+                fake_bg_rx = self.daemon.pop_fake_bg_event_rx();
+            }
+            let bus = args
+                .get("element_id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.elements.get(id))
+                .map(|el| el.bus.clone())
+                .filter(|b| !b.is_empty());
+            #[cfg(test)]
+            let skip_real_watch = fake_bg_rx.is_some();
+            #[cfg(not(test))]
+            let skip_real_watch = false;
+            if !skip_real_watch
+                && let Some(bus) = bus
+                && let Ok(a11y) = self.daemon.ensure_a11y().await
+            {
+                watch = a11y.watch_app_events(&bus).await;
+            }
+        }
         let mut result = self
             .exec_resolved_inner(name, args, prefetched_windows, input)
             .await;
         if background && let Ok(content) = result.as_mut() {
             // Still inside the input lock: no other session's input can race the app.
-            if let Some(mut w) = watch {
-                let out = w.settle(a11y_events::QUIET, a11y_events::MAX_WAIT).await;
+            let max_wait = if learned_silent {
+                Duration::from_millis(profiles::SHORT_SILENT_SETTLE_MS)
+            } else {
+                a11y_events::MAX_WAIT
+            };
+            let settled_out = {
+                #[cfg(test)]
+                if let Some(mut rx) = fake_bg_rx {
+                    Some(a11y_events::settle(&mut rx, a11y_events::QUIET, max_wait).await)
+                } else if let Some(mut w) = watch {
+                    Some(w.settle(a11y_events::QUIET, max_wait).await)
+                } else {
+                    None
+                }
+                #[cfg(not(test))]
+                if let Some(mut w) = watch {
+                    Some(w.settle(a11y_events::QUIET, max_wait).await)
+                } else {
+                    None
+                }
+            };
+            if let Some(out) = settled_out {
                 self.recent_action_settled_ms = out.waited.as_millis() as u64;
                 self.recent_action_event_settled = true;
+                if let Some(ref key) = profile_key {
+                    self.daemon
+                        .profiles
+                        .record_atspi_event_result(key, out.reacted());
+                }
                 if !out.reacted() {
                     append_text(
                         content,
                         &format!(
                             "(settle: the app sent no accessibility events within {} ms. Some apps (Firefox on a hidden workspace, Qt menus) never send them, and the action may still be taking effect: check with a snapshot, `expect` or desktop_wait_for before retrying, since a retry may repeat the action)",
-                            a11y_events::MAX_WAIT.as_millis()
+                            max_wait.as_millis()
                         ),
                     );
                 }
@@ -2819,7 +2981,17 @@ impl ClientSession {
                 }
             }
             if let (Some(key), Some(before)) = (bg_window, windows_before) {
-                if let Some(note) = self.rehome_new_windows(&key, &before).await {
+                let mut rehomed = self.rehome_new_windows(&key, &before).await;
+                if rehomed.is_none() && learned_wrong_ws_popups {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    rehomed = self.rehome_new_windows(&key, &before).await;
+                }
+                if let Some(note) = rehomed {
+                    if let Some(ref pkey) = profile_key {
+                        self.daemon
+                            .profiles
+                            .record_popups_wrong_workspace(pkey, true);
+                    }
                     append_text(content, &note);
                 }
                 // A background action must not take the user's screen: an app that grabbed
@@ -3766,6 +3938,7 @@ impl ClientSession {
         self.ids.reset();
         self.shown_ids.clear();
         self.window_key = None;
+        self.window_class = None;
         self.prev_view = None;
         self.last_window_arg = None;
         self.last_shot = None;
@@ -3924,6 +4097,7 @@ impl ClientSession {
                 elements,
                 page_nodes: None,
                 offscreen_page_nodes: 0,
+                page_build_ms: None,
             };
             (snap, img)
         } else {
@@ -3931,13 +4105,20 @@ impl ClientSession {
             // Note: native `grim` (~48 ms) + fast in-process bilinear RGB downscale (~4 ms) is ~3x faster
             // than `grim -s <scale>` (~184 ms due to single-threaded pixman resampling inside grim).
             let a11y_client = self.daemon.ensure_a11y().await?;
+            let snap_profile_key = self.profile_key_for_window(target_window.as_ref());
+            let learned_page_wait = snap_profile_key
+                .as_deref()
+                .and_then(|k| self.daemon.profiles.page_build_ms(k))
+                .map(|ms| Duration::from_millis(ms.saturating_add(400).clamp(600, 3000)));
             let (snap_res, captured_img) = if include_screenshot {
                 let (s, c) = tokio::join!(
-                    a11y_client.snapshot_window_in(
+                    a11y_client.snapshot_window_with_page_wait(
                         target_window.as_ref(),
                         &windows,
                         max_elements,
-                        DEFAULT_MAX_DEPTH
+                        DEFAULT_MAX_DEPTH,
+                        false,
+                        learned_page_wait,
                     ),
                     self.daemon.backend.capture_screen(capture_region),
                 );
@@ -3945,11 +4126,13 @@ impl ClientSession {
             } else {
                 (
                     a11y_client
-                        .snapshot_window_in(
+                        .snapshot_window_with_page_wait(
                             target_window.as_ref(),
                             &windows,
                             max_elements,
                             DEFAULT_MAX_DEPTH,
+                            false,
+                            learned_page_wait,
                         )
                         .await,
                     None,
@@ -3962,15 +4145,20 @@ impl ClientSession {
                     // Self-healing reconnect once on D-Bus transport error.
                     self.daemon.invalidate_a11y().await;
                     let a11y = self.daemon.ensure_a11y().await?;
-                    a11y.snapshot_window_in(
+                    a11y.snapshot_window_with_page_wait(
                         target_window.as_ref(),
                         &windows,
                         max_elements,
                         DEFAULT_MAX_DEPTH,
+                        false,
+                        learned_page_wait,
                     )
                     .await?
                 }
             };
+            if let (Some(pkey), Some(ms)) = (snap_profile_key, snap.page_build_ms) {
+                self.daemon.profiles.record_page_build_ms(&pkey, ms);
+            }
             (snap, captured_img)
         };
         let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4028,6 +4216,7 @@ impl ClientSession {
             self.shown_ids.clear();
         }
         self.window_key = Some(key.clone());
+        self.window_class = target_window.as_ref().map(|w| w.class.clone());
         self.ids = next_ids;
         self.elements = elements;
         self.last_window_arg = match window_arg {
@@ -4497,6 +4686,11 @@ impl ClientSession {
                 "element has no AT-SPI identity".to_string()
             } else {
                 let allow_sel = is_selectable_item_role(&el.role);
+                let pkey = self.profile_key_from_windows(prefetched);
+                let prefer_parent = pkey
+                    .as_deref()
+                    .and_then(|k| self.daemon.profiles.relative_action_hint(k))
+                    == Some(RelativeActionHint::Parent);
                 match self
                     .daemon
                     .try_press_atspi(
@@ -4505,10 +4699,22 @@ impl ClientSession {
                         explicit_action.as_deref(),
                         allow_sel,
                         false,
+                        prefer_parent,
                     )
                     .await
                 {
                     Ok(Some(PressViaAtspi::Action(act))) => {
+                        if let Some(ref k) = pkey {
+                            if act.ends_with("(on parent)") {
+                                self.daemon
+                                    .profiles
+                                    .record_relative_action(k, RelativeActionHint::Parent);
+                            } else if act.ends_with("(on child)") {
+                                self.daemon
+                                    .profiles
+                                    .record_relative_action(k, RelativeActionHint::Child);
+                            }
+                        }
                         return Ok(vec![json!({
                             "type": "text",
                             "text": format!("Activated `{}` via AT-SPI action `{act}` ({tag})", el.name)
@@ -4597,6 +4803,11 @@ impl ClientSession {
                 && auto.is_none()
             {
                 let allow_sel = is_selectable_item_role(&el.role);
+                let pkey = self.profile_key_from_windows(prefetched);
+                let prefer_parent = pkey
+                    .as_deref()
+                    .and_then(|k| self.daemon.profiles.relative_action_hint(k))
+                    == Some(RelativeActionHint::Parent);
                 match self
                     .daemon
                     .try_press_atspi(
@@ -4605,10 +4816,22 @@ impl ClientSession {
                         explicit_action.as_deref(),
                         allow_sel,
                         true,
+                        prefer_parent,
                     )
                     .await
                 {
                     Ok(Some(PressViaAtspi::Action(act_name))) => {
+                        if let Some(ref k) = pkey {
+                            if act_name.ends_with("(on parent)") {
+                                self.daemon
+                                    .profiles
+                                    .record_relative_action(k, RelativeActionHint::Parent);
+                            } else if act_name.ends_with("(on child)") {
+                                self.daemon
+                                    .profiles
+                                    .record_relative_action(k, RelativeActionHint::Child);
+                            }
+                        }
                         return Ok(vec![json!({
                             "type": "text",
                             "text": format!("Activated `{}` via AT-SPI action `{act_name}`", el.name)
@@ -4671,7 +4894,7 @@ impl ClientSession {
         }
         let current = a11y.object_name(&popup.combo_bus, &popup.combo_path).await;
         let how = match a11y
-            .do_named_or_press_action(bus, path, None, true, false)
+            .do_named_or_press_action(bus, path, None, true, false, false)
             .await
         {
             Ok(Some(PressViaAtspi::Action(act))) => format!("AT-SPI action `{act}`"),
@@ -4866,6 +5089,14 @@ impl ClientSession {
                     .iter()
                     .map(|e| (format!("{}\0{}", e.bus, e.path), e.rect.y))
                     .collect();
+                if let Some(px) = median_scroll_shift_px(&ys, &after)
+                    && let Some(pkey) = self.profile_key_from_windows(prefetched)
+                {
+                    let notches = dy.unsigned_abs().max(1);
+                    self.daemon
+                        .profiles
+                        .record_scroll_px_per_notch(&pkey, (px.unsigned_abs() / notches).max(1));
+                }
                 let _ = write!(text, "; {}", describe_scroll_shift(&ys, &after));
             }
         }
@@ -4941,20 +5172,43 @@ impl ClientSession {
             // A non-editable dropdown (`<select>`): typing its option's name selects it.
             if let Err(why) = &written
                 && el.role == "combo box"
-                && !el.bus.is_empty()
-                && let Ok(a11y) = self.daemon.ensure_a11y().await
             {
-                match a11y.select_combo_by_text(&el.bus, &el.path, text).await {
-                    Ok(chosen) => {
-                        return Ok(vec![json!({
-                            "type": "text",
-                            "text": format!(
-                                "Selected option `{chosen}` in `{}` via AT-SPI Selection (background)",
-                                el.name
-                            )
-                        })]);
+                let pkey = self.profile_key_from_windows(prefetched);
+                if pkey
+                    .as_deref()
+                    .is_some_and(|k| self.daemon.profiles.dropdown_needs_real_input(k))
+                {
+                    let hint = "this app's dropdowns need real input to commit a choice (learned app profile); call `desktop_request_screen` when the window is on a hidden workspace";
+                    written = Err(format!("{why}; as a dropdown: {hint}"));
+                } else if !el.bus.is_empty()
+                    && let Ok(a11y) = self.daemon.ensure_a11y().await
+                {
+                    match a11y.select_combo_by_text(&el.bus, &el.path, text).await {
+                        Ok(chosen) => {
+                            if let Some(ref k) = pkey {
+                                self.daemon
+                                    .profiles
+                                    .record_dropdown_needs_real_input(k, false);
+                            }
+                            return Ok(vec![json!({
+                                "type": "text",
+                                "text": format!(
+                                    "Selected option `{chosen}` in `{}` via AT-SPI Selection (background)",
+                                    el.name
+                                )
+                            })]);
+                        }
+                        Err(e) => {
+                            if let Some(ref k) = pkey
+                                && e.contains("did not take")
+                            {
+                                self.daemon
+                                    .profiles
+                                    .record_dropdown_needs_real_input(k, true);
+                            }
+                            written = Err(format!("{why}; as a dropdown: {e}"));
+                        }
                     }
-                    Err(e) => written = Err(format!("{why}; as a dropdown: {e}")),
                 }
             }
             match written {
@@ -5270,6 +5524,11 @@ impl McpServer {
     /// Maximum duration in ms for an approved `desktop_request_screen` lease (clamped 1..=30000).
     pub fn set_lease_max_ms(&mut self, ms: u64) {
         self.daemon.set_lease_max_ms(ms);
+    }
+
+    /// Enable or disable learned per-app measurement profiles (`--no-profiles`).
+    pub fn set_profiles_enabled(&mut self, enabled: bool) {
+        self.daemon.set_profiles_enabled(enabled);
     }
 
     /// Override the session lock guard (used by unit tests to inject a fake lock probe).
@@ -9095,6 +9354,252 @@ mod tests {
             elapsed < Duration::from_millis(240),
             "expected action_settle_ms + observe settle_ms not to stack; took {elapsed:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn learned_profile_requires_3_silent_runs_uses_short_event_cap_and_resets_on_reaction() {
+        let (daemon1, dir) = bg_daemon("profile-silent", Box::new(DummyBackend), false);
+        let mut sess1 = ClientSession::new(Arc::clone(&daemon1), "t1");
+        let _ = call_session(&mut sess1, "desktop_snapshot", json!({})).await;
+
+        // Runs 1..=3: each silent action waits the full 1500 ms until 3 consecutive silent actions
+        // are observed.
+        let mut _keep_alive = Vec::new();
+        for run in 1..=profiles::SILENT_STREAK_THRESHOLD {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            _keep_alive.push(tx);
+            daemon1.push_fake_bg_event_rx(rx);
+            let t = tokio::time::Instant::now();
+            let r = call_session(
+                &mut sess1,
+                "desktop_press",
+                json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+            )
+            .await;
+            let d = t.elapsed();
+            assert!(r["isError"].is_null(), "{}", text_of(&r));
+            assert!(
+                d >= a11y_events::MAX_WAIT,
+                "run {run} should wait full 1500 ms event timeout, got {d:?}"
+            );
+            assert!(
+                text_of(&r).contains("the app sent no accessibility events"),
+                "run {run} missing no-events note: {}",
+                text_of(&r)
+            );
+            if run < profiles::SILENT_STREAK_THRESHOLD {
+                assert!(
+                    !daemon1.profiles.sends_no_atspi_events("test"),
+                    "must not mark silent after only {run} silent run(s)"
+                );
+            }
+        }
+        assert!(dir.join("profiles.json").exists());
+        assert!(daemon1.profiles.sends_no_atspi_events("test"));
+
+        // Run 4 on a freshly instantiated daemon reading the persisted profiles.json:
+        // still subscribes to events, uses the 120 ms short cap, and keeps the no-events note!
+        let daemon2 = SharedDaemon::with_state_dir(Box::new(DummyBackend), false, dir.clone());
+        let map = ElementMap::from_elements(vec![
+            mk("push button", "NoActions", "/plain"),
+            mk("entry", "Name", "/entry"),
+            mk("password text", "Secret", "/pw"),
+            mk("push button", "Go", "/go"),
+        ]);
+        daemon2.set_fake_walks(vec![map]);
+        let mut fake = FakeAtspi::default();
+        fake.nodes.insert(
+            "/go".into(),
+            FakeAtspiNode {
+                actions: vec!["click".into()],
+                action_succeeds: true,
+                ..Default::default()
+            },
+        );
+        daemon2.set_fake_atspi(fake);
+
+        let (_tx4, rx4) = tokio::sync::mpsc::channel(4);
+        daemon2.push_fake_bg_event_rx(rx4);
+        let mut sess2 = ClientSession::new(Arc::clone(&daemon2), "t2");
+        let _ = call_session(&mut sess2, "desktop_snapshot", json!({})).await;
+        let t4 = tokio::time::Instant::now();
+        let r4 = call_session(
+            &mut sess2,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        let d4 = t4.elapsed();
+        assert!(r4["isError"].is_null(), "{}", text_of(&r4));
+        assert_eq!(
+            d4,
+            Duration::from_millis(profiles::SHORT_SILENT_SETTLE_MS),
+            "4th run should use short 120 ms event cap"
+        );
+        assert!(
+            text_of(&r4).contains("the app sent no accessibility events within 120 ms"),
+            "short wait must still report no-events note, got: {}",
+            text_of(&r4)
+        );
+
+        // Run 5: app reacts during the short subscribed wait -> resets silent streak to 0!
+        let (tx5, rx5) = tokio::sync::mpsc::channel(4);
+        daemon2.push_fake_bg_event_rx(rx5);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx5.send(()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let r5 = call_session(
+            &mut sess2,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert!(r5["isError"].is_null(), "{}", text_of(&r5));
+        assert!(
+            !text_of(&r5).contains("the app sent no accessibility events"),
+            "reacting app should not get no-events note"
+        );
+        assert!(
+            !daemon2.profiles.sends_no_atspi_events("test"),
+            "reaction must reset silent_event_streak"
+        );
+
+        // Run 6 (silent again): back to full 1500 ms wait since streak was reset!
+        let (_tx6, rx6) = tokio::sync::mpsc::channel(4);
+        daemon2.push_fake_bg_event_rx(rx6);
+        let t6 = tokio::time::Instant::now();
+        let r6 = call_session(
+            &mut sess2,
+            "desktop_press",
+            json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+        )
+        .await;
+        assert!(r6["isError"].is_null(), "{}", text_of(&r6));
+        assert!(
+            t6.elapsed() >= a11y_events::MAX_WAIT,
+            "after streak reset, silent run must wait full 1500 ms again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_profiles_switch_disables_learning_and_keeps_full_wait() {
+        let (daemon, dir) = bg_daemon("profile-off", Box::new(DummyBackend), false);
+        daemon.set_profiles_enabled(false);
+
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(&mut sess, "desktop_snapshot", json!({})).await;
+
+        let mut _keep = Vec::new();
+        for run in 1..=4 {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            _keep.push(tx);
+            daemon.push_fake_bg_event_rx(rx);
+            let t = tokio::time::Instant::now();
+            let r = call_session(
+                &mut sess,
+                "desktop_press",
+                json!({ "element_id": "e4", "pointer": false, "observe": "none" }),
+            )
+            .await;
+            assert!(r["isError"].is_null(), "{}", text_of(&r));
+            assert!(
+                t.elapsed() >= a11y_events::MAX_WAIT,
+                "run {run} with --no-profiles should still wait full event timeout"
+            );
+        }
+        assert!(!dir.join("profiles.json").exists());
+        assert!(!dir.join("profiles.salt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn learned_qt5_dropdown_profile_suggests_desktop_request_screen_straight_away() {
+        struct HiddenQtBackend;
+        #[async_trait]
+        impl CompositorBackend for HiddenQtBackend {
+            fn name(&self) -> &'static str {
+                "hidden-qt"
+            }
+            async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+                Ok(vec![
+                    WindowInfo {
+                        id: "0x1".into(),
+                        class: "kitty".into(),
+                        title: "User".into(),
+                        workspace: "1".into(),
+                        rect: Rect::new(0, 0, 800, 600),
+                        focused: true,
+                        pid: Some(10),
+                    },
+                    WindowInfo {
+                        id: "0xqt".into(),
+                        class: "qt5_app.py".into(),
+                        title: "Signup".into(),
+                        workspace: "9".into(),
+                        rect: Rect::new(0, 0, 800, 600),
+                        focused: false,
+                        pid: Some(20),
+                    },
+                ])
+            }
+            async fn focus_window(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+                Ok(RgbImage::new(16, 16))
+            }
+            async fn desktop_bounds(&self) -> Result<Rect> {
+                Ok(Rect::new(0, 0, 1920, 1080))
+            }
+            async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+                Ok(Some(vec!["1".into()]))
+            }
+        }
+
+        let dir = temp_state_dir("profile-qt5-dd");
+        let daemon = SharedDaemon::with_state_dir(Box::new(HiddenQtBackend), false, dir.clone());
+        daemon
+            .profiles
+            .record_dropdown_needs_real_input("qt5_app.py", true);
+        daemon.set_fake_walks(vec![ElementMap::from_elements(vec![mk(
+            "combo box",
+            "Plan",
+            "/combo",
+        )])]);
+        let mut fake = FakeAtspi::default();
+        fake.nodes.insert("/combo".into(), FakeAtspiNode::default());
+        daemon.set_fake_atspi(fake);
+
+        let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+        let _ = call_session(
+            &mut sess,
+            "desktop_snapshot",
+            json!({ "window_id": "0xqt" }),
+        )
+        .await;
+
+        // Auto mode on a hidden workspace immediately refuses and suggests desktop_request_screen.
+        let r = call_session(
+            &mut sess,
+            "desktop_type",
+            json!({ "element_id": "e1", "text": "Pro", "observe": "none" }),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let msg = text_of(&r);
+        assert!(
+            msg.contains("desktop_request_screen"),
+            "expected desktop_request_screen hint, got: {msg}"
+        );
+        assert!(
+            msg.contains("learned app profile"),
+            "expected learned app profile note, got: {msg}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
