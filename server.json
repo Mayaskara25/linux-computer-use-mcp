@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Mayaskara25/linux-desktop-mcp",
+  "title": "Linux Desktop MCP",
+  "description": "Native Linux & Wayland computer-use MCP server using AT-SPI2 accessibility trees and /dev/uinput.",
+  "version": "0.3.2",
+  "repository": {
+    "url": "https://github.com/Mayaskara25/linux-computer-use-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "linux-desktop-mcp",
+      "version": "0.3.2",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
