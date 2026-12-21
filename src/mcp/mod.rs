@@ -7909,7 +7909,15 @@ mod tests {
 
     #[tokio::test]
     async fn handles_initialize_tools_list_and_read_only_guard() {
-        let mut srv = McpServer::with_backend(Box::new(DummyBackend), true);
+        // A scratch state dir, so a real overlay running on the host doesn't flip `overlayCanvas`.
+        let dir = std::env::temp_dir().join(format!("ldm-init-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut srv = McpServer::from_daemon(SharedDaemon::with_state_dir(
+            Box::new(DummyBackend),
+            true,
+            dir.clone(),
+        ));
 
         let init = srv
             .handle_request(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))

@@ -42,7 +42,7 @@ Two independent layers must work for a desktop to be "supported":
 | Workspace guard | ✅ | ⏳ | ⏳ virtual desktops | ⏳ workspaces | ⏳ |
 | Cursor query (`desktop_cursor`) | ⏳ 0.3 | ⏳ 0.3 (`supported:false` until a query exists) | ⏳ KWin scripting | ⏳ extension | ⏳ 0.3 xdotool |
 | Background input (`pointer:false`) | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 |
-| Companion canvas (`overlay_*`) | ⏳ 0.4 layer-shell | ⏳ 0.4 layer-shell | ⏳ 0.4 layer-shell (verify) | ⏳ extension | ⏳ |
+| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ⏳ 0.4 layer-shell (verify) | ⏳ extension | ⏳ |
 | Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
@@ -115,6 +115,11 @@ them and are enforced in this binary, never left to clients such as `saathi`:
 - **0.3.2** (2026-12-20): `desktop_review` (a text journal of the session's input actions and their effects),
   background dropdowns (`<select>`, GTK4), off-screen page and list rows reached by name with `target.near`,
   GTK3/GTK4/Qt5 benchmark apps (hidden-workspace layout gaps handled), all 130 AT-SPI roles, `--vision-only`.
+- **0.4.0** (2026-12-22): screen requests and leases (`desktop_request_screen`, an Allow/Deny card on the
+  overlay), handover mode (`mode: "handover"`, `linux-desktop-mcp handover` / `takeback`, confined to one
+  window, live compositor shortcuts refused), `--confirm-before` for Publish/Save/Post clicks, the companion
+  canvas (`overlay_bubble`/`text`/`image`/`draw`/`clear` over `overlay.sock`), events (`desktop/subscribe`),
+  `settle: "auto"`, learned app profiles, the background work badge, and hidden-Firefox fixes (YouTube upload).
 - **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
   "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 
