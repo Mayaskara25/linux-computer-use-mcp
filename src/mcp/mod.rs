@@ -752,6 +752,14 @@ fn windows_matching<'a>(windows: &'a [WindowInfo], spec: &str) -> Vec<&'a Window
         .collect()
 }
 
+/// A screenshot is taken no sooner than this after real input. Compositors animate closing dialogs
+/// and menus for 200-300 ms: an earlier picture shows a dialog that is already gone, and the agent
+/// clicks it again, on whatever is underneath.
+const SCREENSHOT_SETTLE: Duration = Duration::from_millis(500);
+
+/// Remind a busy agent to update the on-screen status when it is older than this.
+const STATUS_REMIND_AFTER: Duration = Duration::from_secs(120);
+
 /// After this long without real input, the next one starts a new task for [`UserPlace`].
 const USER_PLACE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
@@ -2023,6 +2031,10 @@ pub struct ClientSession {
     first_seen: HashMap<String, tokio::time::Instant>,
     /// When this session's last real-input call started.
     last_input_start: Option<tokio::time::Instant>,
+    /// When this session last touched the screen with real input (see [`SCREENSHOT_SETTLE`]).
+    input_at: Option<tokio::time::Instant>,
+    /// When the on-screen status was last set, or the agent last reminded of it.
+    status_at: Option<tokio::time::Instant>,
     /// New windows already named to the agent by `desktop_status` `done`.
     reported_windows: HashSet<String>,
     /// The window the user was in when this session's current task first used real input.
@@ -2080,6 +2092,8 @@ impl ClientSession {
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
+            input_at: None,
+            status_at: None,
             reported_windows: HashSet::new(),
             user_window: None,
             event_channel,
@@ -2115,6 +2129,8 @@ impl ClientSession {
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
+            input_at: None,
+            status_at: None,
             reported_windows: HashSet::new(),
             user_window: None,
             event_channel: None,
@@ -2456,8 +2472,25 @@ impl ClientSession {
                 window: w.id.clone(),
                 workspace: w.workspace.clone(),
             });
+        if real_input {
+            self.input_at = Some(started);
+        }
         let mut result = self.dispatch_tool_inner(name, &args).await;
         self.escalation = None;
+        if real_input {
+            self.input_at = Some(tokio::time::Instant::now());
+        }
+        if real_input
+            && !self.in_screen_lease
+            && let Ok(content) = result.as_mut()
+            && self.status_at.get_or_insert(started).elapsed() > STATUS_REMIND_AFTER
+        {
+            self.status_at = Some(tokio::time::Instant::now());
+            append_text(
+                content,
+                "(your on-screen status is over 2 minutes old: tell the user the current step with desktop_status)",
+            );
+        }
         if real_input && result.is_ok() {
             self.last_input_start = Some(started);
             if user_place.is_some() {
@@ -2907,6 +2940,7 @@ impl ClientSession {
         if !done && note.trim().is_empty() {
             bail!("Pass `note` (what you are doing, a few words) or `done`: true");
         }
+        self.status_at = (!done).then(tokio::time::Instant::now);
         if !done {
             self.daemon
                 .activity
@@ -5749,6 +5783,11 @@ impl ClientSession {
     ) -> Result<Vec<Value>> {
         let window_arg = args.get("window_id").and_then(Value::as_str);
         let vision = self.daemon.vision_only();
+        if let Some(at) = self.input_at
+            && (vision || args.get("include_screenshot").and_then(Value::as_bool) == Some(true))
+        {
+            tokio::time::sleep(SCREENSHOT_SETTLE.saturating_sub(at.elapsed())).await;
+        }
         let include_screenshot = vision
             || args
                 .get("include_screenshot")
@@ -11029,6 +11068,31 @@ mod tests {
         sess.last_input_start = Some(tokio::time::Instant::now());
         let r = call_session(&mut sess, "desktop_status", done).await;
         assert!(r["isError"].is_null(), "{}", text_of(&r));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn screenshots_wait_out_closing_animations_and_old_status_is_mentioned() {
+        let (daemon, dir) = bg_daemon("shot-settle", Box::new(TwoWsBackend), false);
+        daemon.set_vision_only(true);
+        let mut sess = ClientSession::new(daemon, "t");
+        let shot = json!({ "window_id": "0x2" });
+        let t = std::time::Instant::now();
+        let _ = call_session(&mut sess, "desktop_snapshot", shot.clone()).await;
+        assert!(t.elapsed() < SCREENSHOT_SETTLE);
+        sess.input_at = Some(tokio::time::Instant::now());
+        let t = std::time::Instant::now();
+        let _ = call_session(&mut sess, "desktop_snapshot", shot).await;
+        assert!(t.elapsed() >= SCREENSHOT_SETTLE - Duration::from_millis(20));
+        // The reminder comes with an input action, once per period.
+        let focus = json!({ "window_id": "0x1", "observe": "none" });
+        let r = call_session(&mut sess, "desktop_focus", focus.clone()).await;
+        assert!(!text_of(&r).contains("desktop_status"), "{}", text_of(&r));
+        sess.status_at = tokio::time::Instant::now().checked_sub(STATUS_REMIND_AFTER * 2);
+        let r = call_session(&mut sess, "desktop_focus", focus.clone()).await;
+        assert!(text_of(&r).contains("desktop_status"), "{}", text_of(&r));
+        let r = call_session(&mut sess, "desktop_focus", focus).await;
+        assert!(!text_of(&r).contains("desktop_status"), "{}", text_of(&r));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

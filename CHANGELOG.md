@@ -17,7 +17,8 @@ All notable changes to this project are documented here. The format follows
   focus back to the window the user was in (unless they already moved on, or `stay: true`). After 45 s
   without a call the badge says how long the agent has been quiet; after 5 minutes, or when the client
   disconnects, it goes away. `done` is refused once if a window opened after the agent's last action (an
-  options dialog after "Export"), so an unfinished task isn't announced as finished. The handover badge shows the note next to the estimate. On GNOME and X11 the
+  options dialog after "Export"), so an unfinished task isn't announced as finished. The handover badge shows the note next to the estimate.
+  A note older than 4 minutes gives way to the last action, and a busy agent is reminded to update it. On GNOME and X11 the
   notifications no longer claim the screen was released while a task is between two calls.
 - **`setup` on KDE Plasma** writes the per-user desktop entry that authorizes silent screenshots on older
   KWin 6 releases, and says how to bind the panic-stop and take-back commands.
@@ -29,6 +30,8 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - **KDE:** window positions are those of the content, not of the frame with its titlebar. Real clicks on
   accessibility elements landed one titlebar (40 px) too high.
+- Screenshots wait until 500 ms after the last real input. Taken sooner, they showed dialogs still fading out,
+  and agents clicked them again, on whatever was underneath.
 - `desktop_focus` accepts a class or title substring with `--allow-workspace` too, like `desktop_snapshot`.
 - Typing into a dialog that the agent's own click or shortcut just opened is no longer refused with
   "Keyboard focus moved"; windows that were already open still are.

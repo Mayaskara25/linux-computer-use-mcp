@@ -99,6 +99,8 @@ pub fn is_disabled() -> bool {
 const THINKING_MAX_MS: u64 = 5 * 60 * 1000;
 /// From here on the badge says how long the agent has been quiet.
 const QUIET_AFTER_MS: u64 = 45 * 1000;
+/// An older note gives way to the last action: it probably describes a step long done.
+const NOTE_FRESH_MS: u64 = 4 * 60 * 1000;
 /// How long "Finished" stays on screen.
 const DONE_SHOW_MS: u64 = 20 * 1000;
 /// Refresh interval while a task status shows (it ages, then goes away).
@@ -124,13 +126,15 @@ pub fn status_phase(status: &LiveStatus, now_ms: u64) -> Option<StatusPhase> {
 }
 
 /// The agent's own words, else its last action.
-fn status_line(agg: &Aggregate) -> Option<&str> {
+fn status_line(agg: &Aggregate, now_ms: u64) -> Option<&str> {
     let s = &agg.status.as_ref()?.status;
     if s.done {
         return None;
     }
-    [&s.note, &s.action]
+    let fresh = now_ms.saturating_sub(s.updated_ms) < NOTE_FRESH_MS || s.action.is_empty();
+    [fresh.then_some(&s.note), Some(&s.action)]
         .into_iter()
+        .flatten()
         .map(String::as_str)
         .find(|t| !t.is_empty())
 }
@@ -177,7 +181,7 @@ fn idle_badge(agg: &Aggregate, now_ms: u64) -> Option<BadgeSpec> {
             } else {
                 THINKING_BADGE_RGB
             };
-            (rgb, with_line(&head, status_line(agg)))
+            (rgb, with_line(&head, status_line(agg, now_ms)))
         }
     };
     Some(BadgeSpec {
@@ -254,7 +258,7 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
     match agg.state {
         State::Background => Some(BadgeSpec {
             rgb: BADGE_RGB,
-            text: with_line(BADGE_TEXT, status_line(agg)),
+            text: with_line(BADGE_TEXT, status_line(agg, now_wall_ms)),
             handover_daemon_pid: None,
         }),
         State::Asking => Some(BadgeSpec {
@@ -291,7 +295,10 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
         }
         State::Controlling => agg.status.as_ref().map(|_| BadgeSpec {
             rgb: LEASE_BADGE_RGB,
-            text: with_line("Agent using mouse and keyboard", status_line(agg)),
+            text: with_line(
+                "Agent using mouse and keyboard",
+                status_line(agg, now_wall_ms),
+            ),
             handover_daemon_pid: None,
         }),
         State::Observing => agg
@@ -300,7 +307,7 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
             .filter(|s| !s.status.done)
             .map(|_| BadgeSpec {
                 rgb: THINKING_BADGE_RGB,
-                text: with_line("Agent working", status_line(agg)),
+                text: with_line("Agent working", status_line(agg, now_wall_ms)),
                 handover_daemon_pid: None,
             }),
         State::Idle => idle_badge(agg, now_wall_ms),
@@ -3917,6 +3924,14 @@ mod tests {
         assert!(b.text.contains("quiet for ~1 min"), "{}", b.text);
         assert!(badge_spec_for(&a, 1_000 + THINKING_MAX_MS).is_none());
         assert_eq!(color_for(&a, 1_000 + THINKING_MAX_MS), None);
+        // A note from long ago no longer speaks for the current step.
+        let old = with_status(State::Controlling, 900_000, st.clone());
+        assert!(
+            badge_spec_for(&old, 900_000)
+                .unwrap()
+                .text
+                .ends_with("Clicking")
+        );
         // Background work never draws a border.
         let bg = with_status(
             State::Idle,
