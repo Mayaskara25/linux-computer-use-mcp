@@ -6,6 +6,7 @@
 //! parse as JSON are compared as JSON.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -13,12 +14,22 @@ use async_trait::async_trait;
 use image::RgbImage;
 use linux_desktop_mcp::backends::CompositorBackend;
 use linux_desktop_mcp::mcp::SharedDaemon;
+use linux_desktop_mcp::session_lock::{LockProbe, LockState, SessionLockGuard};
 use linux_desktop_mcp::types::{Rect, WindowInfo};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 struct DocBackend;
+
+struct UnlockedProbe;
+
+#[async_trait]
+impl LockProbe for UnlockedProbe {
+    async fn probe(&self) -> LockState {
+        LockState::Unlocked
+    }
+}
 
 #[async_trait]
 impl CompositorBackend for DocBackend {
@@ -198,6 +209,10 @@ async fn protocol_doc_examples_match_the_daemon() {
     let sock = dir.join("d.sock");
     let daemon = SharedDaemon::with_state_dir(Box::new(DocBackend), false, dir.join("state"));
     daemon.set_a11y_available_override(Some(false));
+    daemon.set_lock_guard(SessionLockGuard::with_probe(
+        Arc::new(UnlockedProbe),
+        Duration::from_secs(60),
+    ));
     let serve = {
         let (d, s) = (daemon.clone(), sock.clone());
         tokio::spawn(async move { d.run_unix_socket(&s).await })

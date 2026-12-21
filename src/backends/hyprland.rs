@@ -17,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
 use crate::backends::{CompositorBackend, WindowEvent, WindowEventKind};
+use crate::input::uinput::{CompositorBinding, MOD_MASK, parse_hyprland_key_name};
 use crate::types::{Rect, WindowInfo};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -348,6 +349,110 @@ fn default_scale() -> f64 {
     1.0
 }
 
+#[derive(Debug, Deserialize)]
+struct HyprBind {
+    #[serde(default)]
+    mouse: bool,
+    #[serde(default)]
+    modmask: u32,
+    #[serde(default)]
+    submap: String,
+    #[serde(default)]
+    submap_universal: serde_json::Value,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    keycode: u32,
+    #[serde(default)]
+    catch_all: bool,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    dispatcher: String,
+}
+
+fn is_submap_universal(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::String(s) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// Parse `hyprctl binds -j` JSON into normalized [`CompositorBinding`] entries active in
+/// `active_submap` (`None` means the default/global keymap).
+///
+/// Handles both key-name bindings (`key: "T", keycode: 0`) and XKB keycode bindings
+/// (`key: "", keycode: 28` → evdev `28 - 8 = 20 = KEY_T`), skips mouse-only bindings and
+/// inactive submaps, and includes `submap_universal` bindings everywhere.
+pub fn parse_hyprland_binds_json(
+    bytes: &[u8],
+    active_submap: Option<&str>,
+) -> Result<Vec<CompositorBinding>> {
+    let binds: Vec<HyprBind> =
+        serde_json::from_slice(bytes).context("Failed to parse Hyprland binds JSON")?;
+    let active_sub = active_submap
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+
+    let mut out = Vec::with_capacity(binds.len());
+    for b in binds {
+        if b.mouse || b.key.trim().to_ascii_lowercase().starts_with("mouse") {
+            continue;
+        }
+        let sub = b.submap.trim();
+        let submap_active =
+            sub.is_empty() || is_submap_universal(&b.submap_universal) || active_sub == Some(sub);
+        if !submap_active {
+            continue;
+        }
+        let desc = if !b.description.trim().is_empty() {
+            b.description.trim().to_string()
+        } else {
+            b.dispatcher.trim().to_string()
+        };
+        let mut mods = b.modmask & MOD_MASK;
+        if b.catch_all {
+            out.push(CompositorBinding {
+                modmask: mods,
+                key: None,
+                catch_all: true,
+                description: desc,
+            });
+            continue;
+        }
+        let key_opt = if !b.key.trim().is_empty() {
+            match parse_hyprland_key_name(&b.key) {
+                Some((k, extra)) => {
+                    mods |= extra;
+                    Some(k)
+                }
+                None => {
+                    // Key our uinput parser cannot emit (e.g. XF86AudioRaiseVolume).
+                    if b.keycode >= 8 {
+                        Some(evdev::Key::new((b.keycode - 8) as u16))
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        } else if b.keycode >= 8 {
+            Some(evdev::Key::new((b.keycode - 8) as u16))
+        } else if mods != 0 {
+            None
+        } else {
+            continue;
+        };
+        out.push(CompositorBinding {
+            modmask: mods,
+            key: key_opt,
+            catch_all: false,
+            description: desc,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_windows(
     clients_json: &[u8],
     active_address: Option<Option<&str>>,
@@ -544,6 +649,18 @@ impl CompositorBackend for HyprlandBackend {
 
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
         HyprlandBackend::cursor_pos(self).await.map(Some)
+    }
+
+    async fn key_bindings(&self) -> Result<Option<Vec<CompositorBinding>>> {
+        let bytes = self.query_json_bytes("binds").await?;
+        let active_submap = match self.query_json_bytes("submap").await {
+            Ok(raw) => serde_json::from_slice::<String>(&raw)
+                .ok()
+                .or_else(|| Some(String::from_utf8_lossy(&raw).trim().to_string())),
+            Err(_) => None,
+        };
+        let parsed = parse_hyprland_binds_json(&bytes, active_submap.as_deref())?;
+        Ok(Some(parsed))
     }
 
     fn supports_window_events(&self) -> bool {
@@ -1221,6 +1338,75 @@ mod tests {
                 title: "Renamed Title".into(),
                 workspace: "9".into(),
             }
+        );
+    }
+
+    #[test]
+    fn parses_recorded_hyprland_binds_json_including_ctrl_alt_t_keycodes_and_submaps() {
+        let recorded = br#"[
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 12, "submap": "", "submap_universal": "false",
+                "key": "T", "keycode": 0, "catch_all": false,
+                "description": "Open Select Window Menu",
+                "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "90"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 8, "submap": "", "submap_universal": "false",
+                "key": "", "keycode": 33, "catch_all": false,
+                "description": "Keycode Alt+P",
+                "dispatcher": "exec", "arg": "launcher"
+            },
+            {
+                "locked": false, "mouse": true, "release": false, "repeat": false,
+                "modmask": 64, "submap": "", "submap_universal": "false",
+                "key": "mouse:272", "keycode": 0, "catch_all": false,
+                "description": "Move window",
+                "dispatcher": "movewindow", "arg": ""
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 0, "submap": "", "submap_universal": "false",
+                "key": "XF86AudioRaiseVolume", "keycode": 0, "catch_all": false,
+                "description": "Raise volume",
+                "dispatcher": "exec", "arg": "wpctl"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 0, "submap": "resize", "submap_universal": "false",
+                "key": "Escape", "keycode": 0, "catch_all": false,
+                "description": "Exit resize submap",
+                "dispatcher": "submap", "arg": "reset"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 4, "submap": "resize", "submap_universal": "true",
+                "key": "F12", "keycode": 0, "catch_all": false,
+                "description": "Universal kill",
+                "dispatcher": "exec", "arg": "panic"
+            }
+        ]"#;
+
+        // Default submap: includes Ctrl+Alt+T, Alt+code:33 (KEY_P), and submap_universal Ctrl+F12;
+        // excludes mouse, XF86 media key, and inactive `resize` submap's Escape.
+        let default_binds = parse_hyprland_binds_json(recorded, Some("default")).unwrap();
+        assert_eq!(default_binds.len(), 3, "{default_binds:?}");
+        assert_eq!(default_binds[0].modmask, 12);
+        assert_eq!(default_binds[0].key, Some(evdev::Key::KEY_T));
+        assert_eq!(default_binds[0].description, "Open Select Window Menu");
+        assert_eq!(default_binds[1].modmask, 8);
+        assert_eq!(default_binds[1].key, Some(evdev::Key::KEY_P));
+        assert_eq!(default_binds[2].modmask, 4);
+        assert_eq!(default_binds[2].key, Some(evdev::Key::KEY_F12));
+
+        // When `resize` submap IS active, Escape is also included.
+        let resize_binds = parse_hyprland_binds_json(recorded, Some("resize")).unwrap();
+        assert_eq!(resize_binds.len(), 4);
+        assert!(
+            resize_binds
+                .iter()
+                .any(|b| b.key == Some(evdev::Key::KEY_ESC))
         );
     }
 }

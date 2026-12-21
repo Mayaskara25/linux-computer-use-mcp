@@ -15,7 +15,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
-use crate::activity::PendingPrompt;
+use crate::activity::{HandoverCandidate, PendingPrompt, PromptKind};
 use crate::overlay::protocol::{
     BubbleSpec, BubbleStatus, DrawShape, DrawSpec, ImageSpec, TextSpec,
 };
@@ -100,7 +100,15 @@ pub const CANVAS_AGENT_TAG: &str = "agent";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptButton {
     Allow,
+    Handover,
     Deny,
+}
+
+/// Interactive buttons on the `linux-desktop-mcp handover` session-picker card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerButton {
+    Select(usize),
+    Cancel,
 }
 
 /// Computed logical layout of a screen-request prompt surface.
@@ -108,25 +116,94 @@ pub enum PromptButton {
 pub struct PromptLayout {
     pub width: u32,
     pub height: u32,
-    pub allow_rect: LogicalRect,
+    pub allow_rect: Option<LogicalRect>,
+    pub handover_rect: Option<LogicalRect>,
     pub deny_rect: LogicalRect,
     pub bar_rect: Option<LogicalRect>,
     header_y: i32,
     window_y: i32,
     reason_y: i32,
-    steps_y: i32,
+    estimate_y: Option<i32>,
+    steps_y: Option<i32>,
     bar_label_y: Option<i32>,
 }
 
 impl PromptLayout {
     pub fn hit_test(&self, x: f64, y: f64) -> Option<PromptButton> {
-        if self.allow_rect.contains(x, y) {
+        if self.allow_rect.is_some_and(|r| r.contains(x, y)) {
             Some(PromptButton::Allow)
+        } else if self.handover_rect.is_some_and(|r| r.contains(x, y)) {
+            Some(PromptButton::Handover)
         } else if self.deny_rect.contains(x, y) {
             Some(PromptButton::Deny)
         } else {
             None
         }
+    }
+
+    /// Interactive button rects forming the surface's Wayland input region (everything else is
+    /// click-through).
+    pub fn input_rects(&self) -> Vec<LogicalRect> {
+        let mut rects = Vec::with_capacity(3);
+        if let Some(r) = self.allow_rect {
+            rects.push(r);
+        }
+        if let Some(r) = self.handover_rect {
+            rects.push(r);
+        }
+        rects.push(self.deny_rect);
+        rects
+    }
+}
+
+/// Computed logical layout of the handover status badge (includes clickable Take back button).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoverBadgeLayout {
+    pub width: u32,
+    pub height: u32,
+    pub takeback_rect: LogicalRect,
+}
+
+/// Computed logical layout of the `linux-desktop-mcp handover` session-picker card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerLayout {
+    pub width: u32,
+    pub height: u32,
+    pub row_rects: Vec<LogicalRect>,
+    pub cancel_rect: LogicalRect,
+    header_y: i32,
+    subtitle_y: i32,
+}
+
+impl PickerLayout {
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<PickerButton> {
+        for (i, r) in self.row_rects.iter().enumerate() {
+            if r.contains(x, y) {
+                return Some(PickerButton::Select(i));
+            }
+        }
+        if self.cancel_rect.contains(x, y) {
+            Some(PickerButton::Cancel)
+        } else {
+            None
+        }
+    }
+
+    pub fn input_rects(&self) -> Vec<LogicalRect> {
+        let mut rects = self.row_rects.clone();
+        rects.push(self.cancel_rect);
+        rects
+    }
+}
+
+/// Human-friendly duration label for handover estimates (e.g. `~3 min`, `~45 s`).
+pub fn format_estimate_duration(secs: u64) -> String {
+    if secs >= 90 {
+        format!("~{} min", secs.saturating_add(30) / 60)
+    } else if secs >= 60 {
+        "~1 min".to_string()
+    } else {
+        format!("~{} s", secs.max(1))
     }
 }
 
@@ -414,7 +491,93 @@ impl CanvasRenderer {
         Self::copy_pixmap_to_argb8888(&pixmap, dst);
     }
 
-    /// Compute logical layout and button hitboxes for the interactive Allow/Deny prompt card.
+    /// Compute logical layout for the active-handover badge (top status line + clickable Take back
+    /// button whose rect is the surface's sole input region).
+    pub fn layout_handover_badge(&mut self, text: &str) -> HandoverBadgeLayout {
+        const TAKEBACK_LABEL: &str = "Take back: SUPER+SHIFT+H or click here";
+        let (tw, _) = self.measure_text(text, None, 13.0, 18.0, true);
+        let (bw_txt, _) = self.measure_text(TAKEBACK_LABEL, None, 12.0, 16.0, true);
+        let pad_x = 14.0;
+        let top_w = pad_x * 2.0 + 8.0 + 8.0 + tw;
+        let btn_w = (bw_txt + 24.0).ceil() as i32;
+        let w = (top_w.ceil() as i32).max(btn_w + 24).max(260) as u32;
+        let btn_h = 26;
+        let takeback_rect = LogicalRect::new(12, 34, w as i32 - 24, btn_h);
+        HandoverBadgeLayout {
+            width: w,
+            height: 68,
+            takeback_rect,
+        }
+    }
+
+    /// Render the active-handover badge with estimate text and clickable Take back button.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_handover_badge(
+        &mut self,
+        dst: &mut [u8],
+        layout: &HandoverBadgeLayout,
+        scale: u32,
+        rgb: [u8; 3],
+        text: &str,
+        hovered: bool,
+    ) {
+        const TAKEBACK_LABEL: &str = "Take back: SUPER+SHIFT+H or click here";
+        let s_u = scale.max(1);
+        let s = s_u as f32;
+        let (bw, bh) = (layout.width * s_u, layout.height * s_u);
+        let Some(mut pixmap) = Pixmap::new(bw, bh) else {
+            return;
+        };
+        let (wf, hf) = (bw as f32, bh as f32);
+        Self::fill_rounded_rect(
+            &mut pixmap,
+            0.0,
+            0.0,
+            wf,
+            hf,
+            12.0 * s,
+            Color::from_rgba8(rgb[0], rgb[1], rgb[2], 245),
+        );
+        Self::stroke_rounded_rect(
+            &mut pixmap,
+            0.5 * s,
+            0.5 * s,
+            wf - s,
+            hf - s,
+            11.5 * s,
+            1.0 * s,
+            Color::from_rgba8(255, 255, 255, 55),
+        );
+        Self::fill_circle(
+            &mut pixmap,
+            (14.0 + 4.0) * s,
+            18.0 * s,
+            4.0 * s,
+            Color::from_rgba8(255, 255, 255, 255),
+        );
+        self.draw_text(
+            &mut pixmap,
+            text,
+            14.0 + 8.0 + 8.0,
+            9.0,
+            None,
+            13.0,
+            18.0,
+            true,
+            [255, 255, 255, 255],
+            s,
+        );
+        let btn_bg = if hovered {
+            [0x18, 0x18, 0x1B, 255]
+        } else {
+            [0x27, 0x27, 0x2A, 235]
+        };
+        self.draw_button(&mut pixmap, layout.takeback_rect, TAKEBACK_LABEL, btn_bg, s);
+        Self::copy_pixmap_to_argb8888(&pixmap, dst);
+    }
+
+    /// Compute logical layout and button hitboxes for the interactive prompt card (step lease,
+    /// step lease with Let it finish, or handover request).
     pub fn layout_prompt(&mut self, prompt: &PendingPrompt) -> PromptLayout {
         const CARD_W: u32 = 420;
         const PAD: i32 = 16;
@@ -433,11 +596,24 @@ impl CanvasRenderer {
         let (_, reason_h) = self.measure_text(&prompt.reason, Some(CONTENT_W), 14.0, 19.0, false);
         y += (reason_h.ceil() as i32).min(96) + 10;
 
-        let steps_y = y;
-        let shown_steps = prompt.steps.len().min(6);
-        let step_lines = shown_steps + usize::from(prompt.steps.len() > shown_steps);
-        let steps_h = (step_lines.max(1) as i32) * 18 + 12;
-        y += steps_h + 10;
+        let steps_y = if prompt.kind == PromptKind::Steps {
+            let sy = y;
+            let shown_steps = prompt.steps.len().min(6);
+            let step_lines = shown_steps + usize::from(prompt.steps.len() > shown_steps);
+            let steps_h = (step_lines.max(1) as i32) * 18 + 12;
+            y += steps_h + 10;
+            Some(sy)
+        } else {
+            None
+        };
+
+        let estimate_y = if prompt.kind == PromptKind::Handover || prompt.estimate_s.is_some() {
+            let ey = y;
+            y += 22;
+            Some(ey)
+        } else {
+            None
+        };
 
         let (bar_label_y, bar_rect) = if prompt.deadline_ms.is_some() {
             let label_y = y;
@@ -450,27 +626,53 @@ impl CanvasRenderer {
         };
 
         let btn_h = 34;
-        let btn_gap = 10;
-        let btn_w = (CARD_W as i32 - PAD * 2 - btn_gap) / 2;
-        let allow_rect = LogicalRect::new(PAD, y, btn_w, btn_h);
-        let deny_rect = LogicalRect::new(PAD + btn_w + btn_gap, y, btn_w, btn_h);
+        let (allow_rect, handover_rect, deny_rect) = if prompt.kind == PromptKind::Handover {
+            let btn_gap = 10;
+            let btn_w = (CARD_W as i32 - PAD * 2 - btn_gap) / 2;
+            (
+                None,
+                Some(LogicalRect::new(PAD, y, btn_w, btn_h)),
+                LogicalRect::new(PAD + btn_w + btn_gap, y, btn_w, btn_h),
+            )
+        } else if prompt.offer_handover {
+            let btn_gap = 8;
+            let avail = CARD_W as i32 - PAD * 2 - btn_gap * 2;
+            let w_allow = avail * 30 / 100;
+            let w_ho = avail * 42 / 100;
+            let w_deny = avail - w_allow - w_ho;
+            (
+                Some(LogicalRect::new(PAD, y, w_allow, btn_h)),
+                Some(LogicalRect::new(PAD + w_allow + btn_gap, y, w_ho, btn_h)),
+                LogicalRect::new(PAD + w_allow + btn_gap + w_ho + btn_gap, y, w_deny, btn_h),
+            )
+        } else {
+            let btn_gap = 10;
+            let btn_w = (CARD_W as i32 - PAD * 2 - btn_gap) / 2;
+            (
+                Some(LogicalRect::new(PAD, y, btn_w, btn_h)),
+                None,
+                LogicalRect::new(PAD + btn_w + btn_gap, y, btn_w, btn_h),
+            )
+        };
         y += btn_h + PAD;
 
         PromptLayout {
             width: CARD_W,
             height: y.max(140) as u32,
             allow_rect,
+            handover_rect,
             deny_rect,
             bar_rect,
             header_y,
             window_y,
             reason_y,
+            estimate_y,
             steps_y,
             bar_label_y,
         }
     }
 
-    /// Render the Allow/Deny prompt card into a Wayland ARGB8888 buffer of
+    /// Render the interactive prompt card into a Wayland ARGB8888 buffer of
     /// `(layout.width * scale) x (layout.height * scale)` device pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn render_prompt(
@@ -522,9 +724,14 @@ impl CanvasRenderer {
             5.0 * s,
             Color::from_rgba8(border_rgb[0], border_rgb[1], border_rgb[2], 255),
         );
+        let header_title = if prompt.kind == PromptKind::Handover {
+            "Screen handover requested"
+        } else {
+            "Screen access requested"
+        };
         self.draw_text(
             &mut pixmap,
-            "Screen access requested",
+            header_title,
             pad + 16.0,
             layout.header_y as f32,
             Some(content_w - 16.0),
@@ -563,48 +770,73 @@ impl CanvasRenderer {
             s,
         );
 
-        // Steps box.
-        let shown_steps = prompt.steps.len().min(6);
-        let step_lines = shown_steps + usize::from(prompt.steps.len() > shown_steps);
-        let box_h = (step_lines.max(1) as f32) * 18.0 + 12.0;
-        Self::fill_rounded_rect(
-            &mut pixmap,
-            pad * s,
-            layout.steps_y as f32 * s,
-            content_w * s,
-            box_h * s,
-            6.0 * s,
-            Color::from_rgba8(0x27, 0x27, 0x2A, 230),
-        );
-        let mut sy = layout.steps_y as f32 + 6.0;
-        for (i, step) in prompt.steps.iter().take(shown_steps).enumerate() {
-            let line = format!("{}. {step}", i + 1);
-            self.draw_text(
+        // Steps box (for step requests).
+        if let Some(steps_y) = layout.steps_y {
+            let shown_steps = prompt.steps.len().min(6);
+            let step_lines = shown_steps + usize::from(prompt.steps.len() > shown_steps);
+            let box_h = (step_lines.max(1) as f32) * 18.0 + 12.0;
+            Self::fill_rounded_rect(
                 &mut pixmap,
-                &line,
-                pad + 8.0,
-                sy,
-                Some(content_w - 16.0),
-                12.0,
-                18.0,
-                false,
-                [0xE4, 0xE4, 0xE7, 255],
-                s,
+                pad * s,
+                steps_y as f32 * s,
+                content_w * s,
+                box_h * s,
+                6.0 * s,
+                Color::from_rgba8(0x27, 0x27, 0x2A, 230),
             );
-            sy += 18.0;
+            let mut sy = steps_y as f32 + 6.0;
+            for (i, step) in prompt.steps.iter().take(shown_steps).enumerate() {
+                let line = format!("{}. {step}", i + 1);
+                self.draw_text(
+                    &mut pixmap,
+                    &line,
+                    pad + 8.0,
+                    sy,
+                    Some(content_w - 16.0),
+                    12.0,
+                    18.0,
+                    false,
+                    [0xE4, 0xE4, 0xE7, 255],
+                    s,
+                );
+                sy += 18.0;
+            }
+            if prompt.steps.len() > shown_steps {
+                let more = format!("+{} more step(s)", prompt.steps.len() - shown_steps);
+                self.draw_text(
+                    &mut pixmap,
+                    &more,
+                    pad + 8.0,
+                    sy,
+                    Some(content_w - 16.0),
+                    12.0,
+                    18.0,
+                    false,
+                    [0xA1, 0xA1, 0xAA, 255],
+                    s,
+                );
+            }
         }
-        if prompt.steps.len() > shown_steps {
-            let more = format!("+{} more step(s)", prompt.steps.len() - shown_steps);
+
+        // Estimate text (for handover requests, or step requests carrying estimate_s).
+        if let Some(est_y) = layout.estimate_y {
+            let est_label = match prompt.estimate_s {
+                Some(secs) => format!(
+                    "Agent estimates {} (updatable; take back anytime)",
+                    format_estimate_duration(secs)
+                ),
+                None => "Handover mode: agent will state an estimate (take back anytime)".into(),
+            };
             self.draw_text(
                 &mut pixmap,
-                &more,
-                pad + 8.0,
-                sy,
-                Some(content_w - 16.0),
+                &est_label,
+                pad,
+                est_y as f32,
+                Some(content_w),
                 12.0,
-                18.0,
+                16.0,
                 false,
-                [0xA1, 0xA1, 0xAA, 255],
+                [0xFD, 0xBA, 0x74, 255],
                 s,
             );
         }
@@ -648,24 +880,219 @@ impl CanvasRenderer {
             }
         }
 
-        // Allow & Deny buttons.
-        self.draw_button(
-            &mut pixmap,
-            layout.allow_rect,
-            "Allow",
-            if hovered == Some(PromptButton::Allow) {
-                [0x22, 0xC5, 0x5E, 255]
+        // Buttons: Allow (steps), Hand over / Let it finish (handover), Deny.
+        if let Some(rect) = layout.allow_rect {
+            self.draw_button(
+                &mut pixmap,
+                rect,
+                "Allow",
+                if hovered == Some(PromptButton::Allow) {
+                    [0x22, 0xC5, 0x5E, 255]
+                } else {
+                    [0x16, 0xA3, 0x4A, 255]
+                },
+                s,
+            );
+        }
+        if let Some(rect) = layout.handover_rect {
+            let (label, bg) = if prompt.kind == PromptKind::Handover {
+                (
+                    "Hand over",
+                    if hovered == Some(PromptButton::Handover) {
+                        [0x22, 0xC5, 0x5E, 255]
+                    } else {
+                        [0x16, 0xA3, 0x4A, 255]
+                    },
+                )
             } else {
-                [0x16, 0xA3, 0x4A, 255]
-            },
-            s,
-        );
+                (
+                    "Let it finish",
+                    if hovered == Some(PromptButton::Handover) {
+                        [0xF9, 0x73, 0x16, 255]
+                    } else {
+                        [0xEA, 0x58, 0x0C, 255]
+                    },
+                )
+            };
+            self.draw_button(&mut pixmap, rect, label, bg, s);
+        }
         self.draw_button(
             &mut pixmap,
             layout.deny_rect,
             "Deny",
             if hovered == Some(PromptButton::Deny) {
                 [0xDC, 0x26, 0x26, 255]
+            } else {
+                [0x3F, 0x3F, 0x46, 255]
+            },
+            s,
+        );
+
+        Self::copy_pixmap_to_argb8888(&pixmap, dst);
+    }
+
+    /// Compute logical layout for the `linux-desktop-mcp handover` session-picker card.
+    pub fn layout_picker(&mut self, candidates: &[HandoverCandidate]) -> PickerLayout {
+        const CARD_W: u32 = 420;
+        const PAD: i32 = 16;
+        const ROW_H: i32 = 48;
+        const ROW_GAP: i32 = 8;
+
+        let mut y = PAD;
+        let header_y = y;
+        y += 22;
+        let subtitle_y = y;
+        y += 22;
+
+        let shown = candidates.len().min(6);
+        let mut row_rects = Vec::with_capacity(shown);
+        for _ in 0..shown {
+            row_rects.push(LogicalRect::new(PAD, y, CARD_W as i32 - PAD * 2, ROW_H));
+            y += ROW_H + ROW_GAP;
+        }
+        y += 4;
+        let cancel_rect = LogicalRect::new(PAD, y, CARD_W as i32 - PAD * 2, 32);
+        y += 32 + PAD;
+
+        PickerLayout {
+            width: CARD_W,
+            height: y.max(120) as u32,
+            row_rects,
+            cancel_rect,
+            header_y,
+            subtitle_y,
+        }
+    }
+
+    /// Render the `linux-desktop-mcp handover` session-picker card into an ARGB8888 buffer.
+    pub fn render_picker(
+        &mut self,
+        dst: &mut [u8],
+        layout: &PickerLayout,
+        scale: u32,
+        candidates: &[HandoverCandidate],
+        hovered: Option<PickerButton>,
+    ) {
+        let s_u = scale.max(1);
+        let s = s_u as f32;
+        let (bw, bh) = (layout.width * s_u, layout.height * s_u);
+        let Some(mut pixmap) = Pixmap::new(bw, bh) else {
+            return;
+        };
+        let (wf, hf) = (bw as f32, bh as f32);
+        let pad = 16.0;
+        let content_w = layout.width as f32 - pad * 2.0;
+
+        Self::fill_rounded_rect(
+            &mut pixmap,
+            1.0 * s,
+            1.0 * s,
+            wf - 2.0 * s,
+            hf - 2.0 * s,
+            12.0 * s,
+            Color::from_rgba8(0x18, 0x18, 0x1B, 245),
+        );
+        Self::stroke_rounded_rect(
+            &mut pixmap,
+            1.5 * s,
+            1.5 * s,
+            wf - 3.0 * s,
+            hf - 3.0 * s,
+            11.5 * s,
+            2.0 * s,
+            Color::from_rgba8(0xF5, 0x9E, 0x0B, 255),
+        );
+
+        Self::fill_circle(
+            &mut pixmap,
+            (pad + 5.0) * s,
+            (layout.header_y as f32 + 9.0) * s,
+            5.0 * s,
+            Color::from_rgba8(0xF5, 0x9E, 0x0B, 255),
+        );
+        self.draw_text(
+            &mut pixmap,
+            "Hand over screen to an agent",
+            pad + 16.0,
+            layout.header_y as f32,
+            Some(content_w - 16.0),
+            14.0,
+            19.0,
+            true,
+            [0xFE, 0xF3, 0xC7, 255],
+            s,
+        );
+        self.draw_text(
+            &mut pixmap,
+            "Click a session to switch to its window and hand over control:",
+            pad,
+            layout.subtitle_y as f32,
+            Some(content_w),
+            11.5,
+            16.0,
+            false,
+            [0xA1, 0xA1, 0xAA, 255],
+            s,
+        );
+
+        for (i, (rect, cand)) in layout.row_rects.iter().zip(candidates.iter()).enumerate() {
+            let is_hov = hovered == Some(PickerButton::Select(i));
+            let bg = if is_hov {
+                Color::from_rgba8(0xEA, 0x58, 0x0C, 255)
+            } else {
+                Color::from_rgba8(0x27, 0x27, 0x2A, 240)
+            };
+            Self::fill_rounded_rect(
+                &mut pixmap,
+                rect.x as f32 * s,
+                rect.y as f32 * s,
+                rect.width as f32 * s,
+                rect.height as f32 * s,
+                8.0 * s,
+                bg,
+            );
+            let top = format!("{} · {}", cand.client, cand.window_label);
+            let sub = if cand.last_action.is_empty() {
+                "Connected session".to_string()
+            } else {
+                format!("Last: {}", cand.last_action)
+            };
+            self.draw_text(
+                &mut pixmap,
+                &top,
+                rect.x as f32 + 10.0,
+                rect.y as f32 + 6.0,
+                Some(rect.width as f32 - 20.0),
+                12.5,
+                17.0,
+                true,
+                [0xFA, 0xFA, 0xFA, 255],
+                s,
+            );
+            self.draw_text(
+                &mut pixmap,
+                &sub,
+                rect.x as f32 + 10.0,
+                rect.y as f32 + 25.0,
+                Some(rect.width as f32 - 20.0),
+                11.0,
+                15.0,
+                false,
+                if is_hov {
+                    [0xFE, 0xF3, 0xC7, 255]
+                } else {
+                    [0xA1, 0xA1, 0xAA, 255]
+                },
+                s,
+            );
+        }
+
+        self.draw_button(
+            &mut pixmap,
+            layout.cancel_rect,
+            "Cancel",
+            if hovered == Some(PickerButton::Cancel) {
+                [0x52, 0x52, 0x5B, 255]
             } else {
                 [0x3F, 0x3F, 0x46, 255]
             },
@@ -1691,6 +2118,9 @@ mod tests {
             created_ms: 1000,
             deadline_ms,
             daemon_pid: 42,
+            kind: PromptKind::Steps,
+            estimate_s: None,
+            offer_handover: false,
         }
     }
 
@@ -1701,13 +2131,15 @@ mod tests {
         assert_eq!(layout.width, 420);
         assert!(layout.height >= 180);
         assert!(layout.bar_rect.is_some());
+        let allow_rect = layout.allow_rect.expect("step prompt has Allow button");
+        assert!(layout.handover_rect.is_none());
         // Buttons do not overlap and stay inside the surface bounds.
-        assert!(layout.allow_rect.x + layout.allow_rect.width < layout.deny_rect.x);
+        assert!(allow_rect.x + allow_rect.width < layout.deny_rect.x);
         assert!(layout.deny_rect.x + layout.deny_rect.width <= layout.width as i32);
-        assert!(layout.allow_rect.y + layout.allow_rect.height <= layout.height as i32);
+        assert!(allow_rect.y + allow_rect.height <= layout.height as i32);
 
-        let ax = f64::from(layout.allow_rect.x + layout.allow_rect.width / 2);
-        let ay = f64::from(layout.allow_rect.y + layout.allow_rect.height / 2);
+        let ax = f64::from(allow_rect.x + allow_rect.width / 2);
+        let ay = f64::from(allow_rect.y + allow_rect.height / 2);
         let dx = f64::from(layout.deny_rect.x + layout.deny_rect.width / 2);
         let dy = f64::from(layout.deny_rect.y + layout.deny_rect.height / 2);
         assert_eq!(layout.hit_test(ax, ay), Some(PromptButton::Allow));
@@ -1882,5 +2314,131 @@ mod tests {
         let p = ((iy * il.width + ix) * 4) as usize;
         assert_eq!(ibuf[p + 3], 255);
         assert_eq!(ibuf[p + 2], 0x22); // R in BGRA
+    }
+
+    #[test]
+    fn handover_prompt_let_it_finish_badge_and_picker_layouts_hit_test() {
+        let mut r = CanvasRenderer::new();
+
+        // 1. Handover request card: Hand over / Deny (no Allow button).
+        let ho_prompt = PendingPrompt {
+            request_id: "r2".into(),
+            reason: "Upload video and complete multi-step dialog".into(),
+            window_label: "firefox — YouTube Studio".into(),
+            steps: Vec::new(),
+            created_ms: 1000,
+            deadline_ms: None,
+            daemon_pid: 42,
+            kind: PromptKind::Handover,
+            estimate_s: Some(180),
+            offer_handover: false,
+        };
+        let ho_layout = r.layout_prompt(&ho_prompt);
+        assert!(ho_layout.allow_rect.is_none());
+        let ho_btn = ho_layout.handover_rect.expect("Hand over button");
+        assert!(ho_btn.x + ho_btn.width < ho_layout.deny_rect.x);
+        assert_eq!(ho_layout.input_rects().len(), 2);
+        assert_eq!(
+            ho_layout.hit_test(
+                f64::from(ho_btn.x + ho_btn.width / 2),
+                f64::from(ho_btn.y + ho_btn.height / 2)
+            ),
+            Some(PromptButton::Handover)
+        );
+        let mut buf = vec![0u8; (ho_layout.width * ho_layout.height * 4) as usize];
+        r.render_prompt(
+            &mut buf,
+            &ho_layout,
+            1,
+            &ho_prompt,
+            None,
+            Some(PromptButton::Handover),
+            [0xF5, 0x9E, 0x0B],
+        );
+        assert_eq!(buf[3], 0);
+
+        // 2. Step prompt with Let it finish: Allow / Let it finish / Deny (3 non-overlapping buttons).
+        let mut three_prompt = sample_prompt(None);
+        three_prompt.offer_handover = true;
+        let three_layout = r.layout_prompt(&three_prompt);
+        let a = three_layout.allow_rect.expect("Allow");
+        let h = three_layout.handover_rect.expect("Let it finish");
+        let d = three_layout.deny_rect;
+        assert!(a.x + a.width < h.x);
+        assert!(h.x + h.width < d.x);
+        assert!(d.x + d.width <= three_layout.width as i32);
+        assert_eq!(three_layout.input_rects().len(), 3);
+        assert_eq!(
+            three_layout.hit_test(f64::from(a.x + a.width / 2), f64::from(a.y + a.height / 2)),
+            Some(PromptButton::Allow)
+        );
+        assert_eq!(
+            three_layout.hit_test(f64::from(h.x + h.width / 2), f64::from(h.y + h.height / 2)),
+            Some(PromptButton::Handover)
+        );
+        assert_eq!(
+            three_layout.hit_test(f64::from(d.x + d.width / 2), f64::from(d.y + d.height / 2)),
+            Some(PromptButton::Deny)
+        );
+
+        // 3. Handover badge with Take back button.
+        let badge_text = "AGENT HAS THE SCREEN · agent estimates ~3 min left, updated 20 s ago";
+        let bl = r.layout_handover_badge(badge_text);
+        assert!(bl.takeback_rect.x + bl.takeback_rect.width <= bl.width as i32);
+        assert!(bl.takeback_rect.y + bl.takeback_rect.height <= bl.height as i32);
+        let mut bbuf = vec![0u8; (bl.width * bl.height * 4) as usize];
+        r.render_handover_badge(&mut bbuf, &bl, 1, [0xEA, 0x58, 0x0C], badge_text, true);
+        let mid = (((bl.height / 2) * bl.width + bl.width / 2) * 4) as usize;
+        assert!(bbuf[mid + 3] > 200);
+
+        // 4. Session picker card.
+        let cands = vec![
+            HandoverCandidate {
+                daemon_pid: 100,
+                session_id: 1,
+                client: "claude-code".into(),
+                window_id: "0x1".into(),
+                window_label: "firefox — Studio".into(),
+                last_action: "press btn \"Next\"".into(),
+            },
+            HandoverCandidate {
+                daemon_pid: 100,
+                session_id: 2,
+                client: "saathi".into(),
+                window_id: "0x2".into(),
+                window_label: "gtk4_app — Form".into(),
+                last_action: "snapshot".into(),
+            },
+        ];
+        let pl = r.layout_picker(&cands);
+        assert_eq!(pl.row_rects.len(), 2);
+        assert_eq!(pl.input_rects().len(), 3);
+        let r0 = pl.row_rects[0];
+        let r1 = pl.row_rects[1];
+        assert!(r0.y + r0.height < r1.y);
+        assert_eq!(
+            pl.hit_test(
+                f64::from(r0.x + r0.width / 2),
+                f64::from(r0.y + r0.height / 2)
+            ),
+            Some(PickerButton::Select(0))
+        );
+        assert_eq!(
+            pl.hit_test(
+                f64::from(r1.x + r1.width / 2),
+                f64::from(r1.y + r1.height / 2)
+            ),
+            Some(PickerButton::Select(1))
+        );
+        assert_eq!(
+            pl.hit_test(
+                f64::from(pl.cancel_rect.x + pl.cancel_rect.width / 2),
+                f64::from(pl.cancel_rect.y + pl.cancel_rect.height / 2)
+            ),
+            Some(PickerButton::Cancel)
+        );
+        let mut pbuf = vec![0u8; (pl.width * pl.height * 4) as usize];
+        r.render_picker(&mut pbuf, &pl, 1, &cands, Some(PickerButton::Select(0)));
+        assert_eq!(pbuf[3], 0);
     }
 }

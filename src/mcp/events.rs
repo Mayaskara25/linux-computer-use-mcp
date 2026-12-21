@@ -156,6 +156,55 @@ pub fn screen_request_notification(snap: &ScreenRequestSnapshot) -> Value {
     event_notification(Value::Object(params))
 }
 
+/// Lifecycle state emitted on `screen.handover` events (`docs/PROTOCOL.md` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoverEventState {
+    Offered,
+    Granted,
+    Estimate,
+    Ended,
+}
+
+impl HandoverEventState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offered => "offered",
+            Self::Granted => "granted",
+            Self::Estimate => "estimate",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// Payload for an owner-scoped `screen.handover` event.
+#[derive(Debug, Clone)]
+pub struct HandoverEvent {
+    pub session_id: u64,
+    pub request_id: String,
+    pub window_id: String,
+    pub state: HandoverEventState,
+    pub estimate_s: Option<u64>,
+    pub reason: Option<String>,
+    pub note: String,
+}
+
+pub fn screen_handover_notification(ev: &HandoverEvent) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("topic".into(), json!(TOPIC_SCREEN));
+    params.insert("type".into(), json!("screen.handover"));
+    params.insert("request_id".into(), json!(ev.request_id));
+    params.insert("window_id".into(), json!(ev.window_id));
+    params.insert("state".into(), json!(ev.state.as_str()));
+    if let Some(est) = ev.estimate_s {
+        params.insert("estimate_s".into(), json!(est));
+    }
+    if let Some(reason) = &ev.reason {
+        params.insert("reason".into(), json!(reason));
+    }
+    params.insert("note".into(), json!(ev.note));
+    event_notification(Value::Object(params))
+}
+
 pub fn overlay_choice_notification(id: &str, choice: &str) -> Value {
     event_notification(json!({
         "topic": TOPIC_OVERLAY,
@@ -419,6 +468,21 @@ impl EventBroker {
         };
         if let Some(ch) = target {
             ch.push(screen_request_notification(snap));
+        }
+    }
+
+    /// Publish a `screen.handover` lifecycle event (`offered`, `granted`, `estimate`, `ended`)
+    /// to the owning session ONLY if it subscribed to `"screen"`.
+    pub fn publish_handover_event(&self, ev: &HandoverEvent) {
+        let target: Option<Arc<SessionEventChannel>> = {
+            let st = self.lock();
+            st.sessions
+                .get(&ev.session_id)
+                .filter(|s| s.topics.contains(TOPIC_SCREEN))
+                .map(|s| Arc::clone(&s.channel))
+        };
+        if let Some(ch) = target {
+            ch.push(screen_handover_notification(ev));
         }
     }
 

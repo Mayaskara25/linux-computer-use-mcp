@@ -6,11 +6,11 @@
 //! directory blocks every mutating tool in every process.
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,8 +57,18 @@ impl State {
     }
 }
 
+/// Kind of interactive screen-access prompt shown by the overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptKind {
+    #[default]
+    Steps,
+    Handover,
+}
+
 /// Metadata for a pending screen request published in `state-<pid>.json` so the overlay
-/// (and notification fallback) can display the Allow/Deny prompt and optional deadline bar.
+/// (and notification fallback) can display the Allow/Deny (or Hand over/Let it finish) prompt
+/// and optional deadline bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPrompt {
     pub request_id: String,
@@ -73,16 +83,56 @@ pub struct PendingPrompt {
     pub deadline_ms: Option<u64>,
     /// Daemon PID owning this request (routes approval over `approve-<pid>.sock`).
     pub daemon_pid: u32,
+    /// `steps` (default) or `handover` (`mode: "handover"` request).
+    #[serde(default)]
+    pub kind: PromptKind,
+    /// Agent-stated estimate in seconds (always set for `Handover`; optional for `Steps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_s: Option<u64>,
+    /// For `Steps` requests: when true, show a third **Let it finish** button (set when
+    /// `estimate_s` was supplied or after 2 approved step requests within 5 minutes for the same
+    /// window).
+    #[serde(default)]
+    pub offer_handover: bool,
 }
 
-/// Metadata for an active screen lease published in `state-<pid>.json` so the overlay
-/// can show the solid orange border plus countdown badge.
+/// Metadata for an active screen lease or handover published in `state-<pid>.json` so the overlay
+/// can show the solid orange border plus countdown or handover estimate badge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveLease {
     pub request_id: String,
     pub window_label: String,
-    /// Wall-clock milliseconds (UNIX epoch) when the lease cap expires.
+    /// Wall-clock milliseconds (UNIX epoch) when the lease cap or current handover estimate expires.
     pub ends_at_ms: u64,
+    /// True when this is an interactive handover rather than a bounded step lease.
+    #[serde(default)]
+    pub handover: bool,
+    /// Daemon PID owning this lease/handover (routes Take back clicks over `approve-<pid>.sock`).
+    #[serde(default)]
+    pub daemon_pid: u32,
+    /// Wall-clock ms when the agent last set/updated `estimate_s` (`None` while awaiting initial
+    /// estimate on a user-offered handover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_updated_ms: Option<u64>,
+    /// Wall-clock ms when the handover hard-ends (estimate + 15 s grace, or 20 s initial window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_ends_at_ms: Option<u64>,
+    /// True while a user-offered handover is waiting for the agent's first `estimate_s`.
+    #[serde(default)]
+    pub awaiting_estimate: bool,
+}
+
+/// A connected agent session with a session window that the user can pick in the
+/// `linux-desktop-mcp handover` overlay card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverCandidate {
+    pub daemon_pid: u32,
+    pub session_id: u64,
+    pub client: String,
+    pub window_id: String,
+    pub window_label: String,
+    #[serde(default)]
+    pub last_action: String,
 }
 
 /// Contents of `state-<pid>.json`.
@@ -106,6 +156,13 @@ pub struct StateFile {
     pub pending_prompt: Option<PendingPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lease: Option<ActiveLease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handover_candidates: Vec<HandoverCandidate>,
+    /// Daemon-issued session-picker offer published while `linux-desktop-mcp handover` is showing
+    /// the picker card. The daemon itself is the sole source of truth for its token in memory;
+    /// this field only conveys the offer to the overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_picker: Option<PickerOffer>,
 }
 
 /// Combined view over all live server processes.
@@ -119,8 +176,12 @@ pub struct Aggregate {
     pub live: usize,
     /// Pending screen request to display in the overlay prompt, if any.
     pub pending_prompt: Option<PendingPrompt>,
-    /// Active screen lease for countdown display, if any.
+    /// Active screen lease or handover for badge display, if any.
     pub active_lease: Option<ActiveLease>,
+    /// Connected sessions with a window across all live daemons (for the handover picker card).
+    pub handover_candidates: Vec<HandoverCandidate>,
+    /// Active daemon-issued picker offers across all live daemons (for the overlay picker card).
+    pub pending_pickers: Vec<PickerOffer>,
 }
 
 impl Aggregate {
@@ -133,6 +194,8 @@ impl Aggregate {
             live: 0,
             pending_prompt: None,
             active_lease: None,
+            handover_candidates: Vec::new(),
+            pending_pickers: Vec::new(),
         }
     }
 }
@@ -180,7 +243,23 @@ fn aggregate_files_by(
         {
             best_lease = Some((f.last_activity_ms, l));
         }
+        agg.handover_candidates
+            .extend(f.handover_candidates.iter().cloned());
+        if let Some(pk) = &f.pending_picker
+            && !pk.token.is_empty()
+            && !pk.candidates.is_empty()
+        {
+            agg.pending_pickers.push(pk.clone());
+        }
     }
+    agg.handover_candidates
+        .sort_by_key(|c| (c.daemon_pid, c.session_id));
+    agg.pending_pickers.sort_by_key(|p| {
+        (
+            p.created_ms,
+            p.candidates.first().map_or(0, |c| c.daemon_pid),
+        )
+    });
     if let Some((eff, b)) = best {
         agg.state = eff;
         if eff != State::Idle {
@@ -316,6 +395,50 @@ pub fn ensure_dir(dir: &Path) -> Result<()> {
 
 pub fn stop_path(dir: &Path) -> PathBuf {
     dir.join("STOP")
+}
+
+/// How long a daemon-issued picker offer remains valid after `open_picker` creates it.
+pub const PICKER_OFFER_TTL_MS: u64 = 30_000;
+
+/// Pending picker card offer issued by a daemon in memory and published in its `state-<pid>.json`
+/// so the overlay displays the session picker card. Never trusted from disk by the daemon: the
+/// daemon validates `offer_handover` solely against its own in-memory issued offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickerOffer {
+    pub token: String,
+    pub created_ms: u64,
+    #[serde(default)]
+    pub candidates: Vec<HandoverCandidate>,
+}
+
+/// Generate a 128-bit random hex picker token (from `/dev/urandom`).
+pub fn generate_picker_token() -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !ok {
+        let hi = now_ms() ^ (u64::from(std::process::id()) << 32);
+        let lo = FALLBACK_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        bytes[..8].copy_from_slice(&hi.to_le_bytes());
+        bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// True when `offer` is within [`PICKER_OFFER_TTL_MS`] of `now` (and not bogusly far in the future).
+pub fn is_picker_offer_fresh(offer: &PickerOffer, now: u64) -> bool {
+    !offer.token.is_empty()
+        && offer.created_ms <= now.saturating_add(5_000)
+        && now.saturating_sub(offer.created_ms) <= PICKER_OFFER_TTL_MS
 }
 
 pub fn state_file_path(dir: &Path, pid: u32) -> PathBuf {
@@ -570,6 +693,8 @@ struct Data {
     linger_task_started: bool,
     pending_prompt: Option<PendingPrompt>,
     active_lease: Option<ActiveLease>,
+    handover_candidates: Vec<HandoverCandidate>,
+    pending_picker: Option<PickerOffer>,
 }
 
 impl Data {
@@ -622,6 +747,8 @@ impl Inner {
             start_time_ticks: self.start_time_ticks,
             pending_prompt: d.pending_prompt.clone(),
             active_lease: d.active_lease.clone(),
+            handover_candidates: d.handover_candidates.clone(),
+            pending_picker: d.pending_picker.clone(),
         };
         if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
@@ -776,6 +903,8 @@ impl ActivityTracker {
                 linger_task_started: false,
                 pending_prompt: None,
                 active_lease: None,
+                handover_candidates: Vec::new(),
+                pending_picker: None,
             }),
         });
         if publish {
@@ -919,7 +1048,7 @@ impl ActivityTracker {
         }
     }
 
-    /// Publish or clear an active screen lease in `state-<pid>.json`.
+    /// Publish or clear an active screen lease or handover in `state-<pid>.json`.
     pub fn set_active_lease(&self, lease: Option<ActiveLease>) {
         let should_spawn = {
             let mut d = self.inner.lock();
@@ -932,6 +1061,37 @@ impl ActivityTracker {
             d.active_lease = lease;
             d.last_activity = now_inst;
             d.last_activity_ms = now;
+            d.last_written = now_inst;
+            self.inner.write(&d);
+            spawn
+        };
+        if should_spawn && !crate::overlay::overlay_running(&self.inner.dir) {
+            spawn_overlay_detached(&self.inner.dir);
+        }
+    }
+
+    /// Publish the current daemon's connected sessions with a window (for the `handover` picker).
+    pub fn set_handover_candidates(&self, candidates: Vec<HandoverCandidate>) {
+        let mut d = self.inner.lock();
+        if d.handover_candidates == candidates {
+            return;
+        }
+        d.handover_candidates = candidates;
+        d.last_written = tokio::time::Instant::now();
+        self.inner.write(&d);
+    }
+
+    /// Publish or clear this daemon's active session-picker offer in `state-<pid>.json` (spawns
+    /// the overlay if not running so the picker card appears visibly on screen).
+    pub fn set_pending_picker(&self, picker: Option<PickerOffer>) {
+        let should_spawn = {
+            let mut d = self.inner.lock();
+            if d.pending_picker == picker {
+                return;
+            }
+            let now_inst = tokio::time::Instant::now();
+            let spawn = picker.is_some() && self.inner.maybe_mark_spawn_overlay(&mut d, now_inst);
+            d.pending_picker = picker;
             d.last_written = now_inst;
             self.inner.write(&d);
             spawn
@@ -1051,6 +1211,8 @@ mod tests {
             start_time_ticks: 0,
             pending_prompt: None,
             active_lease: None,
+            handover_candidates: Vec::new(),
+            pending_picker: None,
         }
     }
 
@@ -1165,6 +1327,8 @@ mod tests {
             start_time_ticks: my_start,
             pending_prompt: None,
             active_lease: None,
+            handover_candidates: Vec::new(),
+            pending_picker: None,
         };
         std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
 
@@ -1180,6 +1344,8 @@ mod tests {
             start_time_ticks: my_start,
             pending_prompt: None,
             active_lease: None,
+            handover_candidates: Vec::new(),
+            pending_picker: None,
         };
         write_state_file(&dir, &valid).unwrap();
 
@@ -1282,6 +1448,9 @@ mod tests {
             created_ms: 1000,
             deadline_ms: Some(6000),
             daemon_pid: std::process::id(),
+            kind: PromptKind::Steps,
+            estimate_s: None,
+            offer_handover: false,
         };
         t.set_pending_prompt(Some(prompt.clone()));
         let agg = aggregate(&dir);
@@ -1295,6 +1464,11 @@ mod tests {
             request_id: "r1".into(),
             window_label: "gtk4_app".into(),
             ends_at_ms: 12_000,
+            handover: false,
+            daemon_pid: std::process::id(),
+            estimate_updated_ms: None,
+            hard_ends_at_ms: None,
+            awaiting_estimate: false,
         };
         t.set_active_lease(Some(lease.clone()));
         let agg = aggregate(&dir);
