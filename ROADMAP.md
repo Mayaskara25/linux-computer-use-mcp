@@ -40,9 +40,9 @@ Two independent layers must work for a desktop to be "supported":
 | Screenshots | ✅ grim | ✅ grim | ⚠️ portal → ⏳ KWin ScreenShot2 | ⚠️ portal → ⏳ extension | ✅ |
 | Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify) | ⏳ extension | ⏳ |
 | Workspace guard | ✅ | ⏳ | ⏳ virtual desktops | ⏳ workspaces | ⏳ |
-| Cursor query (`desktop_cursor`) | ⏳ 0.3 | ⏳ 0.3 (`supported:false` until a query exists) | ⏳ KWin scripting | ⏳ extension | ⏳ 0.3 xdotool |
-| Background input (`pointer:false`) | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 | ⏳ 0.3 |
-| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ⏳ 0.4 layer-shell (verify) | ⏳ extension | ⏳ |
+| Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ⏳ KWin scripting | ⏳ extension | ✅ xdotool |
+| Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI (not live-tested) | ✅ AT-SPI (not live-tested) | ✅ AT-SPI |
+| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ⏳ layer-shell (verify) | ⏳ extension | ⏳ |
 | Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
@@ -187,6 +187,14 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
   apps that send no AT-SPI events (skip the 1.5 s event wait for a short fixed one), pixels per scroll notch,
   elements whose action only works on a child or parent, how long a page takes to build after launch, popups
   that open on the wrong workspace. Measurements only, no page text, titles or history; can be turned off.
+
+### 0.4.x: follow-ups
+- **Handover badge shows the agent's latest note:** during a handover the screen shows the agent's workspace,
+  so the user can't read the agent's own terminal or chat (found in the 0.4.0 live checks, where instructions
+  had to go through `overlay_bubble`). The badge gains one line with the agent's latest short status, set with
+  `desktop_request_screen { "request_id", "note" }` (length-capped, plain text), next to the estimate.
+- **KDE Plasma backend** (pulled forward from 0.6, see [`docs/PLAN-kde.md`](docs/PLAN-kde.md)), if it is
+  ready before 0.5.
 
 ### 0.5.0: isolated virtual screen
 Stack plan Milestone 4 (`saathi --screen virtual`).
