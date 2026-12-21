@@ -40,7 +40,8 @@ use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
 use crate::input::uinput::{
-    UinputDriver, check_handover_keys, is_direct_typeable, parse_key_with_shift,
+    UinputDriver, check_handover_ascii_with_bindings, check_handover_keys_with_bindings,
+    is_direct_typeable, parse_key_with_shift,
 };
 use crate::profiles::{self, ProfileStore, RelativeActionHint};
 use crate::session_lock::SessionLockGuard;
@@ -1133,6 +1134,9 @@ impl InputState {
     ) -> Result<()> {
         if !in_lease {
             daemon.check_no_pending_screen_request()?;
+            if let Some(ho) = daemon.screen_requests.active_handover() {
+                check_handover_ascii_with_bindings(text, &ho.bindings)?;
+            }
         }
         #[cfg(test)]
         if Self::try_fake_uinput(daemon, &format!("type:{text}"), None) {
@@ -1152,8 +1156,8 @@ impl InputState {
     ) -> Result<()> {
         if !in_lease {
             daemon.check_no_pending_screen_request()?;
-            if daemon.screen_requests.active_handover().is_some() {
-                check_handover_keys(keys)?;
+            if let Some(ho) = daemon.screen_requests.active_handover() {
+                check_handover_keys_with_bindings(keys, &ho.bindings)?;
             }
         }
         #[cfg(test)]
@@ -1436,7 +1440,8 @@ impl SharedDaemon {
             .unwrap_or_else(|e| e.into_inner()) = available;
     }
 
-    #[cfg(test)]
+    /// Replace the session-lock guard (used by deterministic tests running independently of the
+    /// host desktop's live screen locker).
     pub fn set_lock_guard(&self, guard: SessionLockGuard) {
         *self.lock_guard.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(guard);
     }
@@ -7007,12 +7012,10 @@ impl ClientSession {
                 parse_key_with_shift(k)?;
             }
             if !self.in_screen_lease
-                && self
-                    .daemon
-                    .screen_requests
-                    .is_handover_owner(self.session_id)
+                && let Some(ho) = self.daemon.screen_requests.active_handover()
+                && ho.session_id == self.session_id
             {
-                check_handover_keys(&keys)?;
+                check_handover_keys_with_bindings(&keys, &ho.bindings)?;
             }
             let previous = if restore_clipboard {
                 clipboard::read_text().await
@@ -7091,12 +7094,10 @@ impl ClientSession {
             parse_key_with_shift(k)?;
         }
         if !self.in_screen_lease
-            && self
-                .daemon
-                .screen_requests
-                .is_handover_owner(self.session_id)
+            && let Some(ho) = self.daemon.screen_requests.active_handover()
+            && ho.session_id == self.session_id
         {
-            check_handover_keys(&keys)?;
+            check_handover_keys_with_bindings(&keys, &ho.bindings)?;
         }
         self.check_key_focus().await?;
 

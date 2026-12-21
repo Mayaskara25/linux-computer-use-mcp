@@ -12,6 +12,7 @@ use image::RgbImage;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
+use crate::input::uinput::CompositorBinding;
 use crate::types::{Rect, WindowInfo};
 
 /// Kind of compositor window lifecycle/focus event streamed to `desktop/subscribe` clients.
@@ -82,6 +83,13 @@ pub trait CompositorBackend: Send + Sync {
     }
     /// Current logical cursor coordinates `(x, y)`, or `None` if the backend cannot query it.
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
+        Ok(None)
+    }
+    /// Live compositor keyboard bindings that act outside the focused window, or `Ok(None)` when
+    /// this backend cannot enumerate bindings (handover then uses the static safety denylist).
+    /// Returning `Err(_)` signals that the backend *does* support reading bindings but failed,
+    /// causing handover key checks to fail closed.
+    async fn key_bindings(&self) -> Result<Option<Vec<CompositorBinding>>> {
         Ok(None)
     }
     async fn screen_size(&self) -> Result<(u32, u32)> {

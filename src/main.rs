@@ -629,18 +629,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 );
                 return Ok(ExitCode::SUCCESS);
             }
-            if agg.handover_candidates.is_empty() {
+            // Ask every live daemon to issue its own in-memory picker token and publish it to
+            // `state-<pid>.json` for the overlay. This ONLY opens the picker card; it NEVER grants
+            // a handover.
+            let opened_candidates =
+                linux_desktop_mcp::mcp::screen_request::send_open_picker_all(&dir);
+            if opened_candidates == 0 {
                 println!("No connected agent sessions with a window are available for handover.");
                 return Ok(ExitCode::SUCCESS);
             }
-            // Only triggers the overlay session-picker card; NEVER grants a handover.
-            activity::request_handover_picker(&dir, &agg.handover_candidates)?;
             if !linux_desktop_mcp::overlay::overlay_running(&dir) {
                 activity::spawn_overlay_detached(&dir);
             }
             println!(
-                "Handover picker shown on overlay ({} session(s)); click one on the card to hand over your screen.",
-                agg.handover_candidates.len()
+                "Handover picker shown on overlay ({opened_candidates} session(s)); click one on the card to hand over your screen."
             );
             Ok(ExitCode::SUCCESS)
         }

@@ -7,7 +7,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -158,6 +158,11 @@ pub struct StateFile {
     pub active_lease: Option<ActiveLease>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handover_candidates: Vec<HandoverCandidate>,
+    /// Daemon-issued session-picker offer published while `linux-desktop-mcp handover` is showing
+    /// the picker card. The daemon itself is the sole source of truth for its token in memory;
+    /// this field only conveys the offer to the overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_picker: Option<PickerOffer>,
 }
 
 /// Combined view over all live server processes.
@@ -175,6 +180,8 @@ pub struct Aggregate {
     pub active_lease: Option<ActiveLease>,
     /// Connected sessions with a window across all live daemons (for the handover picker card).
     pub handover_candidates: Vec<HandoverCandidate>,
+    /// Active daemon-issued picker offers across all live daemons (for the overlay picker card).
+    pub pending_pickers: Vec<PickerOffer>,
 }
 
 impl Aggregate {
@@ -188,6 +195,7 @@ impl Aggregate {
             pending_prompt: None,
             active_lease: None,
             handover_candidates: Vec::new(),
+            pending_pickers: Vec::new(),
         }
     }
 }
@@ -237,9 +245,21 @@ fn aggregate_files_by(
         }
         agg.handover_candidates
             .extend(f.handover_candidates.iter().cloned());
+        if let Some(pk) = &f.pending_picker
+            && !pk.token.is_empty()
+            && !pk.candidates.is_empty()
+        {
+            agg.pending_pickers.push(pk.clone());
+        }
     }
     agg.handover_candidates
         .sort_by_key(|c| (c.daemon_pid, c.session_id));
+    agg.pending_pickers.sort_by_key(|p| {
+        (
+            p.created_ms,
+            p.candidates.first().map_or(0, |c| c.daemon_pid),
+        )
+    });
     if let Some((eff, b)) = best {
         agg.state = eff;
         if eff != State::Idle {
@@ -377,12 +397,12 @@ pub fn stop_path(dir: &Path) -> PathBuf {
     dir.join("STOP")
 }
 
-/// How long a `HANDOVER_PICKER` offer remains valid after `linux-desktop-mcp handover` writes it.
+/// How long a daemon-issued picker offer remains valid after `open_picker` creates it.
 pub const PICKER_OFFER_TTL_MS: u64 = 30_000;
 
-/// Pending picker card state written by `linux-desktop-mcp handover` to `HANDOVER_PICKER`.
-/// Binds an overlay picker click to a short-lived, single-use random token and the exact
-/// `(daemon_pid, session_id, window_id)` candidates shown on the card.
+/// Pending picker card offer issued by a daemon in memory and published in its `state-<pid>.json`
+/// so the overlay displays the session picker card. Never trusted from disk by the daemon: the
+/// daemon validates `offer_handover` solely against its own in-memory issued offer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PickerOffer {
     pub token: String,
@@ -391,13 +411,8 @@ pub struct PickerOffer {
     pub candidates: Vec<HandoverCandidate>,
 }
 
-/// Trigger file created by `linux-desktop-mcp handover` telling the overlay to display the
-/// session picker card. Never grants a handover by itself: only an overlay click does.
-pub fn handover_picker_path(dir: &Path) -> PathBuf {
-    dir.join("HANDOVER_PICKER")
-}
-
-fn generate_picker_token() -> String {
+/// Generate a 128-bit random hex picker token (from `/dev/urandom`).
+pub fn generate_picker_token() -> String {
     static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
     let mut bytes = [0u8; 16];
     let ok = std::fs::File::open("/dev/urandom")
@@ -424,60 +439,6 @@ pub fn is_picker_offer_fresh(offer: &PickerOffer, now: u64) -> bool {
     !offer.token.is_empty()
         && offer.created_ms <= now.saturating_add(5_000)
         && now.saturating_sub(offer.created_ms) <= PICKER_OFFER_TTL_MS
-}
-
-/// Read and parse `HANDOVER_PICKER` if present, a regular file (not symlink), and valid JSON.
-pub fn read_handover_picker(dir: &Path) -> Option<PickerOffer> {
-    let path = handover_picker_path(dir);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let offer: PickerOffer = serde_json::from_str(raw.trim()).ok()?;
-    if offer.token.is_empty() {
-        return None;
-    }
-    Some(offer)
-}
-
-/// Write `HANDOVER_PICKER` (mode `0600`) with a single-use token, timestamp, and the listed
-/// `candidates` so the overlay displays the session picker card. This ONLY triggers the card;
-/// it never grants a handover.
-pub fn request_handover_picker(
-    dir: &Path,
-    candidates: &[HandoverCandidate],
-) -> Result<PickerOffer> {
-    ensure_dir(dir)?;
-    let offer = PickerOffer {
-        token: generate_picker_token(),
-        created_ms: now_ms(),
-        candidates: candidates.to_vec(),
-    };
-    let body = serde_json::to_string(&offer)?;
-    let final_path = handover_picker_path(dir);
-    let tmp = dir.join(format!(".handover-picker-{}.tmp", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("Failed to create {}", tmp.display()))?;
-        f.write_all(body.as_bytes())
-            .and_then(|()| f.write_all(b"\n"))
-            .with_context(|| format!("Failed to write {}", tmp.display()))?;
-    }
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    std::fs::rename(&tmp, &final_path)
-        .with_context(|| format!("Failed to rename to {}", final_path.display()))?;
-    Ok(offer)
-}
-
-/// Remove `HANDOVER_PICKER` once the user picks a session, cancels, or the picker expires.
-pub fn clear_handover_picker(dir: &Path) {
-    let _ = std::fs::remove_file(handover_picker_path(dir));
 }
 
 pub fn state_file_path(dir: &Path, pid: u32) -> PathBuf {
@@ -733,6 +694,7 @@ struct Data {
     pending_prompt: Option<PendingPrompt>,
     active_lease: Option<ActiveLease>,
     handover_candidates: Vec<HandoverCandidate>,
+    pending_picker: Option<PickerOffer>,
 }
 
 impl Data {
@@ -786,6 +748,7 @@ impl Inner {
             pending_prompt: d.pending_prompt.clone(),
             active_lease: d.active_lease.clone(),
             handover_candidates: d.handover_candidates.clone(),
+            pending_picker: d.pending_picker.clone(),
         };
         if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
@@ -941,6 +904,7 @@ impl ActivityTracker {
                 pending_prompt: None,
                 active_lease: None,
                 handover_candidates: Vec::new(),
+                pending_picker: None,
             }),
         });
         if publish {
@@ -1117,6 +1081,26 @@ impl ActivityTracker {
         self.inner.write(&d);
     }
 
+    /// Publish or clear this daemon's active session-picker offer in `state-<pid>.json` (spawns
+    /// the overlay if not running so the picker card appears visibly on screen).
+    pub fn set_pending_picker(&self, picker: Option<PickerOffer>) {
+        let should_spawn = {
+            let mut d = self.inner.lock();
+            if d.pending_picker == picker {
+                return;
+            }
+            let now_inst = tokio::time::Instant::now();
+            let spawn = picker.is_some() && self.inner.maybe_mark_spawn_overlay(&mut d, now_inst);
+            d.pending_picker = picker;
+            d.last_written = now_inst;
+            self.inner.write(&d);
+            spawn
+        };
+        if should_spawn && !crate::overlay::overlay_running(&self.inner.dir) {
+            spawn_overlay_detached(&self.inner.dir);
+        }
+    }
+
     /// Remove this process's state file (clean shutdown).
     pub fn shutdown(&self) {
         self.inner.remove_file_if_publishing();
@@ -1228,6 +1212,7 @@ mod tests {
             pending_prompt: None,
             active_lease: None,
             handover_candidates: Vec::new(),
+            pending_picker: None,
         }
     }
 
@@ -1343,6 +1328,7 @@ mod tests {
             pending_prompt: None,
             active_lease: None,
             handover_candidates: Vec::new(),
+            pending_picker: None,
         };
         std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
 
@@ -1359,6 +1345,7 @@ mod tests {
             pending_prompt: None,
             active_lease: None,
             handover_candidates: Vec::new(),
+            pending_picker: None,
         };
         write_state_file(&dir, &valid).unwrap();
 

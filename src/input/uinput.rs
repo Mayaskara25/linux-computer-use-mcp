@@ -675,6 +675,196 @@ pub fn parse_key_with_shift(name: &str) -> Result<(Key, bool)> {
     Ok(pair)
 }
 
+/// Modifier bitmask matching Hyprland / XKB modifier bits (`shift=1`, `ctrl=4`, `alt=8`, `super=64`).
+pub const MOD_SHIFT: u32 = 1;
+pub const MOD_CTRL: u32 = 4;
+pub const MOD_ALT: u32 = 8;
+pub const MOD_SUPER: u32 = 64;
+/// Normalized mask of the modifiers `/dev/uinput` key chords can produce.
+pub const MOD_MASK: u32 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER;
+
+/// A compositor-level keyboard shortcut binding that would act outside the handover window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositorBinding {
+    /// Normalized modifier bits (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
+    pub modmask: u32,
+    /// Trigger key (`None` for a catch-all binding or modifier-only binding).
+    pub key: Option<Key>,
+    /// True when the compositor marks this binding as catching every key in the active submap.
+    pub catch_all: bool,
+    /// Human-readable label (binding description or dispatcher name) for refusal messages.
+    pub description: String,
+}
+
+/// Compositor key-binding state snapshotted when a handover starts.
+#[derive(Debug, Clone, Default)]
+pub enum HandoverBindings {
+    /// Backend does not expose live bindings; enforce the static safety denylist only.
+    #[default]
+    StaticOnly,
+    /// Live compositor bindings loaded at handover start (enforced on top of the static denylist).
+    Live(std::sync::Arc<Vec<CompositorBinding>>),
+    /// Backend supports live bindings, but reading them failed — fail closed on all uinput keys.
+    LoadFailed(String),
+}
+
+/// Map a Hyprland / XKB keysym name (as emitted by `hyprctl binds -j`, e.g. `"T"`, `"RETURN"`,
+/// `"SPACE"`, `"Tab"`, `"ISO_Left_Tab"`, `"Page_Up"`, `"left"`, `"PRINT"`) to
+/// `(evdev::Key, implied_modmask)`.
+///
+/// Returns `None` for keys our uinput key parser cannot emit (e.g. `XF86Audio*`, `XF86Mon*`,
+/// mouse pseudo-keys). Case-insensitive for letters WITHOUT adding `MOD_SHIFT` (Hyprland
+/// serializes `"T"` in uppercase even when Shift is not in `modmask`).
+pub fn parse_hyprland_key_name(name: &str) -> Option<(Key, u32)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mouse") || lower.starts_with("xf86") {
+        return None;
+    }
+    let pair = match lower.as_str() {
+        "return" | "enter" | "kp_enter" => (Key::KEY_ENTER, 0),
+        "escape" | "esc" => (Key::KEY_ESC, 0),
+        "tab" => (Key::KEY_TAB, 0),
+        "iso_left_tab" => (Key::KEY_TAB, MOD_SHIFT),
+        "space" => (Key::KEY_SPACE, 0),
+        "backspace" | "bs" => (Key::KEY_BACKSPACE, 0),
+        "delete" | "del" => (Key::KEY_DELETE, 0),
+        "insert" | "ins" => (Key::KEY_INSERT, 0),
+        "home" => (Key::KEY_HOME, 0),
+        "end" => (Key::KEY_END, 0),
+        "page_up" | "pageup" | "prior" | "pgup" => (Key::KEY_PAGEUP, 0),
+        "page_down" | "pagedown" | "next" | "pgdn" => (Key::KEY_PAGEDOWN, 0),
+        "up" => (Key::KEY_UP, 0),
+        "down" => (Key::KEY_DOWN, 0),
+        "left" => (Key::KEY_LEFT, 0),
+        "right" => (Key::KEY_RIGHT, 0),
+        "caps_lock" | "capslock" => (Key::KEY_CAPSLOCK, 0),
+        "print" | "printscreen" | "sys_req" | "sysrq" => (Key::KEY_SYSRQ, 0),
+        "menu" => (Key::KEY_COMPOSE, 0),
+        "pause" => (Key::KEY_PAUSE, 0),
+        "minus" => (Key::KEY_MINUS, 0),
+        "equal" => (Key::KEY_EQUAL, 0),
+        "plus" => (Key::KEY_EQUAL, MOD_SHIFT),
+        "underscore" => (Key::KEY_MINUS, MOD_SHIFT),
+        "comma" => (Key::KEY_COMMA, 0),
+        "period" | "dot" => (Key::KEY_DOT, 0),
+        "less" => (Key::KEY_COMMA, MOD_SHIFT),
+        "greater" => (Key::KEY_DOT, MOD_SHIFT),
+        "slash" => (Key::KEY_SLASH, 0),
+        "question" => (Key::KEY_SLASH, MOD_SHIFT),
+        "backslash" => (Key::KEY_BACKSLASH, 0),
+        "bar" => (Key::KEY_BACKSLASH, MOD_SHIFT),
+        "semicolon" => (Key::KEY_SEMICOLON, 0),
+        "colon" => (Key::KEY_SEMICOLON, MOD_SHIFT),
+        "apostrophe" => (Key::KEY_APOSTROPHE, 0),
+        "quotedbl" => (Key::KEY_APOSTROPHE, MOD_SHIFT),
+        "grave" => (Key::KEY_GRAVE, 0),
+        "asciitilde" => (Key::KEY_GRAVE, MOD_SHIFT),
+        "bracketleft" => (Key::KEY_LEFTBRACE, 0),
+        "braceleft" => (Key::KEY_LEFTBRACE, MOD_SHIFT),
+        "bracketright" => (Key::KEY_RIGHTBRACE, 0),
+        "braceright" => (Key::KEY_RIGHTBRACE, MOD_SHIFT),
+        "exclam" => (Key::KEY_1, MOD_SHIFT),
+        "at" => (Key::KEY_2, MOD_SHIFT),
+        "numbersign" => (Key::KEY_3, MOD_SHIFT),
+        "dollar" => (Key::KEY_4, MOD_SHIFT),
+        "percent" => (Key::KEY_5, MOD_SHIFT),
+        "asciicircum" => (Key::KEY_6, MOD_SHIFT),
+        "ampersand" => (Key::KEY_7, MOD_SHIFT),
+        "asterisk" => (Key::KEY_8, MOD_SHIFT),
+        "parenleft" => (Key::KEY_9, MOD_SHIFT),
+        "parenright" => (Key::KEY_0, MOD_SHIFT),
+        "super_l" | "meta_l" | "lsuper" => (Key::KEY_LEFTMETA, 0),
+        "super_r" | "meta_r" | "rsuper" => (Key::KEY_RIGHTMETA, 0),
+        "alt_l" => (Key::KEY_LEFTALT, 0),
+        "alt_r" | "iso_level3_shift" => (Key::KEY_RIGHTALT, 0),
+        "control_l" => (Key::KEY_LEFTCTRL, 0),
+        "control_r" => (Key::KEY_RIGHTCTRL, 0),
+        "shift_l" => (Key::KEY_LEFTSHIFT, 0),
+        "shift_r" => (Key::KEY_RIGHTSHIFT, 0),
+        "f1" => (Key::KEY_F1, 0),
+        "f2" => (Key::KEY_F2, 0),
+        "f3" => (Key::KEY_F3, 0),
+        "f4" => (Key::KEY_F4, 0),
+        "f5" => (Key::KEY_F5, 0),
+        "f6" => (Key::KEY_F6, 0),
+        "f7" => (Key::KEY_F7, 0),
+        "f8" => (Key::KEY_F8, 0),
+        "f9" => (Key::KEY_F9, 0),
+        "f10" => (Key::KEY_F10, 0),
+        "f11" => (Key::KEY_F11, 0),
+        "f12" => (Key::KEY_F12, 0),
+        s if s.chars().count() == 1 => {
+            let ch = s.chars().next()?;
+            let (k, shifted) = ascii_to_key(ch)?;
+            let extra = if shifted && !ch.is_ascii_alphabetic() {
+                MOD_SHIFT
+            } else {
+                0
+            };
+            (k, extra)
+        }
+        _ => return None,
+    };
+    Some(pair)
+}
+
+fn is_modifier_key(k: Key) -> bool {
+    matches!(
+        k,
+        Key::KEY_LEFTCTRL
+            | Key::KEY_RIGHTCTRL
+            | Key::KEY_LEFTSHIFT
+            | Key::KEY_RIGHTSHIFT
+            | Key::KEY_LEFTALT
+            | Key::KEY_RIGHTALT
+            | Key::KEY_LEFTMETA
+            | Key::KEY_RIGHTMETA
+    )
+}
+
+fn chord_modmask(chord: &[Key]) -> u32 {
+    let mut m = 0u32;
+    for &k in chord {
+        match k {
+            Key::KEY_LEFTSHIFT | Key::KEY_RIGHTSHIFT => m |= MOD_SHIFT,
+            Key::KEY_LEFTCTRL | Key::KEY_RIGHTCTRL => m |= MOD_CTRL,
+            Key::KEY_LEFTALT | Key::KEY_RIGHTALT => m |= MOD_ALT,
+            Key::KEY_LEFTMETA | Key::KEY_RIGHTMETA => m |= MOD_SUPER,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn binding_matches_chord(b: &CompositorBinding, chord_mods: u32, chord: &[Key]) -> bool {
+    let b_mods = b.modmask & MOD_MASK;
+    if b.catch_all {
+        return b_mods == 0 || b_mods == chord_mods;
+    }
+    match b.key {
+        Some(bk) => {
+            if is_modifier_key(bk) {
+                // Modifier-key binding (e.g. `Super_L` with modmask 0): matches if the key is in
+                // the chord and any additional modifiers match.
+                let bk_mod = chord_modmask(&[bk]);
+                let rest_mods = chord_mods & !bk_mod;
+                chord.contains(&bk) && (b_mods == chord_mods || b_mods == rest_mods)
+            } else {
+                b_mods == chord_mods && chord.contains(&bk)
+            }
+        }
+        None => {
+            // Modifier-only binding (no trigger key, non-catch-all): matches when the chord only
+            // contains those modifiers.
+            b_mods != 0 && b_mods == chord_mods && chord.iter().all(|&k| is_modifier_key(k))
+        }
+    }
+}
+
 /// Map a human-readable key name (e.g. `"ctrl"`, `"super"`, `"enter"`, `"a"`, `"f5"`)
 /// to an `evdev::Key`.
 pub fn parse_key_name(name: &str) -> Result<Key> {
@@ -687,6 +877,15 @@ pub fn parse_key_name(name: &str) -> Result<Key> {
 /// Always checks the resolved `evdev::Key` values (so aliases like `super`, `meta`, `win`, `cmd`,
 /// `rsuper`, `rightmeta` are all caught identically).
 pub fn check_handover_keys(keys: &[String]) -> Result<()> {
+    check_handover_keys_with_bindings(keys, &HandoverBindings::StaticOnly)
+}
+
+/// Like [`check_handover_keys`], additionally enforcing live compositor key bindings (e.g. from
+/// `hyprctl binds -j`) and failing closed when reading live bindings failed.
+pub fn check_handover_keys_with_bindings(
+    keys: &[String],
+    bindings: &HandoverBindings,
+) -> Result<()> {
     let chord = build_hotkey_chord(keys)?;
     let has_meta = chord
         .iter()
@@ -762,7 +961,67 @@ pub fn check_handover_keys(keys: &[String]) -> Result<()> {
             keys.join("+")
         );
     }
-    Ok(())
+
+    match bindings {
+        HandoverBindings::StaticOnly => Ok(()),
+        HandoverBindings::LoadFailed(err) => bail!(
+            "Input blocked: hotkey `{}` refused during handover because live compositor key bindings could not be loaded ({err}). Request a step lease via `desktop_request_screen` instead.",
+            keys.join("+")
+        ),
+        HandoverBindings::Live(list) => {
+            let mods = chord_modmask(&chord);
+            if let Some(hit) = list.iter().find(|b| binding_matches_chord(b, mods, &chord)) {
+                let desc = if hit.description.is_empty() {
+                    "configured compositor shortcut"
+                } else {
+                    hit.description.as_str()
+                };
+                bail!(
+                    "Input blocked: hotkey `{}` is not allowed during a handover (matches live compositor binding: {desc}). Request a step lease via `desktop_request_screen` if the user should explicitly approve this shortcut.",
+                    keys.join("+")
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Check printable ASCII typing (`desktop_type` direct uinput path) against live compositor
+/// bindings during a handover (fails closed on [`HandoverBindings::LoadFailed`], and refuses
+/// characters that match an active bare/Shift compositor binding or catch-all submap).
+pub fn check_handover_ascii_with_bindings(text: &str, bindings: &HandoverBindings) -> Result<()> {
+    match bindings {
+        HandoverBindings::StaticOnly => Ok(()),
+        HandoverBindings::LoadFailed(err) => bail!(
+            "Input blocked: typing via /dev/uinput refused during handover because live compositor key bindings could not be loaded ({err})."
+        ),
+        HandoverBindings::Live(list) => {
+            if list.is_empty() {
+                return Ok(());
+            }
+            for ch in text.chars() {
+                let Some((key, shifted)) = ascii_to_key(ch) else {
+                    continue;
+                };
+                let (mods, chord): (u32, &[Key]) = if shifted {
+                    (MOD_SHIFT, &[Key::KEY_LEFTSHIFT, key])
+                } else {
+                    (0, &[key])
+                };
+                if let Some(hit) = list.iter().find(|b| binding_matches_chord(b, mods, chord)) {
+                    let desc = if hit.description.is_empty() {
+                        "configured compositor shortcut"
+                    } else {
+                        hit.description.as_str()
+                    };
+                    bail!(
+                        "Input blocked: character `{ch}` is not allowed during a handover (matches live compositor binding: {desc})."
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Map a printable US-QWERTY ASCII character (plus `\n` and `\t`) to `(Key, needs_shift)`.

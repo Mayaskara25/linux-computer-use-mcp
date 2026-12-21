@@ -29,7 +29,10 @@ use super::{
     read_bounded_line_with_partial_timeout, remove_stale_socket, windows_matching,
 };
 use crate::a11y::element_map::ElementMap;
-use crate::activity::{self, ActiveLease, HandoverCandidate, PendingPrompt, PromptKind};
+use crate::activity::{
+    self, ActiveLease, HandoverCandidate, PendingPrompt, PickerOffer, PromptKind,
+};
+use crate::input::uinput::HandoverBindings;
 use crate::types::WindowInfo;
 
 pub const DEFAULT_LEASE_MAX_MS: u64 = 10_000;
@@ -45,6 +48,10 @@ pub const USER_OFFERED_ESTIMATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Window in which 2 approved step requests for the same window trigger the handover repetition nudge.
 pub const REPETITION_WINDOW: Duration = Duration::from_secs(5 * 60);
 pub const REPETITION_THRESHOLD: usize = 2;
+/// Minimum time a newly opened picker must remain visible on screen before `offer_handover`
+/// is accepted (prevents a same-UID script from issuing `open_picker` and `offer_handover` in
+/// <1 ms before the overlay renders a single frame).
+pub const MIN_PICKER_DISPLAY: Duration = Duration::from_millis(200);
 const MAX_STORED_REQUESTS: usize = 100;
 const MAX_REASON_CHARS: usize = 240;
 const MAX_APPROVE_LINE_BYTES: usize = 4096;
@@ -210,7 +217,8 @@ impl ScreenRequestSnapshot {
 pub struct ApprovalDecision {
     #[serde(default)]
     pub request_id: String,
-    /// `"allow"` | `"deny"` | `"handover"` | `"offer_handover"` | `"takeback"`.
+    /// `"allow"` | `"deny"` | `"handover"` | `"offer_handover"` | `"open_picker"` |
+    /// `"close_picker"` | `"takeback"`.
     pub decision: String,
     /// Target session ID for `"offer_handover"` (clicked on the overlay's session picker card).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +246,9 @@ pub struct HandoverInfo {
     /// are NOT reachable; only newly-opened dialogs/popups of `window_pid` on `window_workspace`
     /// are allowed during the handover.
     pub preexisting_other_windows: HashSet<String>,
+    /// Live compositor key bindings snapshotted when the handover started (or `StaticOnly` /
+    /// `LoadFailed` if the backend cannot list bindings or failed to read them).
+    pub bindings: HandoverBindings,
 }
 
 impl HandoverInfo {
@@ -600,6 +611,7 @@ struct ActiveHandover {
     window_workspace: String,
     window_pid: Option<i32>,
     preexisting_other_windows: HashSet<String>,
+    bindings: HandoverBindings,
     started_at: tokio::time::Instant,
     estimate_s: Option<u64>,
     estimate_expires_at: tokio::time::Instant,
@@ -621,6 +633,7 @@ impl ActiveHandover {
             window_workspace: self.window_workspace.clone(),
             window_pid: self.window_pid,
             preexisting_other_windows: self.preexisting_other_windows.clone(),
+            bindings: self.bindings.clone(),
         }
     }
 
@@ -636,6 +649,16 @@ impl ActiveHandover {
             awaiting_estimate: self.awaiting_estimate,
         }
     }
+}
+
+/// In-memory session-picker offer issued by this daemon on `"open_picker"`.
+/// This daemon is the sole source of truth for its own picker tokens: forged files on disk
+/// (`HANDOVER_PICKER` or tampered `state-<pid>.json`) can never satisfy `offer_handover`.
+struct IssuedPicker {
+    token: String,
+    issued_at: tokio::time::Instant,
+    expires_at: tokio::time::Instant,
+    candidates: Vec<HandoverCandidate>,
 }
 
 #[derive(Default)]
@@ -656,8 +679,11 @@ struct ManagerState {
     /// Sessions that have disconnected (guards `start_handover` against activating a handover for
     /// a session that disconnected mid-startup).
     disconnected_sessions: HashSet<u64>,
-    /// Recently consumed single-use `HANDOVER_PICKER` tokens (bounded, defeats replay).
+    /// Recently consumed single-use picker tokens (bounded, defeats replay).
     used_picker_tokens: VecDeque<String>,
+    /// Currently open picker offer issued by this daemon in memory (cleared on use, cancel,
+    /// expiry, handover start, or STOP).
+    issued_picker: Option<IssuedPicker>,
     /// Reason the last handover ended per session (reported once on the session's next real-input
     /// attempt as `Input blocked: handover ended (<reason>)`).
     last_ended_handover: HashMap<u64, String>,
@@ -694,18 +720,18 @@ impl ManagerState {
             .filter_map(|e| e.deadline_at)
             .min();
         let handover_dl = self.active_handover.as_ref().map(|h| h.hard_ends_at);
-        match (prompt_dl, handover_dl) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let picker_dl = self.issued_picker.as_ref().map(|p| p.expires_at);
+        [prompt_dl, handover_dl, picker_dl]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn has_active_work(&self) -> bool {
         self.active_lease_id.is_some()
             || self.active_handover.is_some()
             || self.handover_starting
+            || self.issued_picker.is_some()
             || self
                 .requests
                 .values()
@@ -885,15 +911,118 @@ impl ScreenRequestManager {
     /// Remove `session_id` from the handover picker candidate list (e.g. when its window closes,
     /// moves to a disallowed workspace, or the session switches away to `"all"`).
     pub fn remove_session_candidate(&self, daemon: &SharedDaemon, session_id: u64) {
-        let candidates = {
+        let (candidates, clear_picker) = {
             let mut st = self.lock();
-            st.session_candidates
+            let cands = st
+                .session_candidates
                 .remove(&session_id)
-                .map(|_| st.sorted_candidates())
+                .map(|_| st.sorted_candidates());
+            let mut clear_pk = false;
+            if let Some(pk) = st.issued_picker.as_mut() {
+                pk.candidates.retain(|c| c.session_id != session_id);
+                if pk.candidates.is_empty() {
+                    st.issued_picker = None;
+                    clear_pk = true;
+                }
+            }
+            (cands, clear_pk)
         };
         if let Some(cands) = candidates {
             daemon.activity.set_handover_candidates(cands);
         }
+        if clear_picker {
+            daemon.activity.set_pending_picker(None);
+        }
+    }
+
+    /// Issue a fresh in-memory handover picker token for this daemon's current candidate sessions
+    /// and publish it in `state-<pid>.json` so the overlay displays the session picker card.
+    /// Never grants a handover and never returns the token over `approve-<pid>.sock`.
+    pub fn open_handover_picker(&self, daemon: &Arc<SharedDaemon>) -> Result<usize> {
+        if activity::stop_active(daemon.activity.dir()) {
+            bail!("{}", activity::STOP_MESSAGE);
+        }
+        if daemon.read_only {
+            bail!("Input blocked: server is running in --read-only mode");
+        }
+        let now_inst = tokio::time::Instant::now();
+        let now_wall = activity::now_ms();
+        let ttl = Duration::from_millis(activity::PICKER_OFFER_TTL_MS);
+
+        let (count, offer, start_watcher) = {
+            let mut st = self.lock();
+            if st.active_handover.is_some() || st.handover_starting {
+                bail!("A handover is already active");
+            }
+            let candidates = st.sorted_candidates();
+            if candidates.is_empty() {
+                return Ok(0);
+            }
+            let token = activity::generate_picker_token();
+            let offer = PickerOffer {
+                token: token.clone(),
+                created_ms: now_wall,
+                candidates: candidates.clone(),
+            };
+            let count = candidates.len();
+            st.issued_picker = Some(IssuedPicker {
+                token,
+                issued_at: now_inst,
+                expires_at: now_inst + ttl,
+                candidates,
+            });
+            let start_w = !st.watcher_running;
+            if start_w {
+                st.watcher_running = true;
+            }
+            (count, offer, start_w)
+        };
+
+        daemon.activity.set_pending_picker(Some(offer));
+        if start_watcher {
+            spawn_supervisor(Arc::clone(daemon), Arc::clone(&self.watcher_notify));
+        } else {
+            self.watcher_notify.notify_one();
+        }
+        Ok(count)
+    }
+
+    /// Close any open picker offer issued by this daemon (on Cancel, expiry, or another daemon's
+    /// picker row being selected).
+    pub fn close_handover_picker(&self, daemon: &SharedDaemon) {
+        let had = {
+            let mut st = self.lock();
+            st.issued_picker.take().is_some()
+        };
+        if had {
+            daemon.activity.set_pending_picker(None);
+            self.watcher_notify.notify_one();
+        }
+    }
+
+    /// Expire an open `issued_picker` whose 30 s TTL has elapsed.
+    fn expire_picker_if_due(&self, daemon: &SharedDaemon) {
+        let expired = {
+            let mut st = self.lock();
+            if st
+                .issued_picker
+                .as_ref()
+                .is_some_and(|p| tokio::time::Instant::now() >= p.expires_at)
+            {
+                st.issued_picker = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            daemon.activity.set_pending_picker(None);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn issued_picker_token(&self) -> Option<String> {
+        self.lock().issued_picker.as_ref().map(|p| p.token.clone())
     }
 
     /// Current sorted list of connected handover candidates.
@@ -1152,13 +1281,21 @@ impl ScreenRequestManager {
     /// Clean up a disconnecting session: remove it from handover candidates, cancel any pending
     /// request, and end any active handover it owns (restoring the user's screen).
     pub fn cancel_session_pending(&self, daemon: &SharedDaemon, session_id: u64) {
-        let (candidates, ended_event, dropped_guard) = {
+        let (candidates, clear_picker, ended_event, dropped_guard) = {
             let mut st = self.lock();
             st.disconnected_sessions.insert(session_id);
             if st.handover_starting && st.handover_starting_session == Some(session_id) {
                 st.handover_start_cancel = true;
             }
             let cand_removed = st.session_candidates.remove(&session_id).is_some();
+            let mut clear_pk = false;
+            if let Some(pk) = st.issued_picker.as_mut() {
+                pk.candidates.retain(|c| c.session_id != session_id);
+                if pk.candidates.is_empty() {
+                    st.issued_picker = None;
+                    clear_pk = true;
+                }
+            }
             st.pending_handover_note.remove(&session_id);
             st.last_ended_handover.remove(&session_id);
             if let Some(req_id) = st.pending_by_session.remove(&session_id)
@@ -1201,10 +1338,13 @@ impl ScreenRequestManager {
                 self.sync_overlay_prompt(daemon, &st);
             }
             let cands = cand_removed.then(|| st.sorted_candidates());
-            (cands, ended_ev, guard)
+            (cands, clear_pk, ended_ev, guard)
         };
         if let Some(cands) = candidates {
             daemon.activity.set_handover_candidates(cands);
+        }
+        if clear_picker {
+            daemon.activity.set_pending_picker(None);
         }
         if let Some(ev) = ended_event {
             daemon.activity.set_active_lease(None);
@@ -1251,7 +1391,7 @@ impl ScreenRequestManager {
         }
 
         let now_inst = tokio::time::Instant::now();
-        let (status, spawn_kind, to_publish) = {
+        let (status, spawn_kind, clear_picker, to_publish) = {
             let mut st = self.lock();
             let mut to_publish = st.expire_due(now_inst);
             if decision == "handover" && (st.active_handover.is_some() || st.handover_starting) {
@@ -1333,18 +1473,26 @@ impl ScreenRequestManager {
                 };
                 (entry.status, spawn, entry.snapshot())
             };
+            let mut clear_pk = false;
             if matches!(spawn, SpawnKind::Handover { .. }) {
                 st.handover_starting = true;
                 st.handover_starting_session = Some(sid);
                 st.handover_start_cancel = false;
+                if st.issued_picker.take().is_some() {
+                    clear_pk = true;
+                }
             }
             to_publish.push(decided_snap);
             if st.pending_by_session.get(&sid).map(String::as_str) == Some(request_id) {
                 st.pending_by_session.remove(&sid);
             }
             self.sync_overlay_prompt(daemon, &st);
-            (status, spawn, to_publish)
+            (status, spawn, clear_pk, to_publish)
         };
+
+        if clear_picker {
+            daemon.activity.set_pending_picker(None);
+        }
 
         for ev in &to_publish {
             daemon.events.publish_screen_event(ev);
@@ -1373,10 +1521,10 @@ impl ScreenRequestManager {
     /// Start a user-offered handover triggered by clicking a session on the overlay's session
     /// picker card (`approve-<pid>.sock` decision `"offer_handover"`).
     ///
-    /// Requires a live, unexpired `HANDOVER_PICKER` file written by `linux-desktop-mcp handover`
-    /// with a matching single-use `picker_token`, and verifies that `(daemon_pid, session_id,
-    /// window_id)` was listed on the picker and that `window_id` is still `session_id`'s own
-    /// candidate window.
+    /// Validates solely against this daemon's in-memory `issued_picker` (created when
+    /// `"open_picker"` opened the visible overlay picker card): forged files on disk
+    /// (`HANDOVER_PICKER` or tampered `state-<pid>.json`) are never consulted and cannot grant
+    /// a handover.
     pub async fn offer_handover(
         &self,
         daemon: &Arc<SharedDaemon>,
@@ -1388,35 +1536,58 @@ impl ScreenRequestManager {
             anyhow!("offer_handover requires a picker_token from an active handover picker")
         })?;
 
-        let state_dir = daemon.activity.dir();
-        let offer = activity::read_handover_picker(state_dir).ok_or_else(|| {
-            anyhow!(
-                "No active handover picker (run `linux-desktop-mcp handover` and click the overlay card)"
-            )
-        })?;
-        if !activity::is_picker_offer_fresh(&offer, activity::now_ms()) {
-            activity::clear_handover_picker(state_dir);
-            bail!("Handover picker expired; run `linux-desktop-mcp handover` again");
-        }
-        let tokens_match = tok.len() == offer.token.len()
-            && tok
-                .as_bytes()
-                .iter()
-                .zip(offer.token.as_bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0;
-        if !tokens_match {
-            bail!("Invalid handover picker token");
-        }
         let my_pid = std::process::id();
-        let listed = offer.candidates.iter().any(|c| {
-            c.daemon_pid == my_pid && c.session_id == session_id && c.window_id == window_id
-        });
-        if !listed {
-            bail!(
-                "Session {session_id} / window `{window_id}` was not listed on the active handover picker"
-            );
+        let now_inst = tokio::time::Instant::now();
+        let mut expired_to_clear = false;
+        let precheck: Result<()> = {
+            let mut st = self.lock();
+            if st.used_picker_tokens.iter().any(|u| u == tok) {
+                Err(anyhow!("Handover picker token was already used"))
+            } else if let Some(issued) = st.issued_picker.as_ref() {
+                if now_inst >= issued.expires_at {
+                    st.issued_picker = None;
+                    expired_to_clear = true;
+                    Err(anyhow!(
+                        "Handover picker expired; run `linux-desktop-mcp handover` again"
+                    ))
+                } else {
+                    let tokens_match = tok.len() == issued.token.len()
+                        && tok
+                            .as_bytes()
+                            .iter()
+                            .zip(issued.token.as_bytes())
+                            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                            == 0;
+                    if !tokens_match {
+                        Err(anyhow!("Invalid handover picker token"))
+                    } else if daemon.activity.publishing()
+                        && now_inst.saturating_duration_since(issued.issued_at) < MIN_PICKER_DISPLAY
+                    {
+                        Err(anyhow!(
+                            "Handover picker just opened; wait a moment and click on the overlay card"
+                        ))
+                    } else if !issued.candidates.iter().any(|c| {
+                        c.daemon_pid == my_pid
+                            && c.session_id == session_id
+                            && c.window_id == window_id
+                    }) {
+                        Err(anyhow!(
+                            "Session {session_id} / window `{window_id}` was not listed on the active handover picker"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            } else {
+                Err(anyhow!(
+                    "No active handover picker issued by this daemon (run `linux-desktop-mcp handover` and click the overlay card)"
+                ))
+            }
+        };
+        if expired_to_clear {
+            daemon.activity.set_pending_picker(None);
         }
+        precheck?;
 
         daemon.require_writable("handover").await?;
 
@@ -1441,6 +1612,20 @@ impl ScreenRequestManager {
             if st.used_picker_tokens.iter().any(|u| u == tok) {
                 bail!("Handover picker token was already used");
             }
+            let Some(issued) = st.issued_picker.as_ref() else {
+                bail!(
+                    "No active handover picker issued by this daemon (run `linux-desktop-mcp handover` and click the overlay card)"
+                );
+            };
+            if tokio::time::Instant::now() >= issued.expires_at {
+                st.issued_picker = None;
+                drop(st);
+                daemon.activity.set_pending_picker(None);
+                bail!("Handover picker expired; run `linux-desktop-mcp handover` again");
+            }
+            if issued.token != tok {
+                bail!("Invalid handover picker token");
+            }
             if st.active_handover.is_some() || st.handover_starting {
                 bail!("A handover is already active");
             }
@@ -1455,12 +1640,12 @@ impl ScreenRequestManager {
                     cand.window_id
                 );
             }
-            // Consume the single-use picker offer atomically under the manager lock.
+            // Consume the single-use daemon-issued picker offer atomically under the manager lock.
+            st.issued_picker = None;
             if st.used_picker_tokens.len() >= 64 {
                 st.used_picker_tokens.pop_front();
             }
             st.used_picker_tokens.push_back(tok.to_string());
-            activity::clear_handover_picker(state_dir);
 
             st.next_id += 1;
             let request_id = format!("r{}", st.next_id);
@@ -1512,6 +1697,7 @@ impl ScreenRequestManager {
             (request_id, start_w)
         };
 
+        daemon.activity.set_pending_picker(None);
         if start_watcher {
             spawn_supervisor(Arc::clone(daemon), Arc::clone(&self.watcher_notify));
         }
@@ -1781,8 +1967,9 @@ impl ScreenRequestManager {
     /// Deny every pending request, signal any active step lease to abort, and end any active
     /// handover because panic `STOP` is engaged.
     pub fn deny_all_for_stop(&self, daemon: &SharedDaemon) {
-        let (denied, ended_ev, dropped_guard) = {
+        let (denied, clear_picker, ended_ev, dropped_guard) = {
             let mut st = self.lock();
+            let clear_pk = st.issued_picker.take().is_some();
             let mut denied = Vec::new();
             for entry in st.requests.values_mut() {
                 if entry.status == RequestStatus::Pending {
@@ -1828,8 +2015,11 @@ impl ScreenRequestManager {
             if !denied.is_empty() || ended_ev.is_some() {
                 self.sync_overlay_prompt(daemon, &st);
             }
-            (denied, ended_ev, guard)
+            (denied, clear_pk, ended_ev, guard)
         };
+        if clear_picker {
+            daemon.activity.set_pending_picker(None);
+        }
         for ev in &denied {
             daemon.events.publish_screen_event(ev);
         }
@@ -1886,6 +2076,7 @@ impl ScreenRequestManager {
                 }
             }
             st.pending_by_session.clear();
+            st.issued_picker = None;
             st.active_handover
                 .take()
                 .and_then(|mut h| h.restore_guard.take())
@@ -2151,6 +2342,14 @@ async fn start_handover(daemon: Arc<SharedDaemon>, request_id: String, user_offe
             )
         };
 
+    // Snapshot live compositor key bindings at handover start (StaticOnly for backends that
+    // cannot enumerate bindings; LoadFailed fails closed on all uinput keys during handover).
+    let bindings = match daemon.backend.key_bindings().await {
+        Ok(Some(list)) => HandoverBindings::Live(Arc::new(list)),
+        Ok(None) => HandoverBindings::StaticOnly,
+        Err(err) => HandoverBindings::LoadFailed(format!("{err:#}")),
+    };
+
     let active = ActiveHandover {
         request_id: request_id.clone(),
         session_id: seed.session_id,
@@ -2160,6 +2359,7 @@ async fn start_handover(daemon: Arc<SharedDaemon>, request_id: String, user_offe
         window_workspace: seed.window_workspace.clone(),
         window_pid: seed.window_pid,
         preexisting_other_windows,
+        bindings,
         started_at: now_inst,
         estimate_s,
         estimate_expires_at,
@@ -2302,6 +2502,8 @@ fn spawn_supervisor(daemon: Arc<SharedDaemon>, notify: Arc<Notify>) {
                     .await;
                 daemon.screen_requests.deny_all_for_stop(&daemon);
             }
+
+            daemon.screen_requests.expire_picker_if_due(&daemon);
 
             // Monitor active handover end conditions (never pointer movement!).
             let active_info = daemon.screen_requests.active_handover();
@@ -2454,6 +2656,18 @@ async fn run_approve_listener(daemon: Arc<SharedDaemon>) -> Result<()> {
                                 json!({"ok": false, "error": "offer_handover requires session_id and window_id"})
                             }
                         },
+                        "open_picker" => match d.screen_requests.open_handover_picker(&d) {
+                            Ok(count) => json!({
+                                "ok": true,
+                                "opened": count > 0,
+                                "candidates": count,
+                            }),
+                            Err(err) => json!({"ok": false, "error": format!("{err:#}")}),
+                        },
+                        "close_picker" => {
+                            d.screen_requests.close_handover_picker(&d);
+                            json!({"ok": true})
+                        }
                         "takeback" => {
                             match d
                                 .screen_requests
@@ -2471,7 +2685,7 @@ async fn run_approve_listener(daemon: Arc<SharedDaemon>) -> Result<()> {
                             }
                         }
                         _ => {
-                            json!({"ok": false, "error": "decision must be allow, deny, handover, offer_handover, or takeback"})
+                            json!({"ok": false, "error": "decision must be allow, deny, handover, offer_handover, open_picker, close_picker, or takeback"})
                         }
                     },
                     Err(err) => json!({"ok": false, "error": format!("invalid JSON: {err}")}),
@@ -2552,6 +2766,59 @@ pub fn send_offer_handover(
         picker_token: picker_token.map(str::to_string),
     };
     send_approval_decision(dir, daemon_pid, &msg)
+}
+
+/// Ask every live daemon in `dir` that exposes `approve-<pid>.sock` to issue an in-memory
+/// session-picker token and publish it to `state-<pid>.json` for the overlay.
+/// Returns the total number of candidate sessions opened across live daemons. Never grants a
+/// handover and never receives the issued tokens back.
+pub fn send_open_picker_all(dir: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let msg = ApprovalDecision {
+        request_id: String::new(),
+        decision: "open_picker".to_string(),
+        session_id: None,
+        window_id: None,
+        picker_token: None,
+    };
+    let mut total_candidates = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(pid) = name
+            .strip_prefix("approve-")
+            .and_then(|s| s.strip_suffix(".sock"))
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !activity::pid_alive(pid) {
+            continue;
+        }
+        if let Ok(reply) = send_approval_decision(dir, pid, &msg)
+            && reply.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            total_candidates +=
+                reply.get("candidates").and_then(Value::as_u64).unwrap_or(0) as usize;
+        }
+    }
+    total_candidates
+}
+
+/// Tell one daemon to close its open session-picker offer (on Cancel or when a session on another
+/// daemon was picked).
+pub fn send_close_picker(dir: &Path, daemon_pid: u32) -> Result<()> {
+    let msg = ApprovalDecision {
+        request_id: String::new(),
+        decision: "close_picker".to_string(),
+        session_id: None,
+        window_id: None,
+        picker_token: None,
+    };
+    let _ = send_approval_decision(dir, daemon_pid, &msg)?;
+    Ok(())
 }
 
 /// Send `"takeback"` to one daemon's `approve-<daemon_pid>.sock` (ends an active handover only).
@@ -3278,6 +3545,8 @@ mod tests {
         cursor: Arc<Mutex<(i32, i32)>>,
         focus_log: Vec<String>,
         move_log: Vec<(String, String)>,
+        key_bindings:
+            std::result::Result<Option<Vec<crate::input::uinput::CompositorBinding>>, String>,
     }
 
     struct LeaseMockBackend {
@@ -3311,6 +3580,7 @@ mod tests {
                 cursor: Arc::new(Mutex::new((900, 500))),
                 focus_log: Vec::new(),
                 move_log: Vec::new(),
+                key_bindings: Ok(None),
             }));
             (
                 Self {
@@ -3361,6 +3631,15 @@ mod tests {
 
         async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
             Ok(Some(*self.state.lock().unwrap().cursor.lock().unwrap()))
+        }
+
+        async fn key_bindings(
+            &self,
+        ) -> Result<Option<Vec<crate::input::uinput::CompositorBinding>>> {
+            match &self.state.lock().unwrap().key_bindings {
+                Ok(v) => Ok(v.clone()),
+                Err(msg) => bail!("{msg}"),
+            }
         }
 
         async fn move_window_to_workspace(&self, window_id: &str, workspace: &str) -> Result<bool> {
@@ -4893,21 +5172,24 @@ mod tests {
         s1.window_key = Some("0xagent".into());
         s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
 
-        // Running the `handover` CLI helper only writes HANDOVER_PICKER; it NEVER grants!
-        let offer =
-            activity::request_handover_picker(&dir, &daemon.screen_requests.current_candidates())
-                .unwrap();
-        assert!(activity::read_handover_picker(&dir).is_some());
+        // Running the `handover` CLI helper only asks the daemon to open the picker; it NEVER grants!
+        let opened = daemon
+            .screen_requests
+            .open_handover_picker(&daemon)
+            .unwrap();
+        assert_eq!(opened, 1);
+        let token = daemon.screen_requests.issued_picker_token().unwrap();
         assert!(daemon.screen_requests.active_handover().is_none());
         assert!(mock.lock().unwrap().focus_log.is_empty());
+        tokio::time::advance(MIN_PICKER_DISPLAY).await;
 
-        // Only the overlay click (`offer_handover`) with the active picker token grants it.
+        // Only the overlay click (`offer_handover`) with the daemon-issued picker token grants it.
         let offered = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&offer.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&token))
             .await
             .unwrap();
-        assert!(activity::read_handover_picker(&dir).is_none());
+        assert!(daemon.screen_requests.issued_picker_token().is_none());
         assert_eq!(offered.status, RequestStatus::Active);
         assert!(daemon.screen_requests.active_handover().is_some());
 
@@ -5198,12 +5480,18 @@ mod tests {
         // 2. User-offered handover: offered -> ended.
         s1.window_key = Some("0xagent".into());
         s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
-        let offer =
-            activity::request_handover_picker(&dir, &daemon.screen_requests.current_candidates())
-                .unwrap();
+        assert_eq!(
+            daemon
+                .screen_requests
+                .open_handover_picker(&daemon)
+                .unwrap(),
+            1
+        );
+        let tok = daemon.screen_requests.issued_picker_token().unwrap();
+        tokio::time::sleep(MIN_PICKER_DISPLAY).await;
         let off = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&offer.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&tok))
             .await
             .unwrap();
         let ev_offered = next_handover(Arc::clone(&ch1)).await;
@@ -5324,8 +5612,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn offer_handover_requires_valid_single_use_picker_offer_and_sessions_own_window() {
+    #[tokio::test(start_paused = true)]
+    async fn offer_handover_requires_daemon_issued_single_use_token_and_rejects_forged_files() {
         let dir = tmp_state_dir("ho-picker-auth");
         let (backend, mock) = LeaseMockBackend::new();
         {
@@ -5356,18 +5644,62 @@ mod tests {
         s2.window_key = Some("0xagent2".into());
         s2.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
 
-        // 1. Ambient call with no HANDOVER_PICKER file -> refused.
+        // 1. Forged HANDOVER_PICKER file on disk with attacker's own token -> REFUSED because
+        //    the daemon never trusts files on disk; it only accepts tokens it issued in memory.
+        let forged_tok = "forged0123456789abcdef0123456789";
+        let forged_offer = activity::PickerOffer {
+            token: forged_tok.into(),
+            created_ms: activity::now_ms(),
+            candidates: daemon.screen_requests.current_candidates(),
+        };
+        std::fs::write(
+            dir.join("HANDOVER_PICKER"),
+            serde_json::to_string(&forged_offer).unwrap(),
+        )
+        .unwrap();
         let err = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some("deadbeef"))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(forged_tok))
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("No active handover picker"),
+            err.to_string()
+                .contains("No active handover picker issued by this daemon"),
             "{err}"
         );
 
-        // 2. Missing token -> refused.
+        // 2. Forged state-<pid>.json on disk with tampered `pending_picker` -> STILL REFUSED!
+        let forged_state = activity::StateFile {
+            pid: std::process::id(),
+            state: activity::State::Idle,
+            since_ms: 1,
+            last_activity_ms: activity::now_ms(),
+            target: String::new(),
+            client: String::new(),
+            read_only: false,
+            start_time_ticks: 0,
+            pending_prompt: None,
+            active_lease: None,
+            handover_candidates: daemon.screen_requests.current_candidates(),
+            pending_picker: Some(forged_offer),
+        };
+        std::fs::write(
+            activity::state_file_path(&dir, std::process::id()),
+            serde_json::to_string(&forged_state).unwrap(),
+        )
+        .unwrap();
+        let err = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(forged_tok))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("No active handover picker issued by this daemon"),
+            "{err}"
+        );
+
+        // 3. Missing token -> refused.
         let err = daemon
             .screen_requests
             .offer_handover(&daemon, s1.session_id(), "0xagent", None)
@@ -5375,16 +5707,19 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("picker_token"), "{err}");
 
-        // 3. Open picker listing ONLY s1/0xagent.
-        let s1_only: Vec<_> = daemon
-            .screen_requests
-            .current_candidates()
-            .into_iter()
-            .filter(|c| c.session_id == s1.session_id())
-            .collect();
-        let offer = activity::request_handover_picker(&dir, &s1_only).unwrap();
+        // 4. Ask the daemon itself to open a picker -> issues a 32-char hex token in memory.
+        assert_eq!(
+            daemon
+                .screen_requests
+                .open_handover_picker(&daemon)
+                .unwrap(),
+            2
+        );
+        let tok = daemon.screen_requests.issued_picker_token().unwrap();
+        assert_eq!(tok.len(), 32);
+        tokio::time::advance(MIN_PICKER_DISPLAY).await;
 
-        // Wrong token -> refused, and picker file stays intact (not DoS'd by a bad guess).
+        // Wrong token -> refused, and issued picker remains intact (bad guess doesn't DoS it).
         let err = daemon
             .screen_requests
             .offer_handover(&daemon, s1.session_id(), "0xagent", Some("wrong-token"))
@@ -5394,97 +5729,94 @@ mod tests {
             err.to_string().contains("Invalid handover picker token"),
             "{err}"
         );
-        assert!(activity::read_handover_picker(&dir).is_some());
+        assert_eq!(
+            daemon.screen_requests.issued_picker_token().as_deref(),
+            Some(tok.as_str())
+        );
 
-        // Unlisted session s2 -> refused.
+        // Wrong window for s1 (s2's window `0xagent2`) -> refused!
         let err = daemon
             .screen_requests
-            .offer_handover(&daemon, s2.session_id(), "0xagent2", Some(&offer.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent2", Some(&tok))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not listed"), "{err}");
 
-        // Wrong window for s1 (0xagent2 instead of 0xagent) -> refused.
+        // If s1 switches away to `0xagent2` after picker opened, old (s1, 0xagent) is rejected too!
+        s1.window_key = Some("0xagent2".into());
+        s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
         let err = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent2", Some(&offer.token))
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("not listed"), "{err}");
-
-        // Even if HANDOVER_PICKER were tampered to list (s1, 0xagent2), daemon still refuses
-        // because 0xagent2 is NOT s1's own candidate window!
-        let tampered_cands = vec![activity::HandoverCandidate {
-            daemon_pid: std::process::id(),
-            session_id: s1.session_id(),
-            client: "agent1".into(),
-            window_id: "0xagent2".into(),
-            window_label: "gedit".into(),
-            last_action: String::new(),
-        }];
-        let tampered_offer = activity::request_handover_picker(&dir, &tampered_cands).unwrap();
-        let err = daemon
-            .screen_requests
-            .offer_handover(
-                &daemon,
-                s1.session_id(),
-                "0xagent2",
-                Some(&tampered_offer.token),
-            )
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&tok))
             .await
             .unwrap_err();
         assert!(
             err.to_string().contains("not session") && err.to_string().contains("current window"),
             "{err}"
         );
+        s1.window_key = Some("0xagent".into());
+        s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
 
-        // Expired picker (> 30 s old) -> refused and deleted.
-        let expired = activity::PickerOffer {
-            token: "expiredtoken0123456789abcdef0123".into(),
-            created_ms: activity::now_ms().saturating_sub(activity::PICKER_OFFER_TTL_MS + 5_000),
-            candidates: s1_only.clone(),
-        };
-        std::fs::write(
-            activity::handover_picker_path(&dir),
-            serde_json::to_string(&expired).unwrap(),
-        )
-        .unwrap();
+        // 5. After 30 s TTL passes on paused clock -> picker expires and is rejected.
+        tokio::time::advance(Duration::from_millis(activity::PICKER_OFFER_TTL_MS + 500)).await;
         let err = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&expired.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&tok))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("expired"), "{err}");
-        assert!(activity::read_handover_picker(&dir).is_none());
+        assert!(
+            err.to_string().contains("expired")
+                || err.to_string().contains("No active handover picker"),
+            "{err}"
+        );
+        assert!(daemon.screen_requests.issued_picker_token().is_none());
 
-        // Valid picker + matching token + s1's own window -> succeeds once and consumes file.
-        let fresh = activity::request_handover_picker(&dir, &s1_only).unwrap();
+        // 6. Open fresh picker -> close_picker clears it immediately.
+        assert_eq!(
+            daemon
+                .screen_requests
+                .open_handover_picker(&daemon)
+                .unwrap(),
+            2
+        );
+        let closed_tok = daemon.screen_requests.issued_picker_token().unwrap();
+        daemon.screen_requests.close_handover_picker(&daemon);
+        let err = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&closed_tok))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("No active handover picker"),
+            "{err}"
+        );
+
+        // 7. Open fresh picker + valid token + s1's own window -> succeeds once and consumes token.
+        assert_eq!(
+            daemon
+                .screen_requests
+                .open_handover_picker(&daemon)
+                .unwrap(),
+            2
+        );
+        let valid_tok = daemon.screen_requests.issued_picker_token().unwrap();
+        tokio::time::advance(MIN_PICKER_DISPLAY).await;
         let snap = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&fresh.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&valid_tok))
             .await
             .unwrap();
         assert_eq!(snap.status, RequestStatus::Active);
-        assert!(activity::read_handover_picker(&dir).is_none());
+        assert!(daemon.screen_requests.issued_picker_token().is_none());
 
-        // End handover, then try to REPLAY the same token by rewriting HANDOVER_PICKER -> refused!
+        // 8. End handover and try to REPLAY the consumed token -> refused!
         let _ = daemon
             .screen_requests
             .end_handover(&daemon, "user took back screen", None, false)
             .await;
-        let replay = activity::PickerOffer {
-            token: fresh.token.clone(),
-            created_ms: activity::now_ms(),
-            candidates: s1_only,
-        };
-        std::fs::write(
-            activity::handover_picker_path(&dir),
-            serde_json::to_string(&replay).unwrap(),
-        )
-        .unwrap();
         let err = daemon
             .screen_requests
-            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&fresh.token))
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&valid_tok))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("already used"), "{err}");
@@ -6192,13 +6524,24 @@ mod tests {
             })
         };
 
-        // 1. Ambient offer_handover without picker open -> refused over socket.
+        // 1. Forged HANDOVER_PICKER file on disk + offer_handover over socket -> refused!
+        let forged_tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let forged_offer = activity::PickerOffer {
+            token: forged_tok.into(),
+            created_ms: activity::now_ms(),
+            candidates: daemon.screen_requests.current_candidates(),
+        };
+        std::fs::write(
+            dir.join("HANDOVER_PICKER"),
+            serde_json::to_string(&forged_offer).unwrap(),
+        )
+        .unwrap();
         let r1 = send_raw(ApprovalDecision {
             request_id: String::new(),
             decision: "offer_handover".into(),
             session_id: Some(s1.session_id()),
             window_id: Some("0xagent".into()),
-            picker_token: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            picker_token: Some(forged_tok.into()),
         })
         .await
         .unwrap()
@@ -6208,13 +6551,27 @@ mod tests {
             r1["error"]
                 .as_str()
                 .unwrap()
-                .contains("No active handover picker")
+                .contains("No active handover picker issued by this daemon")
         );
 
-        // 2. Open valid picker -> wrong token refused, unlisted window refused.
-        let offer =
-            activity::request_handover_picker(&dir, &daemon.screen_requests.current_candidates())
-                .unwrap();
+        // 2. Ask daemon to open picker via `"open_picker"` -> reply NEVER contains token;
+        //    wrong token is refused.
+        let r_open = send_raw(ApprovalDecision {
+            request_id: String::new(),
+            decision: "open_picker".into(),
+            session_id: None,
+            window_id: None,
+            picker_token: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_open["ok"], true, "{r_open}");
+        assert_eq!(r_open["opened"], true, "{r_open}");
+        assert_eq!(r_open["candidates"], 1, "{r_open}");
+        assert!(r_open.get("token").is_none() && r_open.get("picker_token").is_none());
+
+        let issued_tok = daemon.screen_requests.issued_picker_token().unwrap();
         let r2 = send_raw(ApprovalDecision {
             request_id: String::new(),
             decision: "offer_handover".into(),
@@ -6233,20 +6590,35 @@ mod tests {
                 .contains("Invalid handover picker token")
         );
 
-        // 3. Valid token + listed pair -> accepted once, file deleted, replay rejected.
+        // 3. Sub-200 ms instant claim is refused (anti-flicker guard), then after MIN_PICKER_DISPLAY
+        //    the valid daemon-issued token is accepted once and consumed in memory.
+        let r_early = send_raw(ApprovalDecision {
+            request_id: String::new(),
+            decision: "offer_handover".into(),
+            session_id: Some(s1.session_id()),
+            window_id: Some("0xagent".into()),
+            picker_token: Some(issued_tok.clone()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r_early["ok"], false, "{r_early}");
+        assert!(r_early["error"].as_str().unwrap().contains("just opened"));
+
+        tokio::time::sleep(MIN_PICKER_DISPLAY).await;
         let r3 = send_raw(ApprovalDecision {
             request_id: String::new(),
             decision: "offer_handover".into(),
             session_id: Some(s1.session_id()),
             window_id: Some("0xagent".into()),
-            picker_token: Some(offer.token.clone()),
+            picker_token: Some(issued_tok),
         })
         .await
         .unwrap()
         .unwrap();
         assert_eq!(r3["ok"], true, "{r3}");
         assert_eq!(r3["status"], "active", "{r3}");
-        assert!(activity::read_handover_picker(&dir).is_none());
+        assert!(daemon.screen_requests.issued_picker_token().is_none());
 
         // 4. Takeback over socket ends handover and restores user.
         let r4 = send_raw(ApprovalDecision {
@@ -6264,6 +6636,267 @@ mod tests {
         assert_eq!(mock.lock().unwrap().visible_workspaces, vec!["1"]);
 
         daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_enforces_live_hyprland_binds_json_including_ctrl_alt_t_keycodes_and_submaps()
+    {
+        let dir = tmp_state_dir("ho-live-binds");
+        let (backend, mock) = LeaseMockBackend::new();
+        let recorded = br#"[
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 12, "submap": "", "submap_universal": "false",
+                "key": "T", "keycode": 0, "catch_all": false,
+                "description": "Open Select Window Menu",
+                "dispatcher": "HL.Dispatcher(exec_cmd)", "arg": "90"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 8, "submap": "", "submap_universal": "false",
+                "key": "", "keycode": 33, "catch_all": false,
+                "description": "Keycode Alt+P launcher",
+                "dispatcher": "exec", "arg": "rofi"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 0, "submap": "resize", "submap_universal": "false",
+                "key": "Escape", "keycode": 0, "catch_all": false,
+                "description": "Exit resize submap",
+                "dispatcher": "submap", "arg": "reset"
+            },
+            {
+                "locked": false, "mouse": false, "release": false, "repeat": false,
+                "modmask": 4, "submap": "resize", "submap_universal": "true",
+                "key": "F12", "keycode": 0, "catch_all": false,
+                "description": "Universal Ctrl+F12",
+                "dispatcher": "exec", "arg": "toggle"
+            }
+        ]"#;
+        let parsed =
+            crate::backends::hyprland::parse_hyprland_binds_json(recorded, Some("default"))
+                .unwrap();
+        mock.lock().unwrap().key_bindings = Ok(Some(parsed));
+
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+
+        let ho = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"mode": "handover", "window_id": "0xagent", "reason": "drive app", "estimate_s": 60}),
+            )
+            .await,
+        );
+        let ho_id = ho["request_id"].as_str().unwrap().to_string();
+        daemon
+            .screen_requests
+            .decide_action(&daemon, &ho_id, "handover")
+            .unwrap();
+        wait_for_handover_active(&daemon).await;
+
+        // 1. User's custom Ctrl+Alt+T (modmask 12) is refused in desktop_hotkey.
+        let r_cat = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["ctrl", "alt", "t"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_cat["isError"], true, "{r_cat}");
+        assert!(
+            result_text(&r_cat).contains("Open Select Window Menu"),
+            "{r_cat}"
+        );
+
+        // 2. Same binding refused via desktop_type paste_keys BEFORE touching uinput/clipboard.
+        let r_paste = call_tool(
+            &mut s1,
+            "desktop_type",
+            json!({"text": "x", "use_clipboard": true, "paste_keys": ["ctrl", "alt", "T"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_paste["isError"], true, "{r_paste}");
+        assert!(result_text(&r_paste).contains("Open Select Window Menu"));
+
+        // 3. Keycode-bound Alt+P (XKB code 33 -> evdev KEY_P) and submap_universal Ctrl+F12 refused.
+        let r_kc = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["alt", "p"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_kc["isError"], true, "{r_kc}");
+        assert!(result_text(&r_kc).contains("Keycode Alt+P launcher"));
+
+        let r_univ = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["ctrl", "f12"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_univ["isError"], true, "{r_univ}");
+        assert!(result_text(&r_univ).contains("Universal Ctrl+F12"));
+        assert!(daemon.fake_uinput_log().is_empty());
+
+        // 4. Inactive submap binding (`resize` Escape) is NOT falsely blocked, and normal typing
+        //    (including uppercase 'T') and Ctrl+C still work.
+        let r_esc = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["Escape"], "observe": "none"}),
+        )
+        .await;
+        assert_ne!(r_esc["isError"], true, "{r_esc}");
+
+        let r_type = call_tool(
+            &mut s1,
+            "desktop_type",
+            json!({"text": "Hello T!", "observe": "none"}),
+        )
+        .await;
+        assert_ne!(r_type["isError"], true, "{r_type}");
+
+        // 5. Batch stops at Ctrl+Alt+T after running Ctrl+C.
+        let r_batch = call_tool(
+            &mut s1,
+            "desktop_batch",
+            json!({
+                "observe": "none",
+                "actions": [
+                    {"tool": "desktop_hotkey", "args": {"keys": ["ctrl", "c"]}},
+                    {"tool": "desktop_hotkey", "args": {"keys": ["ctrl", "alt", "t"]}}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(r_batch["isError"], true, "{r_batch}");
+        assert!(result_text(&r_batch).contains("Open Select Window Menu"));
+        assert_eq!(
+            daemon.fake_uinput_log(),
+            vec!["hotkey:Escape", "type:Hello T!", "hotkey:ctrl+c"]
+        );
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn handover_fails_closed_when_reading_live_compositor_bindings_fails() {
+        let dir = tmp_state_dir("ho-binds-fail-closed");
+        let (backend, mock) = LeaseMockBackend::new();
+        mock.lock().unwrap().key_bindings = Err("hyprctl binds -j IPC timed out".into());
+
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        daemon.enable_activity(false);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent");
+
+        let ho = result_json(
+            &call_tool(
+                &mut s1,
+                "desktop_request_screen",
+                json!({"mode": "handover", "window_id": "0xagent", "reason": "drive", "estimate_s": 60}),
+            )
+            .await,
+        );
+        let ho_id = ho["request_id"].as_str().unwrap().to_string();
+        daemon
+            .screen_requests
+            .decide_action(&daemon, &ho_id, "handover")
+            .unwrap();
+        wait_for_handover_active(&daemon).await;
+
+        // Even ordinarily-safe hotkeys and typing fail closed when live bindings failed to load.
+        let r_hk = call_tool(
+            &mut s1,
+            "desktop_hotkey",
+            json!({"keys": ["ctrl", "c"], "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_hk["isError"], true, "{r_hk}");
+        assert!(result_text(&r_hk).contains("live compositor key bindings could not be loaded"));
+
+        let r_ty = call_tool(
+            &mut s1,
+            "desktop_type",
+            json!({"text": "hello", "observe": "none"}),
+        )
+        .await;
+        assert_eq!(r_ty["isError"], true, "{r_ty}");
+        assert!(result_text(&r_ty).contains("live compositor key bindings could not be loaded"));
+        assert!(daemon.fake_uinput_log().is_empty());
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn picker_display_delay_blocks_instant_claim_when_publishing() {
+        let dir = tmp_state_dir("ho-picker-delay");
+        let (backend, mock) = LeaseMockBackend::new();
+        let cursor_arc = Arc::clone(&mock.lock().unwrap().cursor);
+        let daemon = SharedDaemon::with_state_dir(Box::new(backend), false, dir.clone());
+        // Hold overlay.lock so publishing never spawns a real overlay during the test.
+        let lock_file = std::fs::File::create(dir.join("overlay.lock")).unwrap();
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        daemon.enable_activity(true);
+        daemon.set_fake_uinput(FakeUinput {
+            log: Vec::new(),
+            on_action: None,
+            cursor: Some(cursor_arc),
+        });
+
+        let mut s1 = ClientSession::new(Arc::clone(&daemon), "agent1");
+        s1.window_key = Some("0xagent".into());
+        s1.publish_handover_candidate(Some(&mock.lock().unwrap().windows));
+
+        assert_eq!(
+            daemon
+                .screen_requests
+                .open_handover_picker(&daemon)
+                .unwrap(),
+            1
+        );
+        // Verify daemon published `pending_picker` into its state-<pid>.json for the overlay.
+        let agg = activity::aggregate(&dir);
+        assert_eq!(agg.pending_pickers.len(), 1);
+        let tok = agg.pending_pickers[0].token.clone();
+
+        // Immediate (0 ms) claim is refused without consuming the token!
+        let err = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&tok))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("just opened"), "{err}");
+        assert!(daemon.screen_requests.issued_picker_token().is_some());
+
+        // After MIN_PICKER_DISPLAY (200 ms), clicking succeeds and clears `pending_picker`.
+        tokio::time::advance(MIN_PICKER_DISPLAY + Duration::from_millis(10)).await;
+        let snap = daemon
+            .screen_requests
+            .offer_handover(&daemon, s1.session_id(), "0xagent", Some(&tok))
+            .await
+            .unwrap();
+        assert_eq!(snap.status, RequestStatus::Active);
+        assert!(activity::aggregate(&dir).pending_pickers.is_empty());
+
+        daemon.shutdown();
+        drop(lock_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
