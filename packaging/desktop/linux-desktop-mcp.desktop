@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=linux-desktop-mcp
+Comment=Native Computer-Use MCP server for Linux and Wayland
+Exec=/usr/bin/linux-desktop-mcp
+Terminal=false
+NoDisplay=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

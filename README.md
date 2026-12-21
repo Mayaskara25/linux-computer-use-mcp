@@ -17,8 +17,8 @@
 ## Desktop Support
 
 - **Tested & ready:** Hyprland (Wayland) — tested with Claude Code and Antigravity (Gemini) on GTK3/4, Firefox, Qt, Chromium, ONLYOFFICE, and Logisim.
-- **Implemented, needs testers:** Sway / wlroots and X11 / Xvfb.
-- **Partial / coming soon:** GNOME (Mutter) & KDE (KWin) — portal screen capture works, window list & focus PRs welcome ([CONTRIBUTING.md](CONTRIBUTING.md)); AUR package coming once AUR sign-ups reopen.
+- **Implemented, needs native testing:** KDE Plasma 6 (Wayland, KWin scripting + ScreenShot2 + KGlobalAccel), Sway / wlroots, and X11 / Xvfb.
+- **Partial / coming soon:** GNOME (Mutter) — portal screen capture works, extension PRs welcome ([CONTRIBUTING.md](CONTRIBUTING.md)); AUR package coming once AUR sign-ups reopen.
 
 ## Quick Start
 

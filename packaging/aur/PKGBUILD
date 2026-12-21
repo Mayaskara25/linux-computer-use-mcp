@@ -50,4 +50,5 @@ package() {
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
   install -Dm644 packaging/udev/70-linux-desktop-mcp.rules -t "$pkgdir/usr/lib/udev/rules.d/"
   install -Dm644 packaging/modules-load.d/linux-desktop-mcp.conf -t "$pkgdir/usr/lib/modules-load.d/"
+  install -Dm644 packaging/desktop/linux-desktop-mcp.desktop -t "$pkgdir/usr/share/applications/"
 }

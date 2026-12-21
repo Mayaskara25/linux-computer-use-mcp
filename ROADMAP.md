@@ -35,14 +35,14 @@ Two independent layers must work for a desktop to be "supported":
 | Capability | Hyprland | Sway / wlroots | KDE Plasma (Wayland) | GNOME (Wayland) | X11 |
 |---|---|---|---|---|---|
 | Input (uinput) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| List windows + geometry | ✅ | ✅ | ⏳ KWin scripting over D-Bus | ⏳ bundled GNOME Shell extension | ✅ |
-| Focus window | ✅ | ✅ | ⏳ KWin scripting | ⏳ extension | ✅ |
-| Screenshots | ✅ grim | ✅ grim | ⚠️ portal → ⏳ KWin ScreenShot2 | ⚠️ portal → ⏳ extension | ✅ |
-| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify) | ⏳ extension | ⏳ |
-| Workspace guard | ✅ | ⏳ | ⏳ virtual desktops | ⏳ workspaces | ⏳ |
-| Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ⏳ KWin scripting | ⏳ extension | ✅ xdotool |
-| Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI (not live-tested) | ✅ AT-SPI (not live-tested) | ✅ AT-SPI |
-| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ⏳ layer-shell (verify) | ⏳ extension | ⏳ |
+| List windows + geometry | ✅ | ✅ | ✅ KWin 6 scripting over D-Bus | ⏳ bundled GNOME Shell extension | ✅ |
+| Focus window | ✅ | ✅ | ✅ KWin 6 scripting (switches desktop) | ⏳ extension | ✅ |
+| Screenshots | ✅ grim | ✅ grim | ✅ KWin ScreenShot2 (portal fallback) | ⚠️ portal → ⏳ extension | ✅ |
+| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify native) | ⏳ extension | ⏳ |
+| Workspace guard | ✅ | ⏳ | ✅ virtual desktops (`"1"`, `"2"`, …; `"all"` refused) | ⏳ workspaces | ⏳ |
+| Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ✅ KWin 6 scripting | ⏳ extension | ✅ xdotool |
+| Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI |
+| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify native) | ⏳ extension | ⏳ |
 | Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
 
 ✅ done · ⚠️ works with limits · ⏳ planned

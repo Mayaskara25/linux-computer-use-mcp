@@ -1,4 +1,5 @@
 pub mod hyprland;
+pub mod kde;
 pub mod portal;
 pub mod wlroots;
 pub mod x11;
@@ -194,16 +195,30 @@ pub fn detect_compositor() -> CompositorKind {
     )
 }
 
+fn select_kde_backend_from_probe(probe: Result<()>) -> Box<dyn CompositorBackend> {
+    match probe {
+        Ok(()) => Box::new(kde::KdeBackend::new()),
+        Err(err) => {
+            eprintln!(
+                "linux-desktop-mcp: KWin scripting unreachable ({err:#}); falling back to kde-portal (no window list/focus)"
+            );
+            Box::new(portal::PortalBackend::new("kde-portal"))
+        }
+    }
+}
+
 /// Instantiate the appropriate compositor backend for the current session.
 pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
     match detect_compositor() {
         CompositorKind::Hyprland => Ok(Box::new(hyprland::HyprlandBackend::from_env()?)),
         CompositorKind::Sway => Ok(Box::new(wlroots::SwayBackend::new())),
         CompositorKind::Gnome => Ok(Box::new(portal::PortalBackend::new("gnome-portal"))),
-        CompositorKind::Kde => Ok(Box::new(portal::PortalBackend::new("kde-portal"))),
+        CompositorKind::Kde => Ok(select_kde_backend_from_probe(
+            kde::probe_kwin_scripting_blocking(),
+        )),
         CompositorKind::X11 => Ok(Box::new(x11::X11Backend::new())),
         other => bail!(
-            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, GNOME/KDE portal, X11). \
+            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, KDE/KWin, GNOME portal, X11). \
              See CONTRIBUTING.md to add an adapter in ~60 lines."
         ),
     }
@@ -232,6 +247,15 @@ mod tests {
         assert_eq!(
             detect_compositor_from("KDE", false, false, true, true),
             CompositorKind::Kde
+        );
+    }
+
+    #[test]
+    fn selects_kde_backend_on_probe_ok_and_portal_on_err() {
+        assert_eq!(select_kde_backend_from_probe(Ok(())).name(), "kde");
+        assert_eq!(
+            select_kde_backend_from_probe(Err(anyhow::anyhow!("no kwin"))).name(),
+            "kde-portal"
         );
     }
 

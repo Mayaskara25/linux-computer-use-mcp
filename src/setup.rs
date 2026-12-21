@@ -153,7 +153,7 @@ pub fn run_setup_with(
         .with_context(|| format!("systemctl --user enable --now {UNIT_NAME} failed"))?;
     out(&format!("Enabled and started {UNIT_NAME}."));
     out(
-        "The daemon needs your compositor's environment (WAYLAND_DISPLAY, HYPRLAND_INSTANCE_SIGNATURE, \
+        "The daemon needs your compositor's environment (WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP, HYPRLAND_INSTANCE_SIGNATURE, \
          DBUS_SESSION_BUS_ADDRESS). If it fails to start, import it from your compositor config, e.g. \
          `dbus-update-activation-environment --systemd --all`, and make sure graphical-session.target is reached.",
     );
