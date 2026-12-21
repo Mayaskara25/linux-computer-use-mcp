@@ -6,11 +6,11 @@
 //! directory blocks every mutating tool in every process.
 
 use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -377,31 +377,102 @@ pub fn stop_path(dir: &Path) -> PathBuf {
     dir.join("STOP")
 }
 
+/// How long a `HANDOVER_PICKER` offer remains valid after `linux-desktop-mcp handover` writes it.
+pub const PICKER_OFFER_TTL_MS: u64 = 30_000;
+
+/// Pending picker card state written by `linux-desktop-mcp handover` to `HANDOVER_PICKER`.
+/// Binds an overlay picker click to a short-lived, single-use random token and the exact
+/// `(daemon_pid, session_id, window_id)` candidates shown on the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickerOffer {
+    pub token: String,
+    pub created_ms: u64,
+    #[serde(default)]
+    pub candidates: Vec<HandoverCandidate>,
+}
+
 /// Trigger file created by `linux-desktop-mcp handover` telling the overlay to display the
 /// session picker card. Never grants a handover by itself: only an overlay click does.
 pub fn handover_picker_path(dir: &Path) -> PathBuf {
     dir.join("HANDOVER_PICKER")
 }
 
-/// Wall-clock timestamp (ms) recorded in `HANDOVER_PICKER`, if present and valid.
-pub fn read_handover_picker(dir: &Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(handover_picker_path(dir)).ok()?;
-    raw.trim().parse::<u64>().ok()
+fn generate_picker_token() -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !ok {
+        let hi = now_ms() ^ (u64::from(std::process::id()) << 32);
+        let lo = FALLBACK_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        bytes[..8].copy_from_slice(&hi.to_le_bytes());
+        bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    }
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
-/// Write `HANDOVER_PICKER` with the current wall-clock ms so the overlay displays the session
-/// picker card. This ONLY triggers the card; it never grants a handover.
-pub fn request_handover_picker(dir: &Path) -> Result<u64> {
+/// True when `offer` is within [`PICKER_OFFER_TTL_MS`] of `now` (and not bogusly far in the future).
+pub fn is_picker_offer_fresh(offer: &PickerOffer, now: u64) -> bool {
+    !offer.token.is_empty()
+        && offer.created_ms <= now.saturating_add(5_000)
+        && now.saturating_sub(offer.created_ms) <= PICKER_OFFER_TTL_MS
+}
+
+/// Read and parse `HANDOVER_PICKER` if present, a regular file (not symlink), and valid JSON.
+pub fn read_handover_picker(dir: &Path) -> Option<PickerOffer> {
+    let path = handover_picker_path(dir);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let offer: PickerOffer = serde_json::from_str(raw.trim()).ok()?;
+    if offer.token.is_empty() {
+        return None;
+    }
+    Some(offer)
+}
+
+/// Write `HANDOVER_PICKER` (mode `0600`) with a single-use token, timestamp, and the listed
+/// `candidates` so the overlay displays the session picker card. This ONLY triggers the card;
+/// it never grants a handover.
+pub fn request_handover_picker(
+    dir: &Path,
+    candidates: &[HandoverCandidate],
+) -> Result<PickerOffer> {
     ensure_dir(dir)?;
-    let ts = now_ms();
+    let offer = PickerOffer {
+        token: generate_picker_token(),
+        created_ms: now_ms(),
+        candidates: candidates.to_vec(),
+    };
+    let body = serde_json::to_string(&offer)?;
     let final_path = handover_picker_path(dir);
     let tmp = dir.join(format!(".handover-picker-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, format!("{ts}\n"))
-        .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("Failed to create {}", tmp.display()))?;
+        f.write_all(body.as_bytes())
+            .and_then(|()| f.write_all(b"\n"))
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+    }
     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     std::fs::rename(&tmp, &final_path)
         .with_context(|| format!("Failed to rename to {}", final_path.display()))?;
-    Ok(ts)
+    Ok(offer)
 }
 
 /// Remove `HANDOVER_PICKER` once the user picks a session, cancels, or the picker expires.

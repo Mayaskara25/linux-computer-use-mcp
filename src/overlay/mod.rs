@@ -52,9 +52,7 @@ use self::render::{
     CanvasButton, CanvasLayout, CanvasRenderer, HandoverBadgeLayout, PickerButton, PickerLayout,
     PromptButton, PromptLayout, format_estimate_duration,
 };
-use crate::activity::{
-    self, ActiveLease, Aggregate, HandoverCandidate, PendingPrompt, PromptKind, State,
-};
+use crate::activity::{self, ActiveLease, Aggregate, PendingPrompt, PromptKind, State};
 
 /// Environment variable that disables auto-starting the border overlay when set to `"1"`.
 pub const NO_OVERLAY_ENV: &str = "LINUX_DESKTOP_MCP_NO_OVERLAY";
@@ -762,7 +760,7 @@ impl Drop for Notifier {
     }
 }
 
-const PICKER_TIMEOUT_MS: u64 = 60_000;
+const PICKER_TIMEOUT_MS: u64 = activity::PICKER_OFFER_TTL_MS;
 
 enum PromptNotifyEvent {
     NotifId(String),
@@ -1543,6 +1541,7 @@ struct PromptSurf {
     layer: LayerSurface,
     size: Option<(u32, u32)>,
     scale: i32,
+    top_margin: i32,
 }
 
 struct Overlay {
@@ -1571,7 +1570,7 @@ struct Overlay {
     active_prompt: Option<(PendingPrompt, PromptLayout)>,
     /// Interactive session-picker card (one per output) for `linux-desktop-mcp handover`.
     pickers: Vec<PromptSurf>,
-    active_picker: Option<(Vec<HandoverCandidate>, PickerLayout)>,
+    active_picker: Option<(activity::PickerOffer, PickerLayout)>,
     picker_hovered: Option<(wl_surface::WlSurface, PickerButton)>,
     picker_pressed: Option<(wl_surface::WlSurface, PickerButton)>,
     /// Request IDs already clicked locally so we never double-send before state refreshes.
@@ -1709,6 +1708,9 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         };
         if !state.canvas_surfaces.is_empty() && state.hypr_socket.is_some() {
             timeout = timeout.min(HOVER_POLL_INTERVAL);
+        }
+        if state.active_picker.is_some() {
+            timeout = timeout.min(Duration::from_secs(1));
         }
         if let Some(canvas_wait) = state.canvas_coalescer.time_until_due(Instant::now()) {
             timeout = timeout.min(canvas_wait.max(Duration::from_millis(1)));
@@ -1895,8 +1897,8 @@ impl Overlay {
         let card_was_showing = self.active_prompt.is_some() || self.active_picker.is_some();
         self.update_prompt(prompt, qh);
 
-        let picker_candidates = self.resolve_picker_candidates(now_wall);
-        self.update_picker(picker_candidates, qh);
+        let picker_offer = self.resolve_picker_offer(now_wall);
+        self.update_picker(picker_offer, qh);
 
         let card_is_showing = self.active_prompt.is_some() || self.active_picker.is_some();
         if card_is_showing != card_was_showing {
@@ -1906,9 +1908,10 @@ impl Overlay {
         }
     }
 
-    fn resolve_picker_candidates(&self, now_wall: u64) -> Option<Vec<HandoverCandidate>> {
-        let ts = activity::read_handover_picker(&self.dir)?;
-        if now_wall.saturating_sub(ts) > PICKER_TIMEOUT_MS
+    fn resolve_picker_offer(&self, now_wall: u64) -> Option<activity::PickerOffer> {
+        let mut offer = activity::read_handover_picker(&self.dir)?;
+        if now_wall.saturating_sub(offer.created_ms) > PICKER_TIMEOUT_MS
+            || !activity::is_picker_offer_fresh(&offer, now_wall)
             || self.last_agg.stopped
             || self.last_agg.active_lease.is_some()
             || self.active_prompt.is_some()
@@ -1916,11 +1919,19 @@ impl Overlay {
             activity::clear_handover_picker(&self.dir);
             return None;
         }
-        if self.last_agg.handover_candidates.is_empty() {
+        // Only display candidates that were both listed in `HANDOVER_PICKER` and are still live.
+        offer.candidates.retain(|c| {
+            self.last_agg.handover_candidates.iter().any(|live| {
+                live.daemon_pid == c.daemon_pid
+                    && live.session_id == c.session_id
+                    && live.window_id == c.window_id
+            })
+        });
+        if offer.candidates.is_empty() {
             activity::clear_handover_picker(&self.dir);
             return None;
         }
-        Some(self.last_agg.handover_candidates.clone())
+        Some(offer)
     }
 
     fn has_configured_surface(&self) -> bool {
@@ -1955,6 +1966,12 @@ impl Overlay {
             if spec != self.badge_spec {
                 self.update_badge(spec, qh);
             }
+        }
+        if let Some((offer, _)) = &self.active_picker
+            && !activity::is_picker_offer_fresh(offer, activity::now_ms())
+        {
+            activity::clear_handover_picker(&self.dir);
+            self.clear_pickers();
         }
         if let Some((prompt, _)) = &self.active_prompt
             && prompt.deadline_ms.is_some()
@@ -2717,6 +2734,16 @@ impl Overlay {
             PROMPT_TOP_MARGIN
         };
 
+        // Reposition any already-open prompt surfaces if the handover badge appeared or disappeared
+        // while the prompt stayed open.
+        for p in &mut self.prompts {
+            if p.top_margin != top_margin {
+                p.top_margin = top_margin;
+                p.layer.set_margin(top_margin, BADGE_MARGIN, 0, 0);
+                p.layer.commit();
+            }
+        }
+
         let outputs: Vec<_> = self.output_state.outputs().collect();
         for output in outputs {
             if self.closed_outputs.contains(&output)
@@ -2755,6 +2782,7 @@ impl Overlay {
                 layer,
                 size: None,
                 scale,
+                top_margin,
             });
         }
     }
@@ -2827,23 +2855,19 @@ impl Overlay {
         }
     }
 
-    fn update_picker(
-        &mut self,
-        candidates: Option<Vec<HandoverCandidate>>,
-        qh: &QueueHandle<Self>,
-    ) {
-        let Some(candidates) = candidates else {
+    fn update_picker(&mut self, offer: Option<activity::PickerOffer>, qh: &QueueHandle<Self>) {
+        let Some(offer) = offer else {
             self.clear_pickers();
             return;
         };
         let same = self
             .active_picker
             .as_ref()
-            .is_some_and(|(cur, _)| cur == &candidates);
+            .is_some_and(|(cur, _)| cur == &offer);
         if !same {
             self.clear_pickers();
-            let layout = self.renderer.layout_picker(&candidates);
-            self.active_picker = Some((candidates, layout));
+            let layout = self.renderer.layout_picker(&offer.candidates);
+            self.active_picker = Some((offer, layout));
         }
         let Some((_, layout)) = self.active_picker.as_ref().cloned() else {
             return;
@@ -2886,12 +2910,13 @@ impl Overlay {
                 layer,
                 size: None,
                 scale,
+                top_margin: PROMPT_TOP_MARGIN,
             });
         }
     }
 
     fn draw_picker(&mut self, idx: usize) {
-        let Some((candidates, layout)) = self.active_picker.clone() else {
+        let Some((offer, layout)) = self.active_picker.clone() else {
             return;
         };
         let p = &self.pickers[idx];
@@ -2919,7 +2944,7 @@ impl Overlay {
             .as_ref()
             .and_then(|(s, btn)| (s == self.pickers[idx].layer.wl_surface()).then_some(*btn));
         self.renderer
-            .render_picker(canvas, &layout, scale, &candidates, hovered);
+            .render_picker(canvas, &layout, scale, &offer.candidates, hovered);
         let p = &self.pickers[idx];
         let wl = p.layer.wl_surface();
         wl.damage_buffer(0, 0, bw_i, bh_i);
@@ -2929,22 +2954,27 @@ impl Overlay {
     }
 
     fn handle_picker_click(&mut self, button: PickerButton) {
-        let Some((candidates, _)) = self.active_picker.clone() else {
+        let Some((offer, _)) = self.active_picker.clone() else {
             return;
         };
-        activity::clear_handover_picker(&self.dir);
         self.clear_pickers();
         if let PickerButton::Select(idx) = button
-            && let Some(cand) = candidates.get(idx)
-            && let Err(err) = crate::mcp::screen_request::send_offer_handover(
+            && let Some(cand) = offer.candidates.get(idx)
+        {
+            // Send the single-use `offer.token` BEFORE clearing `HANDOVER_PICKER` so the daemon
+            // verifies the live picker offer and consumes it atomically; clear afterwards as a
+            // fallback if the daemon call fails.
+            if let Err(err) = crate::mcp::screen_request::send_offer_handover(
                 &self.dir,
                 cand.daemon_pid,
                 cand.session_id,
                 &cand.window_id,
-            )
-        {
-            eprintln!("linux-desktop-mcp overlay: failed offering handover: {err:#}");
+                Some(&offer.token),
+            ) {
+                eprintln!("linux-desktop-mcp overlay: failed offering handover: {err:#}");
+            }
         }
+        activity::clear_handover_picker(&self.dir);
     }
 
     fn redraw_all(&mut self, now: Instant) {
@@ -3983,5 +4013,78 @@ mod tests {
         ho_agg.active_lease = Some(base);
         let spec = badge_spec_for(&ho_agg, 30_000).unwrap();
         assert_eq!(spec.handover_daemon_pid, Some(42));
+    }
+
+    #[test]
+    fn picker_offer_roundtrip_freshness_symlink_rejection_and_input_regions() {
+        let dir =
+            std::env::temp_dir().join(format!("ldm-overlay-picker-offer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cands = vec![
+            crate::activity::HandoverCandidate {
+                daemon_pid: 42,
+                session_id: 1,
+                client: "saathi".into(),
+                window_id: "0x1".into(),
+                window_label: "firefox — Docs".into(),
+                last_action: "press Next".into(),
+            },
+            crate::activity::HandoverCandidate {
+                daemon_pid: 42,
+                session_id: 2,
+                client: "claude".into(),
+                window_id: "0x2".into(),
+                window_label: "code — main.rs".into(),
+                last_action: String::new(),
+            },
+        ];
+
+        // PickerOffer round-trips with non-empty 32-char hex token and 30 s freshness window.
+        let offer = crate::activity::request_handover_picker(&dir, &cands).unwrap();
+        assert_eq!(offer.token.len(), 32);
+        let read_back = crate::activity::read_handover_picker(&dir).unwrap();
+        assert_eq!(read_back, offer);
+        assert!(crate::activity::is_picker_offer_fresh(
+            &read_back,
+            read_back.created_ms + 1_000
+        ));
+        assert!(!crate::activity::is_picker_offer_fresh(
+            &read_back,
+            read_back.created_ms + crate::activity::PICKER_OFFER_TTL_MS + 1
+        ));
+        assert!(!crate::activity::is_picker_offer_fresh(
+            &read_back,
+            read_back.created_ms.saturating_sub(10_000)
+        ));
+
+        // Symlink at HANDOVER_PICKER is refused.
+        let target = dir.join("real.json");
+        std::fs::write(&target, serde_json::to_string(&offer).unwrap()).unwrap();
+        crate::activity::clear_handover_picker(&dir);
+        std::os::unix::fs::symlink(&target, crate::activity::handover_picker_path(&dir)).unwrap();
+        assert!(crate::activity::read_handover_picker(&dir).is_none());
+
+        // Picker input region covers ONLY candidate rows + Cancel button (rest is click-through).
+        let mut renderer = CanvasRenderer::new();
+        let layout = renderer.layout_picker(&cands);
+        let rects = layout.input_rects();
+        assert_eq!(rects.len(), cands.len() + 1);
+        for r in &rects {
+            assert!(r.x >= 0 && r.y >= 0);
+            assert!(r.x + r.width <= layout.width as i32);
+            assert!(r.y + r.height <= layout.height as i32);
+        }
+        // Top-left header area of the picker card is click-through (not inside any input rect).
+        assert!(layout.hit_test(4.0, 4.0).is_none());
+        // Handover badge input region covers ONLY the Take back button (left text is click-through).
+        let badge = renderer.layout_handover_badge("AGENT HAS THE SCREEN — ~2 min left");
+        assert!(!badge.takeback_rect.contains(4.0, 4.0));
+        assert!(badge.takeback_rect.x > 0);
+        assert!(badge.takeback_rect.contains(
+            f64::from(badge.takeback_rect.x + 4),
+            f64::from(badge.takeback_rect.y + 4)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,7 +39,9 @@ use crate::activity::{self, ActivityTracker};
 use crate::backends::{CompositorBackend, detect_backend};
 use crate::input::MouseButton;
 use crate::input::clipboard;
-use crate::input::uinput::{UinputDriver, is_direct_typeable, parse_key_with_shift};
+use crate::input::uinput::{
+    UinputDriver, check_handover_keys, is_direct_typeable, parse_key_with_shift,
+};
 use crate::profiles::{self, ProfileStore, RelativeActionHint};
 use crate::session_lock::SessionLockGuard;
 use crate::types::{Rect, WindowInfo};
@@ -1150,6 +1152,9 @@ impl InputState {
     ) -> Result<()> {
         if !in_lease {
             daemon.check_no_pending_screen_request()?;
+            if daemon.screen_requests.active_handover().is_some() {
+                check_handover_keys(keys)?;
+            }
         }
         #[cfg(test)]
         if Self::try_fake_uinput(daemon, &format!("hotkey:{}", keys.join("+")), None) {
@@ -1984,6 +1989,7 @@ impl Drop for ClientSession {
 impl ClientSession {
     pub fn new(daemon: Arc<SharedDaemon>, default_client_name: &str) -> Self {
         let session_id = daemon.alloc_session_id();
+        daemon.screen_requests.register_session(session_id);
         let event_channel = Some(daemon.events.register_session(session_id));
         let cleaned = activity::sanitize_client_name(default_client_name);
         Self {
@@ -2418,14 +2424,27 @@ impl ClientSession {
 
     fn publish_handover_candidate(&self, windows: Option<&[WindowInfo]>) {
         let Some(wid) = self.window_key.as_deref().filter(|k| *k != "all") else {
+            self.daemon
+                .screen_requests
+                .remove_session_candidate(&self.daemon, self.session_id);
             return;
         };
         let allowed = self.daemon.allowed_workspaces();
         let win = windows.and_then(|ws| ws.iter().find(|w| w.id == wid));
+        if windows.is_some() && win.is_none() {
+            // The session's previously snapshotted window closed.
+            self.daemon
+                .screen_requests
+                .remove_session_candidate(&self.daemon, self.session_id);
+            return;
+        }
         if let Some(w) = win
             && !allowed.is_empty()
             && !allowed.contains(&w.workspace)
         {
+            self.daemon
+                .screen_requests
+                .remove_session_candidate(&self.daemon, self.session_id);
             return;
         }
         let window_label = match win {
@@ -2449,6 +2468,54 @@ impl ClientSession {
         );
     }
 
+    /// Enforce handover confinement for a concrete screen coordinate `(x, y)` before any real
+    /// pointer action (`desktop_press`, `desktop_double_click`, `desktop_long_press`,
+    /// `desktop_drag`, `desktop_scroll`, or element-click fallbacks in `desktop_focus` /
+    /// `desktop_type`). Catches element centers that fall outside the handover window rect.
+    async fn check_handover_point(
+        &self,
+        x: i32,
+        y: i32,
+        prefetched: Option<&[WindowInfo]>,
+    ) -> Result<()> {
+        if self.in_screen_lease {
+            return Ok(());
+        }
+        let Some(ho) = self.daemon.screen_requests.active_handover() else {
+            return Ok(());
+        };
+        if ho.session_id != self.session_id {
+            bail!("{}", screen_request::HANDOVER_OTHER_SESSION_BLOCK);
+        }
+        let owned;
+        let windows = match prefetched {
+            Some(ws) => ws,
+            None => {
+                owned = self.daemon.backend.list_windows().await?;
+                &owned
+            }
+        };
+        let Some(ho_win) = windows.iter().find(|w| w.id == ho.window_id) else {
+            bail!("Input blocked: handover window is no longer open");
+        };
+        let inside = ho_win.rect.contains(x, y)
+            || windows
+                .iter()
+                .any(|w| ho.matches_window(w) && w.rect.contains(x, y));
+        if !inside {
+            let r = ho_win.rect;
+            bail!(
+                "Input blocked: point ({x}, {y}) is outside handover window `{}` (x {}..{}, y {}..{}); handover input is confined to that window",
+                ho.window_class,
+                r.x,
+                r.x + r.width as i32,
+                r.y,
+                r.y + r.height as i32
+            );
+        }
+        Ok(())
+    }
+
     /// Enforce handover ownership, ended-handover notification, and window confinement on any
     /// real-input call (`!in_screen_lease`). Never skips `--confirm-before`.
     async fn check_handover_for_real_input(
@@ -2456,13 +2523,14 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
+        mut input: Option<&mut InputState>,
     ) -> Result<()> {
         if self.in_screen_lease {
             return Ok(());
         }
         self.daemon
             .screen_requests
-            .expire_handover_if_due(&self.daemon)
+            .expire_handover_if_due_with_input(&self.daemon, input.as_deref_mut())
             .await;
         if let Some(reason) = self
             .daemon
@@ -2488,17 +2556,11 @@ impl ClientSession {
                 &owned
             }
         };
-        let is_ho_win = |w: &WindowInfo| -> bool {
-            w.id == ho.window_id
-                || (ho.window_pid.is_some()
-                    && w.pid == ho.window_pid
-                    && w.workspace == ho.window_workspace)
-        };
         let Some(ho_win) = windows.iter().find(|w| w.id == ho.window_id) else {
             let _ = self
                 .daemon
                 .screen_requests
-                .end_handover(&self.daemon, "window closed", None, false)
+                .end_handover_with_input(&self.daemon, "window closed", None, false, input)
                 .await;
             let _ = self
                 .daemon
@@ -2521,7 +2583,7 @@ impl ClientSession {
                 .filter(|s| !s.is_empty())
             {
                 let matched = windows_matching(windows, spec);
-                if matched.is_empty() || matched.iter().any(|w| !is_ho_win(w)) {
+                if matched.is_empty() || matched.iter().any(|w| !ho.matches_window(w)) {
                     bail!(
                         "Input blocked: during a handover, input is confined to `{}` ({}) — cannot target `{spec}`",
                         ho.window_class,
@@ -2537,7 +2599,7 @@ impl ClientSession {
                 && self.elements.get(el_id).is_some()
             {
                 let ok_win = self.window_key.as_deref().is_some_and(|wk| {
-                    wk == ho.window_id || windows.iter().any(|w| w.id == wk && is_ho_win(w))
+                    wk == ho.window_id || windows.iter().any(|w| w.id == wk && ho.matches_window(w))
                 });
                 if !ok_win {
                     bail!(
@@ -2549,7 +2611,7 @@ impl ClientSession {
             }
         }
 
-        // Refuse raw coordinates outside the handover window (or its same-app dialogs).
+        // Refuse raw coordinates outside the handover window (or its newly-opened dialogs).
         for (id_key, x_key, y_key) in [
             ("element_id", "x", "y"),
             ("from_id", "x1", "y1"),
@@ -2564,7 +2626,7 @@ impl ClientSession {
             let inside = ho_win.rect.contains(x, y)
                 || windows
                     .iter()
-                    .any(|w| is_ho_win(w) && w.rect.contains(x, y));
+                    .any(|w| ho.matches_window(w) && w.rect.contains(x, y));
             if !inside {
                 let r = ho_win.rect;
                 bail!(
@@ -2591,7 +2653,7 @@ impl ClientSession {
         }
         if name != "desktop_focus" {
             let focused = windows.iter().find(|w| w.focused);
-            if !focused.is_some_and(is_ho_win) {
+            if !focused.is_some_and(|w| ho.matches_window(w)) {
                 let other = focused.map_or("no window", |w| w.class.as_str());
                 bail!(
                     "Input blocked: focus is on `{other}`, not handover window `{}` ({})",
@@ -2643,7 +2705,8 @@ impl ClientSession {
             self.daemon.require_writable(name).await?;
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
-                self.check_handover_for_real_input(name, args, None).await?;
+                self.check_handover_for_real_input(name, args, None, input_guard.as_deref_mut())
+                    .await?;
             }
         }
 
@@ -2912,8 +2975,13 @@ impl ClientSession {
             self.daemon.require_writable(name).await?;
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
-                self.check_handover_for_real_input(name, args, prefetched_windows.as_deref())
-                    .await?;
+                self.check_handover_for_real_input(
+                    name,
+                    args,
+                    prefetched_windows.as_deref(),
+                    input.as_deref_mut(),
+                )
+                .await?;
             }
             // Steps of an approved screen lease were shown to the user and allowed: not gated.
             // During a handover `in_screen_lease` stays false so `--confirm-before` STILL applies!
@@ -2957,6 +3025,17 @@ impl ClientSession {
             }
         }
         if let Some((resolved, notes)) = self.resolve_args_targets(name, args).await? {
+            // Re-run handover confinement and `--confirm-before` on the resolved element IDs:
+            // role/near-only targets (without a `name`) or targets resolved in a fresh walk only
+            // reveal their element name and window after resolution.
+            if is_mutating_tool(name) && !self.in_screen_lease {
+                if !is_background_call(name, &resolved) {
+                    self.check_handover_for_real_input(name, &resolved, None, input.as_deref_mut())
+                        .await?;
+                }
+                self.check_confirm_gate(name, &resolved, input.as_deref_mut())
+                    .await?;
+            }
             // Name targets walked fresh: window lists fetched earlier may be stale.
             let mut content = self.exec_resolved(name, &resolved, None, input).await?;
             Self::apply_target_notes(&mut content, &notes);
@@ -3751,57 +3830,69 @@ impl ClientSession {
         &self,
         name: &str,
         args: &Value,
-        input: Option<&mut InputState>,
+        mut input: Option<&mut InputState>,
     ) -> Result<()> {
         let labels = self.daemon.confirm_before();
         if labels.is_empty()
             || !matches!(
                 name,
-                "desktop_press" | "desktop_double_click" | "desktop_long_press"
+                "desktop_press" | "desktop_double_click" | "desktop_long_press" | "desktop_drag"
             )
         {
             return Ok(());
         }
+        let specs: &[(&str, &str, &str, &str)] = if name == "desktop_drag" {
+            &[
+                ("from_id", "from_target", "x1", "y1"),
+                ("to_id", "to_target", "x2", "y2"),
+            ]
+        } else {
+            &[("element_id", "target", "x", "y")]
+        };
         let mut seen: Vec<String> = Vec::new();
-        if let Some(id) = args.get("element_id").and_then(Value::as_str) {
-            if let Some(el) = self.elements.get(id) {
-                seen.push(el.name.clone());
-            }
-        } else if let Some(t) = args.get("target").filter(|v| !v.is_null()) {
-            match t {
-                Value::String(s) => seen.push(s.clone()),
-                other => {
-                    if let Some(n) = other.get("name").and_then(Value::as_str) {
-                        seen.push(n.to_string());
+        for &(id_key, tgt_key, x_key, y_key) in specs {
+            let mut local_seen: Vec<String> = Vec::new();
+            if let Some(id) = args.get(id_key).and_then(Value::as_str) {
+                if let Some(el) = self.elements.get(id) {
+                    local_seen.push(el.name.clone());
+                }
+            } else if let Some(t) = args.get(tgt_key).filter(|v| !v.is_null()) {
+                match t {
+                    Value::String(s) => local_seen.push(s.clone()),
+                    other => {
+                        if let Some(n) = other.get("name").and_then(Value::as_str) {
+                            local_seen.push(n.to_string());
+                        }
+                    }
+                }
+            } else if args.get(x_key).is_some() {
+                let (x, y) = self.resolve_target(args, id_key, x_key, y_key)?;
+                // The accessibility tree names the button under the point (also for vision-only
+                // clients, which never see it); OCR covers apps without a tree. When the tree
+                // names nothing gated, OCR still looks: a missed Save published a video.
+                #[cfg(debug_assertions)]
+                let skip_a11y = std::env::var_os("LINUX_DESKTOP_MCP_DEBUG_GATE_OCR_ONLY").is_some();
+                #[cfg(not(debug_assertions))]
+                let skip_a11y = false;
+                if !skip_a11y {
+                    local_seen.extend(self.a11y_names_at(x, y).await);
+                }
+                if !local_seen
+                    .iter()
+                    .any(|t| confirm_gate_match(&labels, t).is_some())
+                {
+                    match self.ocr_text_at(x, y, input.as_deref_mut()).await {
+                        Ok(lines) => local_seen.extend(lines),
+                        Err(e) if local_seen.is_empty() => bail!(
+                            "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this \
+                             click publishes, saves or posts, ask the user with desktop_request_screen \
+                             instead."
+                        ),
+                        Err(_) => {}
                     }
                 }
             }
-        } else if args.get("x").is_some() {
-            let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
-            // The accessibility tree names the button under the point (also for vision-only
-            // clients, which never see it); OCR covers apps without a tree. When the tree names
-            // nothing gated, OCR still looks: a missed Save published a video.
-            #[cfg(debug_assertions)]
-            let skip_a11y = std::env::var_os("LINUX_DESKTOP_MCP_DEBUG_GATE_OCR_ONLY").is_some();
-            #[cfg(not(debug_assertions))]
-            let skip_a11y = false;
-            if !skip_a11y {
-                seen.extend(self.a11y_names_at(x, y).await);
-            }
-            if !seen
-                .iter()
-                .any(|t| confirm_gate_match(&labels, t).is_some())
-            {
-                match self.ocr_text_at(x, y, input).await {
-                    Ok(lines) => seen.extend(lines),
-                    Err(e) if seen.is_empty() => bail!(
-                        "Can't check what is at ({x}, {y}) for --confirm-before ({e:#}). If this \
-                         click publishes, saves or posts, ask the user with desktop_request_screen \
-                         instead."
-                    ),
-                    Err(_) => {}
-                }
-            }
+            seen.extend(local_seen);
         }
         #[cfg(debug_assertions)]
         eprintln!("confirm gate: {name} saw {seen:?}");
@@ -3819,6 +3910,31 @@ impl ClientSession {
                 labels.join("|"),
             );
         }
+        Ok(())
+    }
+
+    /// Check `--confirm-before` when a non-press tool (`desktop_focus`, `desktop_type`) is about
+    /// to fall back to clicking an element with the real pointer.
+    fn check_confirm_gate_element(&self, name: &str, args: &Value, el_name: &str) -> Result<()> {
+        if self.in_screen_lease {
+            return Ok(());
+        }
+        let labels = self.daemon.confirm_before();
+        if labels.is_empty() {
+            return Ok(());
+        }
+        if confirm_gate_match(&labels, el_name).is_some() {
+            let step = json!({ "tool": "desktop_press", "args": args });
+            bail!(
+                "Clicking `{}` needs the user's approval first (--confirm-before {}). Ask with \
+                 desktop_request_screen: the window_id, a reason saying what this click will do, \
+                 and steps [{step}]. The user sees the click on the approval card and it runs only \
+                 if they allow it. No input was sent.",
+                el_name.trim(),
+                labels.join("|"),
+            );
+        }
+        let _ = name;
         Ok(())
     }
 
@@ -4138,19 +4254,27 @@ impl ClientSession {
     /// or element typing): make that window the focused one and verify it. Refuses when the
     /// window is on a hidden workspace, where the input would land on the visible screen instead.
     /// Returns a note for the reply ("" when the window already had focus or is unknown).
-    async fn focus_for_real_input(&mut self, why: Option<&str>) -> Result<String> {
+    async fn focus_for_real_input(
+        &mut self,
+        why: Option<&str>,
+        input: &mut InputState,
+    ) -> Result<String> {
         if !self.in_screen_lease {
             self.daemon.check_no_pending_screen_request()?;
-            self.check_handover_for_real_input("auto", &Value::Null, None)
+            self.check_handover_for_real_input("auto", &Value::Null, None, Some(input))
                 .await?;
         }
         let Some(key) = self.window_key.clone().filter(|k| k != "all") else {
             return Ok(String::new());
         };
+        let because = why.map_or_else(String::new, |w| {
+            format!(" (background input was refused: {w})")
+        });
+        let windows = self.daemon.backend.list_windows().await?;
         if !self.in_screen_lease
             && let Some(ho) = self.daemon.screen_requests.active_handover()
             && ho.session_id == self.session_id
-            && key != ho.window_id
+            && !windows.iter().any(|w| w.id == key && ho.matches_window(w))
         {
             bail!(
                 "Input blocked: during a handover, input is confined to `{}` ({})",
@@ -4158,10 +4282,6 @@ impl ClientSession {
                 ho.window_id
             );
         }
-        let because = why.map_or_else(String::new, |w| {
-            format!(" (background input was refused: {w})")
-        });
-        let windows = self.daemon.backend.list_windows().await?;
         let win = windows
             .iter()
             .find(|w| w.id == key)
@@ -4279,12 +4399,7 @@ impl ClientSession {
         let windows = self.daemon.backend.list_windows().await?;
         let focused = windows.iter().find(|w| w.focused);
         if let Some(ho) = active_ho {
-            let ok = focused.is_some_and(|f| {
-                f.id == ho.window_id
-                    || (ho.window_pid.is_some()
-                        && f.pid == ho.window_pid
-                        && f.workspace == ho.window_workspace)
-            });
+            let ok = focused.is_some_and(|f| ho.matches_window(f));
             if ok {
                 if let Some(f) = focused {
                     self.key_window = Some(f.id.clone());
@@ -5155,6 +5270,7 @@ impl ClientSession {
             );
         }
 
+        let mut confirm_gated = false;
         let steps = if mode == activity::PromptKind::Handover {
             Vec::new()
         } else {
@@ -5164,7 +5280,6 @@ impl ClientSession {
 
             // The window must be on a hidden workspace; if it's already visible, just act directly,
             // unless a step is a click `--confirm-before` refuses: then the request is the approval.
-            let mut gated = false;
             if let Some(arr) = steps_val.as_array() {
                 for step in arr {
                     let (Some(tool), Some(args)) =
@@ -5182,12 +5297,12 @@ impl ClientSession {
                         .await
                         .is_err_and(|e| e.to_string().contains("needs the user's approval"))
                     {
-                        gated = true;
+                        confirm_gated = true;
                         break;
                     }
                 }
             }
-            if !gated
+            if !confirm_gated
                 && let Ok(Some(visible)) = self.daemon.backend.visible_workspaces().await
                 && visible.contains(&win.workspace)
             {
@@ -5225,6 +5340,7 @@ impl ClientSession {
             estimate_s,
             steps,
             deadline,
+            confirm_gated,
         );
         let snap = if wait_ms > 0 {
             self.daemon
@@ -5269,7 +5385,7 @@ impl ClientSession {
                         "pointer:false refused: {m}. Needs real input (on a hidden workspace: `desktop_request_screen` with steps for a click or two, or `mode: \"handover\"` with `reason` and `estimate_s` if more steps will need it)"
                     ),
                     Err(m) => {
-                        let focused = self.focus_for_real_input(Some(&m)).await?;
+                        let focused = self.focus_for_real_input(Some(&m), input).await?;
                         note = auto_note(&m, &focused);
                     }
                 }
@@ -5277,7 +5393,9 @@ impl ClientSession {
             if el.offscreen {
                 bail!("{}", offscreen_no_click(&el.name));
             }
+            self.check_confirm_gate_element("desktop_focus", args, &el.name)?;
             let (x, y) = el.rect.center();
+            self.check_handover_point(x, y, prefetched).await?;
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             input
                 .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
@@ -6230,7 +6348,7 @@ impl ClientSession {
             if el.offscreen {
                 bail!("{} ({refusal})", offscreen_no_click(&el.name));
             }
-            let focused = self.focus_for_real_input(Some(&refusal)).await?;
+            let focused = self.focus_for_real_input(Some(&refusal), input).await?;
             auto = Some(auto_note(&refusal, &focused));
         }
 
@@ -6269,6 +6387,7 @@ impl ClientSession {
                 }
                 el.rect.center()
             };
+            self.check_handover_point(x, y, prefetched).await?;
             self.daemon.check_point_workspace(x, y, prefetched).await?;
 
             // Text fields get a real click (caret and keyboard focus for the typing that usually
@@ -6344,6 +6463,7 @@ impl ClientSession {
         }
 
         let (x, y) = self.resolve_target(args, "element_id", "x", "y")?;
+        self.check_handover_point(x, y, prefetched).await?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         input
             .press(&self.daemon, self.in_screen_lease, x, y, button)
@@ -6422,6 +6542,7 @@ impl ClientSession {
         if args.get("element_id").is_some_and(|v| !v.is_null()) {
             self.check_target_window(prefetched).await?;
         }
+        self.check_handover_point(x, y, prefetched).await?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         input
@@ -6444,6 +6565,7 @@ impl ClientSession {
         if args.get("element_id").is_some_and(|v| !v.is_null()) {
             self.check_target_window(prefetched).await?;
         }
+        self.check_handover_point(x, y, prefetched).await?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         let button = parse_button(args)?;
         let duration_ms = args
@@ -6481,6 +6603,8 @@ impl ClientSession {
         {
             self.check_target_window(prefetched).await?;
         }
+        self.check_handover_point(x1, y1, prefetched).await?;
+        self.check_handover_point(x2, y2, prefetched).await?;
         self.daemon
             .check_point_workspace(x1, y1, prefetched)
             .await?;
@@ -6516,9 +6640,30 @@ impl ClientSession {
             if args.get("element_id").is_some_and(|v| !v.is_null()) {
                 self.check_target_window(prefetched).await?;
             }
+            self.check_handover_point(x, y, prefetched).await?;
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             Some((x, y))
         } else {
+            // During a handover, unscoped scroll acts at the real cursor position (which the user
+            // may have moved outside the handover window). Verify the cursor is inside the
+            // handover window, or fail closed if cursor position cannot be queried.
+            if !self.in_screen_lease
+                && self
+                    .daemon
+                    .screen_requests
+                    .is_handover_owner(self.session_id)
+            {
+                match self.daemon.backend.cursor_pos().await {
+                    Ok(Some((cx, cy))) => {
+                        self.check_handover_point(cx, cy, prefetched).await?;
+                    }
+                    _ => {
+                        bail!(
+                            "Input blocked: during a handover, pass `x`/`y` or `element_id`/`target` inside the handover window to `desktop_scroll` (cannot verify current cursor position)"
+                        );
+                    }
+                }
+            }
             None
         };
         let want_dx = args.get("dx").and_then(Value::as_i64).unwrap_or(0);
@@ -6766,7 +6911,7 @@ impl ClientSession {
                                     format!("no submit button: {why}")
                                 };
                                 let focused = self
-                                    .focus_for_real_input(Some(&reason))
+                                    .focus_for_real_input(Some(&reason), input)
                                     .await
                                     .map_err(|e| anyhow!("{msg}, but submit failed: {e:#}"))?;
                                 if !el.bus.is_empty() {
@@ -6805,7 +6950,9 @@ impl ClientSession {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
             let why = (!auto_suffix.is_empty()).then_some(auto_suffix.clone());
-            let focused = self.focus_for_real_input(bg_refusal.as_deref()).await?;
+            let focused = self
+                .focus_for_real_input(bg_refusal.as_deref(), input)
+                .await?;
             if !focused.is_empty() {
                 auto_suffix = match why {
                     Some(_) => auto_suffix.replacen(')', &format!("; {focused})"), 1),
@@ -6818,7 +6965,9 @@ impl ClientSession {
                 if el.offscreen {
                     bail!("{}", offscreen_no_click(&el.name));
                 }
+                self.check_confirm_gate_element("desktop_type", args, &el.name)?;
                 let (x, y) = el.rect.center();
+                self.check_handover_point(x, y, prefetched).await?;
                 self.daemon.check_point_workspace(x, y, prefetched).await?;
                 input
                     .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
@@ -6852,9 +7001,18 @@ impl ClientSession {
         let mut content = if use_clipboard {
             let focused_class = focused_win.as_ref().map(|w| w.class.clone());
             let keys = paste_keys_for(focused_class.as_deref(), paste_override);
-            // Validate paste keys BEFORE mutating the user's clipboard.
+            // Validate paste keys (and handover shortcut restrictions) BEFORE mutating the
+            // user's clipboard.
             for k in &keys {
                 parse_key_with_shift(k)?;
+            }
+            if !self.in_screen_lease
+                && self
+                    .daemon
+                    .screen_requests
+                    .is_handover_owner(self.session_id)
+            {
+                check_handover_keys(&keys)?;
             }
             let previous = if restore_clipboard {
                 clipboard::read_text().await
@@ -6931,6 +7089,14 @@ impl ClientSession {
         }
         for k in &keys {
             parse_key_with_shift(k)?;
+        }
+        if !self.in_screen_lease
+            && self
+                .daemon
+                .screen_requests
+                .is_handover_owner(self.session_id)
+        {
+            check_handover_keys(&keys)?;
         }
         self.check_key_focus().await?;
 

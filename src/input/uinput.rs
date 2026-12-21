@@ -681,6 +681,90 @@ pub fn parse_key_name(name: &str) -> Result<Key> {
     parse_key_with_shift(name).map(|(k, _)| k)
 }
 
+/// Refuse key chords that act on the compositor or desktop session rather than the focused window
+/// during an interactive handover (where there is no per-step approval card).
+///
+/// Always checks the resolved `evdev::Key` values (so aliases like `super`, `meta`, `win`, `cmd`,
+/// `rsuper`, `rightmeta` are all caught identically).
+pub fn check_handover_keys(keys: &[String]) -> Result<()> {
+    let chord = build_hotkey_chord(keys)?;
+    let has_meta = chord
+        .iter()
+        .any(|&k| matches!(k, Key::KEY_LEFTMETA | Key::KEY_RIGHTMETA));
+    let has_alt = chord
+        .iter()
+        .any(|&k| matches!(k, Key::KEY_LEFTALT | Key::KEY_RIGHTALT));
+    let has_ctrl = chord
+        .iter()
+        .any(|&k| matches!(k, Key::KEY_LEFTCTRL | Key::KEY_RIGHTCTRL));
+    let has_sysrq = chord.contains(&Key::KEY_SYSRQ);
+
+    let reason: Option<&'static str> = if has_meta {
+        Some("Super/Meta keys are compositor shortcuts")
+    } else if has_sysrq {
+        Some("PrintScreen/SysRq is a global desktop shortcut")
+    } else if has_ctrl && has_alt {
+        if chord.iter().any(|&k| {
+            matches!(
+                k,
+                Key::KEY_F1
+                    | Key::KEY_F2
+                    | Key::KEY_F3
+                    | Key::KEY_F4
+                    | Key::KEY_F5
+                    | Key::KEY_F6
+                    | Key::KEY_F7
+                    | Key::KEY_F8
+                    | Key::KEY_F9
+                    | Key::KEY_F10
+                    | Key::KEY_F11
+                    | Key::KEY_F12
+            )
+        }) {
+            Some("Ctrl+Alt+F1..F12 switches virtual terminals")
+        } else if chord.contains(&Key::KEY_DELETE) {
+            Some("Ctrl+Alt+Delete is a system shortcut")
+        } else if chord.contains(&Key::KEY_BACKSPACE) {
+            Some("Ctrl+Alt+Backspace is a compositor/session shortcut")
+        } else if chord.iter().any(|&k| {
+            matches!(
+                k,
+                Key::KEY_LEFT | Key::KEY_RIGHT | Key::KEY_UP | Key::KEY_DOWN
+            )
+        }) {
+            Some("Ctrl+Alt+Arrow switches workspaces")
+        } else {
+            None
+        }
+    } else if has_alt {
+        if chord.contains(&Key::KEY_TAB) {
+            Some("Alt+Tab switches windows")
+        } else if chord.contains(&Key::KEY_ESC) {
+            Some("Alt+Escape switches windows")
+        } else if chord.contains(&Key::KEY_F1) {
+            Some("Alt+F1 opens the desktop overview/launcher")
+        } else if chord.contains(&Key::KEY_F2) {
+            Some("Alt+F2 opens the application launcher")
+        } else if chord.contains(&Key::KEY_F4) {
+            Some("Alt+F4 closes windows at the compositor level")
+        } else if chord.contains(&Key::KEY_SPACE) {
+            Some("Alt+Space opens the compositor window menu")
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(why) = reason {
+        bail!(
+            "Input blocked: hotkey `{}` is not allowed during a handover ({why}). Request a step lease via `desktop_request_screen` if the user should explicitly approve this shortcut.",
+            keys.join("+")
+        );
+    }
+    Ok(())
+}
+
 /// Map a printable US-QWERTY ASCII character (plus `\n` and `\t`) to `(Key, needs_shift)`.
 pub fn ascii_to_key(ch: char) -> Option<(Key, bool)> {
     let pair = match ch {
@@ -977,5 +1061,57 @@ mod tests {
             vec![Key::KEY_LEFTCTRL, Key::KEY_LEFTSHIFT, Key::KEY_EQUAL]
         );
         assert!(build_hotkey_chord(&[]).is_err());
+    }
+
+    #[test]
+    fn check_handover_keys_blocks_compositor_shortcuts_and_allows_app_keys() {
+        let to_vec = |ks: &[&str]| -> Vec<String> { ks.iter().map(|s| (*s).to_string()).collect() };
+
+        for blocked in [
+            &["super"][..],
+            &["super", "1"][..],
+            &["Meta", "Return"][..],
+            &["win", "shift", "e"][..],
+            &["cmd", "q"][..],
+            &["rsuper"][..],
+            &["rightmeta", "d"][..],
+            &["alt", "tab"][..],
+            &["alt", "shift", "tab"][..],
+            &["alt", "escape"][..],
+            &["alt", "f1"][..],
+            &["alt", "f2"][..],
+            &["alt", "f4"][..],
+            &["alt", "space"][..],
+            &["ctrl", "alt", "f2"][..],
+            &["ctrl", "alt", "delete"][..],
+            &["ctrl", "alt", "backspace"][..],
+            &["ctrl", "alt", "right"][..],
+            &["printscreen"][..],
+            &["print"][..],
+        ] {
+            let err = check_handover_keys(&to_vec(blocked)).expect_err(&format!(
+                "expected {blocked:?} to be refused during handover"
+            ));
+            assert!(
+                err.to_string().contains("not allowed during a handover"),
+                "{blocked:?}: {err}"
+            );
+        }
+
+        for allowed in [
+            &["ctrl", "c"][..],
+            &["ctrl", "shift", "v"][..],
+            &["ctrl", "l"][..],
+            &["alt", "left"][..],
+            &["alt", "right"][..],
+            &["Return"][..],
+            &["Escape"][..],
+            &["Tab"][..],
+            &["f5"][..],
+            &["a"][..],
+        ] {
+            check_handover_keys(&to_vec(allowed))
+                .unwrap_or_else(|e| panic!("expected {allowed:?} to be allowed: {e:#}"));
+        }
     }
 }

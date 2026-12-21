@@ -634,7 +634,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             // Only triggers the overlay session-picker card; NEVER grants a handover.
-            activity::request_handover_picker(&dir)?;
+            activity::request_handover_picker(&dir, &agg.handover_candidates)?;
             if !linux_desktop_mcp::overlay::overlay_running(&dir) {
                 activity::spawn_overlay_detached(&dir);
             }
