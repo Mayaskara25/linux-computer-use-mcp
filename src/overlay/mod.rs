@@ -53,7 +53,7 @@ use self::render::{
     PromptButton, PromptLayout, format_estimate_duration,
 };
 use crate::activity::{
-    self, ActiveLease, Aggregate, HandoverCandidate, PendingPrompt, PromptKind, State,
+    self, ActiveLease, Aggregate, HandoverCandidate, LiveStatus, PendingPrompt, PromptKind, State,
 };
 
 /// Environment variable that disables auto-starting the border overlay when set to `"1"`.
@@ -95,6 +95,98 @@ pub fn is_disabled() -> bool {
     std::env::var(NO_OVERLAY_ENV).is_ok_and(|v| v == "1")
 }
 
+/// An unfinished task stays on screen this long after its last call: agents think for minutes.
+const THINKING_MAX_MS: u64 = 5 * 60 * 1000;
+/// From here on the badge says how long the agent has been quiet.
+const QUIET_AFTER_MS: u64 = 45 * 1000;
+/// How long "Finished" stays on screen.
+const DONE_SHOW_MS: u64 = 20 * 1000;
+/// Refresh interval while a task status shows (it ages, then goes away).
+const STATUS_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the task status says while no tool call is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPhase {
+    /// Between calls, `quiet_ms` after the last one.
+    Thinking { quiet_ms: u64 },
+    /// The agent said it is finished.
+    Done,
+}
+
+/// The task status phase to show at `now_ms`, if it is still worth showing.
+pub fn status_phase(status: &LiveStatus, now_ms: u64) -> Option<StatusPhase> {
+    if status.status.done {
+        let age = now_ms.saturating_sub(status.status.updated_ms);
+        return (age < DONE_SHOW_MS).then_some(StatusPhase::Done);
+    }
+    let quiet_ms = now_ms.saturating_sub(status.last_activity_ms);
+    (quiet_ms < THINKING_MAX_MS).then_some(StatusPhase::Thinking { quiet_ms })
+}
+
+/// The agent's own words, else its last action.
+fn status_line(agg: &Aggregate) -> Option<&str> {
+    let s = &agg.status.as_ref()?.status;
+    if s.done {
+        return None;
+    }
+    [&s.note, &s.action]
+        .into_iter()
+        .map(String::as_str)
+        .find(|t| !t.is_empty())
+}
+
+/// Carry a "finished" status over the exit of the process that reported it (stdio servers end with
+/// their client). [`status_phase`] expires it; any newer status replaces it.
+fn keep_finished(last: &mut Option<LiveStatus>, agg: &mut Aggregate) {
+    match &agg.status {
+        Some(s) => *last = Some(s.clone()).filter(|s| s.status.done),
+        None => agg.status = last.clone(),
+    }
+}
+
+fn with_line(head: &str, line: Option<&str>) -> String {
+    match line {
+        Some(l) => format!("{head} · {l}"),
+        None => head.to_string(),
+    }
+}
+
+/// Badge while nothing is running: thinking, or finished.
+fn idle_badge(agg: &Aggregate, now_ms: u64) -> Option<BadgeSpec> {
+    let live = agg.status.as_ref()?;
+    let (rgb, text) = match status_phase(live, now_ms)? {
+        StatusPhase::Done => {
+            let what = Some(live.status.note.as_str()).filter(|n| !n.is_empty());
+            (DONE_BADGE_RGB, with_line("Agent finished", what))
+        }
+        StatusPhase::Thinking { quiet_ms } => {
+            let head = if live.status.background {
+                "Agent thinking (in background)"
+            } else {
+                "Agent thinking"
+            };
+            let head = if quiet_ms >= QUIET_AFTER_MS {
+                // Steps of 15 s: a badge that changes every second is a distraction.
+                let secs = quiet_ms / 15_000 * 15;
+                format!("{head}, quiet for {}", format_estimate_duration(secs))
+            } else {
+                head.to_string()
+            };
+            let rgb = if live.status.background {
+                BADGE_RGB
+            } else {
+                THINKING_BADGE_RGB
+            };
+            (rgb, with_line(&head, status_line(agg)))
+        }
+    };
+    Some(BadgeSpec {
+        rgb,
+        text,
+        handover_daemon_pid: None,
+    })
+}
+
 /// Which of the 4 screen-edge `LayerSurface` strips a surface represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Edge {
@@ -118,8 +210,18 @@ pub struct BadgeSpec {
     pub handover_daemon_pid: Option<u32>,
 }
 
-/// Format the handover badge's estimate status text (no draining bar; text only).
-pub fn format_handover_badge_text(lease: &ActiveLease, now_wall_ms: u64) -> String {
+/// Format the handover badge's status text (no draining bar; text only): the agent's own `note`
+/// when it gave one, then its estimate.
+pub fn format_handover_badge_text(
+    lease: &ActiveLease,
+    note: Option<&str>,
+    now_wall_ms: u64,
+) -> String {
+    let base = handover_estimate_text(lease, now_wall_ms);
+    with_line(&base, note.filter(|n| !n.is_empty()))
+}
+
+fn handover_estimate_text(lease: &ActiveLease, now_wall_ms: u64) -> String {
     if lease.awaiting_estimate {
         return "AGENT HAS THE SCREEN · waiting for estimate".to_string();
     }
@@ -152,7 +254,7 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
     match agg.state {
         State::Background => Some(BadgeSpec {
             rgb: BADGE_RGB,
-            text: BADGE_TEXT.to_string(),
+            text: with_line(BADGE_TEXT, status_line(agg)),
             handover_daemon_pid: None,
         }),
         State::Asking => Some(BadgeSpec {
@@ -164,7 +266,14 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
             if let Some(l) = agg.active_lease.as_ref().filter(|l| l.handover) {
                 Some(BadgeSpec {
                     rgb: LEASE_BADGE_RGB,
-                    text: format_handover_badge_text(l, now_wall_ms),
+                    text: format_handover_badge_text(
+                        l,
+                        agg.status
+                            .as_ref()
+                            .filter(|s| s.pid == l.daemon_pid && !s.status.done)
+                            .map(|s| s.status.note.as_str()),
+                        now_wall_ms,
+                    ),
                     handover_daemon_pid: Some(l.daemon_pid),
                 })
             } else {
@@ -180,7 +289,21 @@ pub fn badge_spec_for(agg: &Aggregate, now_wall_ms: u64) -> Option<BadgeSpec> {
                 })
             }
         }
-        State::Idle | State::Observing | State::Controlling => None,
+        State::Controlling => agg.status.as_ref().map(|_| BadgeSpec {
+            rgb: LEASE_BADGE_RGB,
+            text: with_line("Agent using mouse and keyboard", status_line(agg)),
+            handover_daemon_pid: None,
+        }),
+        State::Observing => agg
+            .status
+            .as_ref()
+            .filter(|s| !s.status.done)
+            .map(|_| BadgeSpec {
+                rgb: THINKING_BADGE_RGB,
+                text: with_line("Agent working", status_line(agg)),
+                handover_daemon_pid: None,
+            }),
+        State::Idle => idle_badge(agg, now_wall_ms),
     }
 }
 
@@ -190,14 +313,22 @@ pub fn badge_for(agg: &Aggregate) -> bool {
 }
 
 /// Opaque RGB colour for the aggregate state (`None` = idle / hide border).
-pub fn color_for(agg: &Aggregate) -> Option<[u8; 3]> {
+pub fn color_for(agg: &Aggregate, now_wall_ms: u64) -> Option<[u8; 3]> {
     if agg.stopped {
         return Some([0xEF, 0x44, 0x44]);
     }
     match agg.state {
         // Background work leaves the user's screen alone: a corner badge, no border.
-        State::Idle | State::Background => None,
-        State::Observing => Some([0x3B, 0x82, 0xF6]),
+        State::Background => None,
+        // Between calls of a task on the user's screen the border stays: the agent is not done.
+        State::Idle => agg
+            .status
+            .as_ref()
+            .and_then(|s| match status_phase(s, now_wall_ms)? {
+                StatusPhase::Thinking { .. } if !s.status.background => Some(OBSERVING_RGB),
+                StatusPhase::Thinking { .. } | StatusPhase::Done => None,
+            }),
+        State::Observing => Some(OBSERVING_RGB),
         State::Controlling | State::Lease => Some([0xF9, 0x73, 0x16]),
         State::Asking => Some([0xF5, 0x9E, 0x0B]),
     }
@@ -229,6 +360,12 @@ pub fn deadline_progress(prompt: &PendingPrompt, now_wall_ms: u64) -> Option<(f3
 pub const BADGE_TEXT: &str = "AGENT WORKING IN BACKGROUND";
 /// Text of the pending screen-request badge.
 pub const ASKING_BADGE_TEXT: &str = "AGENT WAITING FOR YOUR SCREEN";
+/// Border while the agent looks at the screen or thinks: blue.
+const OBSERVING_RGB: [u8; 3] = [0x3B, 0x82, 0xF6];
+/// Badge fill while the agent looks or thinks: a darker blue, for white text.
+const THINKING_BADGE_RGB: [u8; 3] = [0x1D, 0x4E, 0xD8];
+/// Badge fill once the agent finished: green.
+const DONE_BADGE_RGB: [u8; 3] = [0x15, 0x80, 0x3D];
 /// Badge fill: teal, distinct from the observing blue and controlling orange borders.
 const BADGE_RGB: [u8; 3] = [0x0F, 0x76, 0x6E];
 /// Badge fill while waiting for user approval: amber.
@@ -675,7 +812,25 @@ impl NotifyTracker {
     /// should be emitted now.
     fn update(&mut self, agg: &Aggregate, now: Instant) -> Option<&'static str> {
         let current = (agg.stopped, agg.state);
+        let phase = agg
+            .status
+            .as_ref()
+            .and_then(|s| status_phase(s, activity::now_ms()));
         if current == (false, State::Idle) {
+            match phase {
+                // Between two calls of a task: nothing was released.
+                Some(StatusPhase::Thinking { .. }) => {
+                    self.idle_since = None;
+                    return None;
+                }
+                // `DoneNotifier` says so, with the agent's words.
+                Some(StatusPhase::Done) => {
+                    self.last_notified = (false, State::Idle);
+                    self.idle_since = None;
+                    return None;
+                }
+                None => {}
+            }
             if self.last_notified == (false, State::Idle) {
                 self.idle_since = None;
                 return None;
@@ -700,6 +855,34 @@ impl NotifyTracker {
     fn pending_debounce_remaining(&self, now: Instant) -> Option<Duration> {
         let since = self.idle_since?;
         Some(NOTIFY_IDLE_DEBOUNCE.saturating_sub(now.duration_since(since)))
+    }
+}
+
+/// Sends one desktop notification when an agent says it is finished, so a user who was not looking
+/// at the badge still learns of it (and finds it in the notification history).
+#[derive(Debug, Clone, Default)]
+struct DoneNotifier {
+    /// `(pid, updated_ms)` of the last finish already reported.
+    seen: Option<(u32, u64)>,
+}
+
+impl DoneNotifier {
+    fn update(&mut self, agg: &Aggregate, now_ms: u64) -> Option<String> {
+        let live = agg.status.as_ref()?;
+        if status_phase(live, now_ms) != Some(StatusPhase::Done) {
+            return None;
+        }
+        let key = (live.pid, live.status.updated_ms);
+        if self.seen == Some(key) {
+            return None;
+        }
+        self.seen = Some(key);
+        // Some notification servers render markup in the text: plain characters only.
+        let note = live.status.note.replace('&', "+").replace(['<', '>'], " ");
+        Some(with_line(
+            "Agent finished",
+            Some(note.as_str()).filter(|n| !n.is_empty()),
+        ))
     }
 }
 
@@ -992,6 +1175,7 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
     let mut watch = Watch::new(dir.clone());
     let mut tracker = NotifyTracker::new();
     let mut notifier = Notifier::new();
+    let mut done_notifier = DoneNotifier::default();
     let mut prompt_notifier = PromptNotifier::new(dir.clone());
     let mut last_prune = Instant::now();
 
@@ -1010,6 +1194,9 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             .flatten();
         prompt_notifier.update(active_prompt, now);
 
+        if let Some(msg) = done_notifier.update(&agg, activity::now_ms()) {
+            notifier.send(&msg);
+        }
         if let Some(msg) = tracker.update(&agg, now) {
             notifier.send(msg);
         }
@@ -1591,6 +1778,8 @@ struct Overlay {
     pressed_btn: Option<(wl_surface::WlSurface, PromptButton)>,
     /// Last aggregate state (used for pulsing amber border & lease countdown ticks).
     last_agg: Aggregate,
+    /// Last "finished" seen, shown out even if its server process exits right after.
+    last_done: Option<LiveStatus>,
     pulse_origin: Instant,
     last_prompt_draw: Instant,
     /// Companion-canvas items (`overlay_*`) and their Wayland surfaces (kept strictly isolated
@@ -1651,6 +1840,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         hovered_btn: None,
         pressed_btn: None,
         last_agg: Aggregate::idle(),
+        last_done: None,
         pulse_origin: now,
         last_prompt_draw: now,
         canvas_items: Vec::new(),
@@ -1677,6 +1867,8 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
     let mut watch = Watch::new(dir.to_path_buf());
     let mut last_prune = Instant::now();
     let mut last_state_check = Instant::now();
+    let mut notifier = Notifier::new();
+    let mut done_notifier = DoneNotifier::default();
 
     // Prime initial output list & immediately evaluate state so startup animation begins on frame 0.
     queue.dispatch_pending(&mut state).context("dispatch")?;
@@ -1712,6 +1904,8 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
             PULSE_FRAME_INTERVAL
         } else if state.has_lease_countdown() {
             LEASE_TICK_INTERVAL
+        } else if state.has_aging_status() {
+            STATUS_TICK_INTERVAL
         } else if watcher.is_active() {
             IDLE_POLL_INTERVAL
         } else {
@@ -1838,6 +2032,10 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
                 activity::prune_dead(dir);
                 last_prune = now;
             }
+            if let Some(msg) = done_notifier.update(&agg, activity::now_ms()) {
+                notifier.send(&msg);
+            }
+            notifier.reap();
             state.apply_aggregate(agg, now, &qh);
         }
 
@@ -1854,17 +2052,25 @@ impl Overlay {
         !self.last_agg.stopped && self.last_agg.state == State::Lease
     }
 
+    /// A thinking/finished status is showing: it ages without any state change.
+    fn has_aging_status(&self) -> bool {
+        !self.last_agg.stopped
+            && self.last_agg.state == State::Idle
+            && (self.badge_spec.is_some() || self.anim.is_active())
+    }
+
     fn current_border_color(&self, now: Instant) -> Option<[u8; 3]> {
         if self.is_pulsing() {
             Some(pulse_amber(
                 now.duration_since(self.pulse_origin).as_secs_f32(),
             ))
         } else {
-            color_for(&self.last_agg)
+            color_for(&self.last_agg, activity::now_ms())
         }
     }
 
-    fn apply_aggregate(&mut self, agg: Aggregate, now: Instant, qh: &QueueHandle<Self>) {
+    fn apply_aggregate(&mut self, mut agg: Aggregate, now: Instant, qh: &QueueHandle<Self>) {
+        keep_finished(&mut self.last_done, &mut agg);
         let was_asking = self.is_pulsing();
         self.last_agg = agg;
         if self.is_pulsing() && !was_asking {
@@ -1982,7 +2188,12 @@ impl Overlay {
             let had_configured = self.has_configured_surface();
             self.anim.set_target(Some(amber), now, had_configured);
         }
-        if self.has_lease_countdown() {
+        if self.has_aging_status() && !matches!(self.anim, BorderAnim::Retracting { .. }) {
+            let color = self.current_border_color(now);
+            let had_configured = self.has_configured_surface();
+            self.anim.set_target(color, now, had_configured);
+        }
+        if self.has_lease_countdown() || self.has_aging_status() {
             let spec = badge_spec_for(&self.last_agg, activity::now_ms());
             if spec != self.badge_spec {
                 self.update_badge(spec, qh);
@@ -3635,6 +3846,7 @@ mod tests {
             active_lease: None,
             handover_candidates: Vec::new(),
             pending_pickers: Vec::new(),
+            status: None,
         }
     }
 
@@ -3645,32 +3857,129 @@ mod tests {
 
     #[test]
     fn colors_follow_state_with_stop_priority() {
-        assert_eq!(color_for(&agg(State::Idle, false)), None);
+        assert_eq!(color_for(&agg(State::Idle, false), 1000), None);
         assert_eq!(
-            color_for(&agg(State::Observing, false)),
+            color_for(&agg(State::Observing, false), 1000),
             Some([0x3B, 0x82, 0xF6])
         );
         assert_eq!(
-            color_for(&agg(State::Controlling, false)),
+            color_for(&agg(State::Controlling, false), 1000),
             Some([0xF9, 0x73, 0x16])
         );
         assert_eq!(
-            color_for(&agg(State::Asking, false)),
+            color_for(&agg(State::Asking, false), 1000),
             Some([0xF5, 0x9E, 0x0B])
         );
         assert_eq!(
-            color_for(&agg(State::Lease, false)),
+            color_for(&agg(State::Lease, false), 1000),
             Some([0xF9, 0x73, 0x16])
         );
-        assert_eq!(color_for(&agg(State::Idle, true)), Some([0xEF, 0x44, 0x44]));
         assert_eq!(
-            color_for(&agg(State::Controlling, true)),
+            color_for(&agg(State::Idle, true), 1000),
             Some([0xEF, 0x44, 0x44])
         );
         assert_eq!(
-            color_for(&agg(State::Asking, true)),
+            color_for(&agg(State::Controlling, true), 1000),
             Some([0xEF, 0x44, 0x44])
         );
+        assert_eq!(
+            color_for(&agg(State::Asking, true), 1000),
+            Some([0xEF, 0x44, 0x44])
+        );
+    }
+
+    fn with_status(state: State, last_ms: u64, status: crate::activity::AgentStatus) -> Aggregate {
+        Aggregate {
+            status: Some(LiveStatus {
+                pid: 42,
+                last_activity_ms: last_ms,
+                status,
+            }),
+            ..agg(state, false)
+        }
+    }
+
+    #[test]
+    fn a_task_stays_visible_between_calls_until_done_or_long_silence() {
+        let st = crate::activity::AgentStatus {
+            note: "Cropping the photo".into(),
+            action: "Clicking".into(),
+            ..Default::default()
+        };
+        // Thinking on the user's screen: blue border and a badge with the agent's words.
+        let a = with_status(State::Idle, 1_000, st.clone());
+        assert_eq!(color_for(&a, 11_000), Some(OBSERVING_RGB));
+        let b = badge_spec_for(&a, 11_000).unwrap();
+        assert_eq!(b.text, "Agent thinking · Cropping the photo");
+        assert_eq!(b.handover_daemon_pid, None);
+        // A long silence is said out loud, and in the end the status goes away.
+        let b = badge_spec_for(&a, 1_000 + 62_000).unwrap();
+        assert!(b.text.contains("quiet for ~1 min"), "{}", b.text);
+        assert!(badge_spec_for(&a, 1_000 + THINKING_MAX_MS).is_none());
+        assert_eq!(color_for(&a, 1_000 + THINKING_MAX_MS), None);
+        // Background work never draws a border.
+        let bg = with_status(
+            State::Idle,
+            1_000,
+            crate::activity::AgentStatus {
+                background: true,
+                ..st.clone()
+            },
+        );
+        assert_eq!(color_for(&bg, 2_000), None);
+        assert!(
+            badge_spec_for(&bg, 2_000)
+                .unwrap()
+                .text
+                .contains("background")
+        );
+        // Without a note the last action is shown; while controlling too.
+        let c = with_status(
+            State::Controlling,
+            1_000,
+            crate::activity::AgentStatus {
+                note: String::new(),
+                ..st.clone()
+            },
+        );
+        assert_eq!(
+            badge_spec_for(&c, 1_000).unwrap().text,
+            "Agent using mouse and keyboard · Clicking"
+        );
+        // Finished: green badge, no border, gone after a while, one notification.
+        let done = with_status(
+            State::Idle,
+            5_000,
+            crate::activity::AgentStatus {
+                note: "Saved <b>out.png</b>".into(),
+                done: true,
+                updated_ms: 5_000,
+                ..Default::default()
+            },
+        );
+        let b = badge_spec_for(&done, 6_000).unwrap();
+        assert_eq!(b.rgb, DONE_BADGE_RGB);
+        assert!(b.text.starts_with("Agent finished · Saved"));
+        assert_eq!(color_for(&done, 6_000), None);
+        assert!(badge_spec_for(&done, 5_000 + DONE_SHOW_MS).is_none());
+        let mut n = DoneNotifier::default();
+        assert!(!n.update(&done, 6_000).unwrap().contains('<'));
+        assert_eq!(n.update(&done, 7_000), None);
+        // The server exits right after: still shown, until a newer task or its time is up.
+        let mut last = None;
+        keep_finished(&mut last, &mut done.clone());
+        let mut gone = agg(State::Idle, false);
+        keep_finished(&mut last, &mut gone);
+        assert!(badge_spec_for(&gone, 6_000).is_some());
+        assert!(badge_spec_for(&gone, 5_000 + DONE_SHOW_MS).is_none());
+        keep_finished(&mut last, &mut a.clone());
+        assert!(last.is_none());
+        // STOP hides all of it.
+        let stopped = Aggregate {
+            stopped: true,
+            ..done
+        };
+        assert!(badge_spec_for(&stopped, 6_000).is_none());
     }
 
     #[test]
@@ -3708,7 +4017,7 @@ mod tests {
         assert!(!badge_for(&agg(State::Background, true)));
         assert!(!badge_for(&agg(State::Controlling, false)));
         assert!(!badge_for(&agg(State::Idle, false)));
-        assert_eq!(color_for(&agg(State::Background, false)), None);
+        assert_eq!(color_for(&agg(State::Background, false), 1000), None);
         for c in BADGE_TEXT.chars().filter(|c| *c != ' ') {
             assert_ne!(glyph(c), [0; 7], "glyph for {c}");
         }
@@ -4028,19 +4337,19 @@ mod tests {
             awaiting_estimate: false,
         };
         // 170 s remaining (~3 min), updated 20 s ago.
-        let txt = format_handover_badge_text(&base, 30_000);
+        let txt = format_handover_badge_text(&base, None, 30_000);
         assert!(txt.contains("AGENT HAS THE SCREEN"), "{txt}");
         assert!(txt.contains("~3 min left"), "{txt}");
         assert!(txt.contains("updated 20 s ago"), "{txt}");
 
         // Estimate passed (inside 15 s grace).
-        let passed = format_handover_badge_text(&base, 205_000);
+        let passed = format_handover_badge_text(&base, None, 205_000);
         assert!(passed.contains("agent's estimate passed"), "{passed}");
 
         // Waiting for initial estimate on user-offered handover.
         let mut waiting = base.clone();
         waiting.awaiting_estimate = true;
-        let wtxt = format_handover_badge_text(&waiting, 12_000);
+        let wtxt = format_handover_badge_text(&waiting, None, 12_000);
         assert!(wtxt.contains("waiting for estimate"), "{wtxt}");
 
         // badge_spec_for sets handover_daemon_pid = Some(42) for handovers, None for step leases.
@@ -4105,6 +4414,7 @@ mod tests {
             active_lease: None,
             handover_candidates: vec![c1.clone()],
             pending_picker: Some(offer1.clone()),
+            status: None,
         };
         let sf2 = crate::activity::StateFile {
             pid: 99,
@@ -4119,6 +4429,7 @@ mod tests {
             active_lease: None,
             handover_candidates: vec![c2.clone()],
             pending_picker: Some(offer2.clone()),
+            status: None,
         };
         let combined = crate::activity::aggregate_files(&[sf1, sf2], false, |_| true);
         assert_eq!(combined.pending_pickers.len(), 2);

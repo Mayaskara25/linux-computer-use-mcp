@@ -1,6 +1,7 @@
 # KDE Plasma backend: implementation plan (handoff)
 
-Status: planned, pulled forward from 0.6 (see ROADMAP "0.4.x: follow-ups"). Branch: `kde`.
+Status: built on branch `kde`, checked in a native Plasma 6.8.4 session on 2026-12-22 (one 1920x1080 screen,
+scale 1). Results and what is still open: "Native round" at the end. The rest is the original handoff.
 The maintainer reviews the branch at the end. This plan describes what to build and the constraints.
 Investigate how; where this plan guesses an API and the real one differs, follow the real one and say so.
 
@@ -135,3 +136,33 @@ default, as `key_bindings()` was added.
 - `sudo` (package installs, `useradd`) is the maintainer's: write the commands and ask.
 - No `cargo install`. Commit on `kde` only. No merge, push, tag or publish.
 - If something needs a decision that changes behaviour outside KDE, stop and report it instead of choosing.
+
+
+## Native round (2026-12-22): results and gaps
+
+The nested-KWin tests could not send real input, so they passed with a bug that broke every real click on an
+accessibility element. Real-input checks in a native session are part of "done", not a later round.
+
+**Gaps in the plan, now fixed**
+- **Frame or content geometry?** The plan only said `frameGeometry`. AT-SPI positions are relative to the
+  content, so clicks landed one titlebar (40 px) too high. The backend reports `clientGeometry`.
+- **What the user sees between actions.** The border vanished 2 s after each call, so a thinking agent looked
+  finished and a finished one looked no different. `desktop_status` and the thinking/finished states fix this
+  on every desktop.
+- **A badge that stays can hide the app from the agent.** KWin scripts can set `excludeFromCapture` (6.6+), so
+  our surfaces are left out of screenshots. Hyprland and Sway full-screen shots still contain them.
+- **Installing without the AUR package.** `setup` writes the ScreenShot2 desktop entry and says how to bind
+  the stop and take-back commands, which Plasma has no default for.
+- **Dialogs opened by the agent** were taken for the user stepping in (any desktop; found with Kate).
+
+**Not tested yet**
+- Fractional scaling and more than one screen (geometry, badge placement, ScreenShot2 pixel mapping). A headless
+  `kwin_wayland --virtual --scale 1.5` was killed at startup twice on this machine, so this needs a real session.
+- KWin older than 6.8: the ScreenShot2 authorization path and the desktop entry `setup` writes.
+- Tiling, activities, per-screen virtual desktops, screen-edge actions, Plasma on X11.
+- Non-US keyboard layouts (typing goes through US keycodes on every desktop).
+
+**Behaviour to know about**
+- Plasma locks after 5 idle minutes by default. Input is refused while locked, so an unattended task stops there.
+- A window snapshot shows the content only. Titlebar buttons need a full-screen snapshot (`window_id: "all"`)
+  or a shortcut.

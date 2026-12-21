@@ -87,6 +87,9 @@ pub async fn run_doctor() -> bool {
         daemon_socket,
     ];
     checks.extend(tool_checks_for_compositor(&kind));
+    if kind == CompositorKind::Kde {
+        checks.extend(check_kde_features(&session_res).await);
+    }
     checks.push(check_tool(
         "OCR engine (tesseract, optional)",
         "tesseract",
@@ -385,8 +388,12 @@ fn compositor_fix_hint(kind: &CompositorKind) -> String {
             "Ensure you are running inside an active Sway session (`SWAYSOCK` set) and `swaymsg` is on PATH."
                 .to_string()
         }
-        CompositorKind::Gnome | CompositorKind::Kde => {
-            "Ensure `xdg-desktop-portal` (and the GNOME/KDE portal backend) is running on the session D-Bus."
+        CompositorKind::Gnome => {
+            "Ensure `xdg-desktop-portal` (and the GNOME portal backend) is running on the session D-Bus."
+                .to_string()
+        }
+        CompositorKind::Kde => {
+            "Ensure `kwin_wayland` exposes `org.kde.KWin /Scripting` on the session D-Bus, and `xdg-desktop-portal-kde` is running for portal fallback."
                 .to_string()
         }
         CompositorKind::X11 => {
@@ -413,23 +420,43 @@ async fn check_compositor(kind: &CompositorKind) -> CheckResult {
                 .await;
 
                 match query {
-                    Ok((Ok((w, h)), Ok(windows))) => {
-                        let detail = match kind {
-                            CompositorKind::Gnome | CompositorKind::Kde => format!(
+                    Ok((Ok((w, h)), Ok(windows))) => match kind {
+                        CompositorKind::Kde if backend.name() == "kde" => CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "{kind} — KWin scripting active ({w}x{h}, {} mapped window(s))",
+                                windows.len()
+                            ),
+                            fix: None,
+                        },
+                        CompositorKind::Kde => CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "{kind} — KWin scripting unreachable; fell back to {} ({w}x{h}; no window list/focus)",
+                                backend.name()
+                            ),
+                            fix: Some(compositor_fix_hint(kind)),
+                        },
+                        CompositorKind::Gnome => CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Ok,
+                            detail: format!(
                                 "{kind} — backend active ({w}x{h}; window enumeration via AT-SPI2)"
                             ),
-                            _ => format!(
+                            fix: None,
+                        },
+                        _ => CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Ok,
+                            detail: format!(
                                 "{kind} — IPC active ({w}x{h}, {} mapped window(s))",
                                 windows.len()
                             ),
-                        };
-                        CheckResult {
-                            name: "Compositor",
-                            status: CheckStatus::Ok,
-                            detail,
                             fix: None,
-                        }
-                    }
+                        },
+                    },
                     Ok((Err(e), _)) | Ok((_, Err(e))) => CheckResult {
                         name: "Compositor",
                         status: CheckStatus::Fail,
@@ -705,6 +732,124 @@ async fn query_a11y_root_child_count(conn: &zbus::Connection) -> Option<i32> {
     .ok()?;
     let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
     i32::try_from(val).ok()
+}
+
+async fn check_kde_features(session_res: &Result<zbus::Connection, String>) -> Vec<CheckResult> {
+    let mut out = Vec::new();
+    let desktop_auth = crate::backends::kde::desktop_file_authorized();
+
+    match session_res {
+        Ok(conn) => {
+            let (ss2, kga, a11y_on) = tokio::join!(
+                crate::backends::kde::probe_screenshot2_status(conn),
+                crate::backends::kde::probe_kglobalaccel_status(conn),
+                tokio::time::timeout(DBUS_TIMEOUT, crate::a11y::read_a11y_status_enabled(conn)),
+            );
+
+            let ss2_check = match ss2 {
+                crate::backends::kde::ScreenShot2Status::Available => {
+                    let note = match &desktop_auth {
+                        Some(p) => format!("silent capture ready (authorized by {})", p.display()),
+                        None => "silent capture ready (no .desktop restriction enforced by this KWin)"
+                            .to_string(),
+                    };
+                    CheckResult {
+                        name: "KWin ScreenShot2",
+                        status: CheckStatus::Ok,
+                        detail: note,
+                        fix: None,
+                    }
+                }
+                crate::backends::kde::ScreenShot2Status::NotAuthorized(msg) => CheckResult {
+                    name: "KWin ScreenShot2",
+                    status: CheckStatus::Warn,
+                    detail: format!("not authorized ({msg}); falling back to xdg-desktop-portal"),
+                    fix: Some(
+                        "Install linux-desktop-mcp.desktop (with `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`) into `/usr/share/applications/` or `~/.local/share/applications/` (the AUR package installs it automatically)."
+                            .to_string(),
+                    ),
+                },
+                crate::backends::kde::ScreenShot2Status::Unavailable(msg) => CheckResult {
+                    name: "KWin ScreenShot2",
+                    status: CheckStatus::Warn,
+                    detail: format!("unavailable ({msg}); falling back to xdg-desktop-portal"),
+                    fix: Some(
+                        "Ensure KWin's screenshot plugin is enabled and `xdg-desktop-portal-kde` is running."
+                            .to_string(),
+                    ),
+                },
+                crate::backends::kde::ScreenShot2Status::Error(msg) => CheckResult {
+                    name: "KWin ScreenShot2",
+                    status: CheckStatus::Warn,
+                    detail: format!("probe failed: {msg}"),
+                    fix: None,
+                },
+            };
+            out.push(ss2_check);
+
+            let kga_check = match kga {
+                Ok(n) => CheckResult {
+                    name: "KGlobalAccel shortcuts",
+                    status: CheckStatus::Ok,
+                    detail: format!(
+                        "{n} active global shortcut(s) loaded for handover confinement"
+                    ),
+                    fix: None,
+                },
+                Err(err) => CheckResult {
+                    name: "KGlobalAccel shortcuts",
+                    status: CheckStatus::Warn,
+                    detail: format!(
+                        "could not read live shortcuts ({err:#}); handover key checks will fail closed"
+                    ),
+                    fix: Some(
+                        "Ensure `org.kde.kglobalaccel` is reachable on the session D-Bus."
+                            .to_string(),
+                    ),
+                },
+            };
+            out.push(kga_check);
+
+            let qt_env = env::var("QT_LINUX_ACCESSIBILITY_ALWAYS_ON").is_ok_and(|v| v == "1");
+            let dbus_on = matches!(a11y_on, Ok(Some(true)));
+            out.push(CheckResult {
+                name: "Qt accessibility (KDE)",
+                status: if qt_env || dbus_on {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                },
+                detail: if qt_env {
+                    "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 is set".to_string()
+                } else if dbus_on {
+                    "org.a11y.Status.IsEnabled=true (Qt6/Plasma apps expose trees)".to_string()
+                } else {
+                    "QT_LINUX_ACCESSIBILITY_ALWAYS_ON is not set and org.a11y.Status.IsEnabled is not true".to_string()
+                },
+                fix: if qt_env || dbus_on {
+                    None
+                } else {
+                    Some("Set `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` in your session environment for Qt5/Qt6 apps.".to_string())
+                },
+            });
+        }
+        Err(err) => {
+            out.push(CheckResult {
+                name: "KWin ScreenShot2",
+                status: CheckStatus::Warn,
+                detail: format!("session D-Bus unavailable: {err}"),
+                fix: None,
+            });
+            out.push(CheckResult {
+                name: "KGlobalAccel shortcuts",
+                status: CheckStatus::Warn,
+                detail: format!("session D-Bus unavailable: {err}"),
+                fix: None,
+            });
+        }
+    }
+
+    out
 }
 
 fn check_tool(name: &'static str, binary: &str, required: bool, fix_hint: &str) -> CheckResult {

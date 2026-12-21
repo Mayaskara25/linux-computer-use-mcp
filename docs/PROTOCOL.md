@@ -224,6 +224,19 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 
 **`desktop_launch` `[0.5]`:** only available when `capabilities.desktop.launch` is `true`: always inside `--virtual-screen`, and on the host only for programs named with `serve --allow-launch <name>` (matched against `argv[0]`). `argv` is executed directly, never through a shell. Otherwise: `Launch blocked:`.
 
+**Task status `[0.4.1]`:** `desktop_status { "note"?, "done"?, "stay"? }` tells the user what the agent is doing. It sends no input and works in read-only mode.
+- `note` is flattened to one line of at most 80 characters and stays on the badge until the next note, `done`, or the session's disconnect. One of `note` and `done: true` is required.
+- Without it the badge shows the last action in plain words. A task starts with the first input action (or a second look at the screen within a minute).
+- `done: true` ends the task. It is refused once per window that opened on the agent's workspace after its last real input and is still open (a dialog waiting for an answer); calling again accepts it. An active handover of this session ends as with `desktop_request_screen { "done": true }`. Otherwise, if the agent's window still has focus, focus returns to the window the user was in when the task first used real input; `stay: true` skips that.
+- `state-<pid>.json` carries it as `status: { "note", "action", "background", "done", "updated_ms" }` for other renderers.
+
+```json request
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"desktop_status","arguments":{"note":"Cropping the photo"}}}
+```
+```json response
+{"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"Status shown to the user"}]}}
+```
+
 ### 4.3 On-Screen Companion Canvas Tools (Non-Input) `[0.4]`
 Forwarded over `$XDG_RUNTIME_DIR/linux-desktop-mcp/overlay.sock` (`0600`, `SO_PEERCRED`) to the single `linux-desktop-mcp overlay` renderer (layer-shell today; the GNOME Shell extension implements the same requests in 0.6). They never post keyboard/pointer input to client apps and return `{ "supported": false }` where no renderer is available.
 

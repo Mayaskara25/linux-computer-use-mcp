@@ -135,6 +135,59 @@ pub struct HandoverCandidate {
     pub last_action: String,
 }
 
+/// What the user should know about the agent's current task, kept on screen *between* tool calls
+/// (an agent spends most of its time thinking, when no call is running).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentStatus {
+    /// The agent's own short words (`note` on any tool, or `desktop_status`). May be empty.
+    #[serde(default)]
+    pub note: String,
+    /// The last action in plain words; never contains typed text.
+    #[serde(default)]
+    pub action: String,
+    /// The last action was on something the user cannot see.
+    #[serde(default)]
+    pub background: bool,
+    /// The agent said the task is finished.
+    #[serde(default)]
+    pub done: bool,
+    /// Wall-clock ms of the last change to `note` or `done`.
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
+/// An [`AgentStatus`] with the process it came from and how recently that process was active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveStatus {
+    pub pid: u32,
+    pub last_activity_ms: u64,
+    pub status: AgentStatus,
+}
+
+/// Longest status note shown on screen, in characters.
+pub const MAX_NOTE_CHARS: usize = 80;
+/// A look at the screen counts as part of a task only when another came this recently, so one
+/// stray snapshot does not leave a "thinking" status behind.
+const TASK_LOOK_WINDOW: Duration = Duration::from_secs(60);
+
+/// Single-line, bounded version of an agent-supplied note (it is drawn on the user's screen).
+pub fn sanitize_note(raw: &str) -> String {
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        // Bidi overrides could reorder the rest of the line.
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}'))
+        .collect();
+    let words = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() <= MAX_NOTE_CHARS {
+        return words;
+    }
+    let mut cut: String = words.chars().take(MAX_NOTE_CHARS - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
 /// Contents of `state-<pid>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateFile {
@@ -163,6 +216,8 @@ pub struct StateFile {
     /// this field only conveys the offer to the overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_picker: Option<PickerOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentStatus>,
 }
 
 /// Combined view over all live server processes.
@@ -182,6 +237,8 @@ pub struct Aggregate {
     pub handover_candidates: Vec<HandoverCandidate>,
     /// Active daemon-issued picker offers across all live daemons (for the overlay picker card).
     pub pending_pickers: Vec<PickerOffer>,
+    /// Task status to show: the busiest process's own, else the most recently active one's.
+    pub status: Option<LiveStatus>,
 }
 
 impl Aggregate {
@@ -196,6 +253,7 @@ impl Aggregate {
             active_lease: None,
             handover_candidates: Vec::new(),
             pending_pickers: Vec::new(),
+            status: None,
         }
     }
 }
@@ -223,6 +281,7 @@ fn aggregate_files_by(
     let mut best: Option<(State, &StateFile)> = None;
     let mut best_prompt: Option<&PendingPrompt> = None;
     let mut best_lease: Option<(u64, &ActiveLease)> = None;
+    let mut latest_status: Option<&StateFile> = None;
     for f in files.iter().filter(|f| alive(f)) {
         agg.live += 1;
         let eff = effective_file_state(f);
@@ -232,6 +291,11 @@ fn aggregate_files_by(
         };
         if better {
             best = Some((eff, f));
+        }
+        if f.status.is_some()
+            && latest_status.is_none_or(|cur| f.last_activity_ms > cur.last_activity_ms)
+        {
+            latest_status = Some(f);
         }
         if let Some(p) = &f.pending_prompt
             && best_prompt.is_none_or(|cur| p.created_ms < cur.created_ms)
@@ -265,8 +329,16 @@ fn aggregate_files_by(
         if eff != State::Idle {
             agg.target = b.target.clone();
             agg.client = b.client.clone();
+            latest_status = Some(b);
         }
     }
+    agg.status = latest_status.and_then(|f| {
+        f.status.as_ref().map(|s| LiveStatus {
+            pid: f.pid,
+            last_activity_ms: f.last_activity_ms,
+            status: s.clone(),
+        })
+    });
     agg.pending_prompt = best_prompt.cloned();
     agg.active_lease = best_lease.map(|(_, l)| l.clone());
     agg
@@ -695,6 +767,11 @@ struct Data {
     active_lease: Option<ActiveLease>,
     handover_candidates: Vec<HandoverCandidate>,
     pending_picker: Option<PickerOffer>,
+    status: Option<AgentStatus>,
+    /// Session that owns `status` (cleared when it disconnects).
+    status_session: u64,
+    /// Last look at the screen that did not (yet) start a task.
+    last_look: Option<(u64, tokio::time::Instant)>,
 }
 
 impl Data {
@@ -749,6 +826,7 @@ impl Inner {
             active_lease: d.active_lease.clone(),
             handover_candidates: d.handover_candidates.clone(),
             pending_picker: d.pending_picker.clone(),
+            status: d.status.clone(),
         };
         if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
@@ -779,6 +857,8 @@ impl Inner {
             let mut d = self.lock();
             d.busy = d.busy.saturating_sub(1);
             d.last_activity = tokio::time::Instant::now();
+            // A long call (a wait, a batch) ends well after it began: "thinking" starts now.
+            d.last_activity_ms = now_ms();
             d.busy == 0 && d.state != State::Idle
         };
         if should_notify {
@@ -905,6 +985,9 @@ impl ActivityTracker {
                 active_lease: None,
                 handover_candidates: Vec::new(),
                 pending_picker: None,
+                status: None,
+                status_session: 0,
+                last_look: None,
             }),
         });
         if publish {
@@ -1101,6 +1184,88 @@ impl ActivityTracker {
         }
     }
 
+    /// Record what `session` is doing in plain words, for the on-screen status. An input action
+    /// starts a task; a look at the screen only continues one, or starts it when repeated.
+    pub fn track_action(&self, session: u64, words: &str, kind: Activity) {
+        if !self.publishing() {
+            return;
+        }
+        let mut d = self.inner.lock();
+        let now = tokio::time::Instant::now();
+        let running = d.status_session == session && d.status.as_ref().is_some_and(|s| !s.done);
+        if !running && kind != Activity::Controlling {
+            let again = d
+                .last_look
+                .is_some_and(|(s, t)| s == session && now.duration_since(t) < TASK_LOOK_WINDOW);
+            d.last_look = Some((session, now));
+            if !again {
+                return;
+            }
+        }
+        let mut next = if running {
+            d.status.clone().unwrap_or_default()
+        } else {
+            AgentStatus {
+                updated_ms: now_ms(),
+                ..AgentStatus::default()
+            }
+        };
+        next.action = sanitize_note(words);
+        next.background = kind == Activity::Background;
+        d.status_session = session;
+        if d.status.as_ref() != Some(&next) {
+            d.status = Some(next);
+            d.last_activity_ms = now_ms();
+            d.last_written = now;
+            self.inner.write(&d);
+        }
+    }
+
+    /// Show the agent's own `note`, or (`done`) that its task is finished.
+    pub fn set_status(&self, session: u64, note: &str, done: bool) {
+        if !self.publishing() {
+            return;
+        }
+        let should_spawn = {
+            let mut d = self.inner.lock();
+            let now_inst = tokio::time::Instant::now();
+            let now = now_ms();
+            let mut next = match &d.status {
+                Some(s) if d.status_session == session && !s.done => s.clone(),
+                _ => AgentStatus::default(),
+            };
+            next.note = sanitize_note(note);
+            next.done = done;
+            next.updated_ms = now;
+            d.status_session = session;
+            d.status = Some(next);
+            d.last_look = None;
+            if done && d.busy == 0 {
+                // Say "finished" now, not after the last action's linger.
+                d.state = State::Idle;
+                d.target.clear();
+                d.client.clear();
+            }
+            d.last_activity_ms = now;
+            d.last_written = now_inst;
+            self.inner.write(&d);
+            self.inner.maybe_mark_spawn_overlay(&mut d, now_inst)
+        };
+        if should_spawn && !crate::overlay::overlay_running(&self.inner.dir) {
+            spawn_overlay_detached(&self.inner.dir);
+        }
+    }
+
+    /// `session` disconnected: its unfinished task goes with it. "Finished" stays until it expires,
+    /// since one-shot clients disconnect right after saying so.
+    pub fn clear_status(&self, session: u64) {
+        let mut d = self.inner.lock();
+        if d.status_session == session && d.status.take_if(|s| !s.done).is_some() {
+            d.last_written = tokio::time::Instant::now();
+            self.inner.write(&d);
+        }
+    }
+
     /// Remove this process's state file (clean shutdown).
     pub fn shutdown(&self) {
         self.inner.remove_file_if_publishing();
@@ -1213,6 +1378,7 @@ mod tests {
             active_lease: None,
             handover_candidates: Vec::new(),
             pending_picker: None,
+            status: None,
         }
     }
 
@@ -1329,6 +1495,7 @@ mod tests {
             active_lease: None,
             handover_candidates: Vec::new(),
             pending_picker: None,
+            status: None,
         };
         std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
 
@@ -1346,6 +1513,7 @@ mod tests {
             active_lease: None,
             handover_candidates: Vec::new(),
             pending_picker: None,
+            status: None,
         };
         write_state_file(&dir, &valid).unwrap();
 
@@ -1538,6 +1706,52 @@ mod tests {
         assert_eq!(status_line(&agg), "STOPPED");
         let v: Value = serde_json::from_str(&waybar_json(&agg)).unwrap();
         assert_eq!(v["class"], "stopped");
+    }
+
+    #[test]
+    fn notes_are_one_short_plain_line() {
+        assert_eq!(sanitize_note("  a\n\tb\u{202E}c  "), "a bc");
+        let long = sanitize_note(&"word ".repeat(60));
+        assert!(long.chars().count() <= MAX_NOTE_CHARS && long.ends_with('…'));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_starts_with_input_or_repeated_looks_and_ends_with_done_or_disconnect() {
+        let dir = tmp_dir("status");
+        let t = ActivityTracker::new(dir.clone(), false, true, false);
+        let status = || aggregate(&dir).status.map(|s| s.status);
+        // One stray look is not a task; a second one soon after is.
+        t.track_action(7, "Looking at the screen", Activity::Observing);
+        assert!(status().is_none());
+        t.track_action(7, "Looking at the screen", Activity::Observing);
+        assert_eq!(status().unwrap().action, "Looking at the screen");
+        // Notes survive the next actions.
+        t.set_status(7, "Cropping the photo", false);
+        t.track_action(7, "Clicking", Activity::Controlling);
+        let s = status().unwrap();
+        assert_eq!(
+            (s.note.as_str(), s.action.as_str()),
+            ("Cropping the photo", "Clicking")
+        );
+        // Another session leaving does not clear it; finishing shows at once, without linger.
+        t.clear_status(8);
+        assert!(status().is_some());
+        drop(t.begin(Activity::Controlling, "gimp"));
+        t.set_status(7, "Saved", true);
+        let agg = aggregate(&dir);
+        assert_eq!(agg.state, State::Idle);
+        assert!(agg.status.unwrap().status.done);
+        // The next input starts a new task without the old note.
+        t.track_action(7, "Typing", Activity::Controlling);
+        let s = status().unwrap();
+        assert!(!s.done && s.note.is_empty());
+        t.clear_status(7);
+        assert!(status().is_none());
+        // A one-shot client disconnects right after finishing: the user still sees it.
+        t.set_status(9, "Saved", true);
+        t.clear_status(9);
+        assert!(status().unwrap().done);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]

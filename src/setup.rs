@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::backends::{CompositorKind, detect_compositor};
 use crate::doctor::{CheckStatus, check_uinput};
 
 pub const UNIT_NAME: &str = "linux-desktop-mcp.service";
@@ -108,6 +109,65 @@ impl SetupOptions {
     }
 }
 
+/// Desktop entry that lets the binary at `exe` take silent screenshots on KWin releases that check
+/// `X-KDE-DBUS-Restricted-Interfaces` (KWin matches `Exec=` against the caller's executable).
+pub fn kde_desktop_entry(exe: &Path) -> String {
+    // Desktop Entry spec: a quoted argument escapes `"`, `` ` ``, `$` and `\\`, and the string value
+    // escapes each backslash again; a literal `%` is `%%`.
+    let mut quoted = String::new();
+    for c in exe.to_string_lossy().chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            c if c.is_control() => {}
+            c => quoted.push(c),
+        }
+    }
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=linux-desktop-mcp\n\
+         Comment=Native Computer-Use MCP server for Linux and Wayland\n\
+         Exec=\"{quoted}\"\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"
+    )
+}
+
+/// Where the per-user desktop entry goes.
+fn kde_desktop_entry_path(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+    let base = match (xdg_data_home.filter(|p| p.is_absolute()), home) {
+        (Some(x), _) => x.to_path_buf(),
+        (None, Some(h)) if h.is_absolute() => h.join(".local/share"),
+        _ => bail!("neither XDG_DATA_HOME nor HOME is set to an absolute path"),
+    };
+    Ok(base.join("applications/linux-desktop-mcp.desktop"))
+}
+
+/// Plasma only: write the desktop entry (never over an existing one) and say how to bind the
+/// panic-stop and take-back commands, which Plasma has no config file line for.
+fn setup_kde(exe: &Path, entry: &Path, out: &mut dyn FnMut(&str)) -> Result<()> {
+    if entry.exists() {
+        out(&format!("Kept existing {}", entry.display()));
+    } else {
+        write_unit(entry, &kde_desktop_entry(exe))?;
+        out(&format!(
+            "Wrote {} (silent screenshots on KWin)",
+            entry.display()
+        ));
+    }
+    out(
+        "Bind the safety keys in System Settings > Keyboard > Shortcuts > Add New > Command or Script: \
+         `linux-desktop-mcp stop` (panic stop, e.g. Meta+Shift+Esc) and `linux-desktop-mcp takeback` (e.g. Meta+Shift+H).",
+    );
+    Ok(())
+}
+
 /// Run `setup`. `systemctl` runs `systemctl --user <args…>` (injected so tests never call it).
 /// Returns `Ok(true)` when everything succeeded and the uinput check passed.
 pub fn run_setup_with(
@@ -153,7 +213,7 @@ pub fn run_setup_with(
         .with_context(|| format!("systemctl --user enable --now {UNIT_NAME} failed"))?;
     out(&format!("Enabled and started {UNIT_NAME}."));
     out(
-        "The daemon needs your compositor's environment (WAYLAND_DISPLAY, HYPRLAND_INSTANCE_SIGNATURE, \
+        "The daemon needs your compositor's environment (WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP, HYPRLAND_INSTANCE_SIGNATURE, \
          DBUS_SESSION_BUS_ADDRESS). If it fails to start, import it from your compositor config, e.g. \
          `dbus-update-activation-environment --systemd --all`, and make sure graphical-session.target is reached.",
     );
@@ -181,6 +241,15 @@ pub fn run_setup(opts: SetupOptions) -> Result<bool> {
     } else {
         unit_path_from_env()?
     };
+    if !opts.print && detect_compositor() == CompositorKind::Kde {
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let done = kde_desktop_entry_path(var("XDG_DATA_HOME").as_deref(), var("HOME").as_deref())
+            .and_then(|entry| setup_kde(&exe, &entry, &mut |l| println!("{l}")));
+        // Screenshots still work through the portal: the daemon is worth installing regardless.
+        if let Err(err) = done {
+            println!("[WARN] KDE desktop entry: {err:#}");
+        }
+    }
     run_setup_with(opts, &exe, &unit_path, &real_systemctl, &mut |l| {
         println!("{l}");
     })
@@ -206,6 +275,27 @@ mod tests {
         // Odd paths are quoted/escaped, never split into extra words or specifiers.
         let u = unit_file(Path::new("/opt/my apps/100%/ldm\"x"), &[]);
         assert!(u.contains("ExecStart=\"/opt/my apps/100%%/ldm\\\"x\" serve --socket"));
+    }
+
+    #[test]
+    fn kde_entry_authorizes_this_binary_and_never_replaces_an_existing_one() {
+        let e = kde_desktop_entry(Path::new("/home/me/.cargo/bin/linux-desktop-mcp"));
+        assert!(e.contains("Exec=\"/home/me/.cargo/bin/linux-desktop-mcp\"\n"));
+        assert!(e.contains("X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"));
+        assert!(kde_desktop_entry(Path::new("/a%b")).contains("Exec=\"/a%%b\""));
+        let dir = tmp("kde");
+        let path = kde_desktop_entry_path(Some(&dir), None).unwrap();
+        let mut lines = Vec::new();
+        setup_kde(Path::new("/bin/ldm"), &path, &mut |l| {
+            lines.push(l.to_string())
+        })
+        .unwrap();
+        assert!(lines[0].starts_with("Wrote ") && lines[1].contains("takeback"));
+        std::fs::write(&path, "mine").unwrap();
+        setup_kde(Path::new("/bin/ldm"), &path, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        assert!(kde_desktop_entry_path(None, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -70,6 +70,18 @@ Pass `--image-out /tmp/shot.jpg` to `call` to save returned screenshots to a fil
 - **Chromium / Electron:** launch with `--force-renderer-accessibility` (or `ACCESSIBILITY_ENABLED=1`)
 - **Qt:** launch with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`
 
+## KDE Plasma (Wayland)
+
+`linux-desktop-mcp` includes a native **KWin 6** backend (`src/backends/kde.rs`) using KWin scripting over D-Bus (`org.kde.KWin /Scripting`), `org.kde.KWin.ScreenShot2` (with fallback to `xdg-desktop-portal` when unauthorized or unavailable), and `org.kde.kglobalaccel` for live compositor shortcut confinement during handovers.
+
+- **Virtual desktops:** `WindowInfo.workspace` uses 1-based virtual desktop numbers (`"1"`, `"2"`, …), so `--allow-workspace 2` works directly. Windows pinned to all desktops (or with no assigned desktop) report `"all"`, and windows spanning multiple desktops report comma-separated numbers (e.g. `"1,2"`), so a single-desktop allowlist safely refuses them.
+- **ScreenShot2 authorization:** older KWin 6 releases require an installed `.desktop` file declaring `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`. The AUR package installs `packaging/desktop/linux-desktop-mcp.desktop` into `/usr/share/applications/`; for `cargo install`, `linux-desktop-mcp setup` writes one for your binary to `~/.local/share/applications/`. KWin 6.8.4+ allows `ScreenShot2` directly without the `.desktop` check.
+- **Panic stop and take back:** Plasma binds no key for them. In System Settings > Keyboard > Shortcuts > Add New > Command or Script, add `linux-desktop-mcp stop` (e.g. Meta+Shift+Esc) and `linux-desktop-mcp takeback` (e.g. Meta+Shift+H).
+- **Screen lock:** Plasma locks after 5 idle minutes by default, and input is refused while locked. For long unattended runs, raise the time in System Settings > Screen Locking.
+- **Fallback:** if `org.kde.KWin /Scripting` is unreachable, the server falls back to `kde-portal` (screenshots only, no window list or focus) and `linux-desktop-mcp doctor` reports a warning. Real capture errors (invalid region, timeouts, cancelled, truncated buffers) are never masked by the portal fallback.
+- **Qt accessibility:** set `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` in your Plasma environment for Qt5/Qt6 apps if trees appear empty.
+- **Shortcuts:** during a handover, active shortcuts from all KGlobalAccel components (including inactive `.desktop` launchers like Konsole's `Ctrl+Alt+T`) are enforced on top of the static safety denylist, failing closed if KGlobalAccel cannot be queried.
+
 ## Tested Apps (Hyprland)
 
 - **GTK3 / GTK4** (`nautilus`, `gnome-text-editor`, GTK file dialogs): full AT-SPI2 tree

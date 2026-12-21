@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **KDE Plasma 6 (Wayland) backend (`src/backends/kde.rs`, `src/backends/kwin_scripts/`):** native KWin 6 backend using D-Bus scripting with `callDBus` callbacks (unique token multiplexing for concurrent calls, automatic stop/unload cleanup, and `NameOwnerChanged` recovery on KWin restart), 1-based virtual desktop mapping (`"all"` for pinned windows, comma-separated for multi-desktop windows so single-desktop allowlists refuse them), `move_window_to_workspace` without switching view, `focus_window` that unminimizes and switches desktops even under extreme focus-stealing prevention, live `window.opened`/`closed`/`focused` events, `org.kde.KWin.ScreenShot2` silent capture with strict portal fallback (only on authorization/unavailable errors, never masking real capture errors), and live `org.kde.kglobalaccel` shortcut confinement (including inactive `.desktop` launchers, failing closed on read errors).
+- **KDE `doctor` diagnostics & desktop entry:** added `KWin ScreenShot2`, `KGlobalAccel shortcuts`, and `Qt accessibility (KDE)` checks to `linux-desktop-mcp doctor`, plus `packaging/desktop/linux-desktop-mcp.desktop` (installed by `packaging/aur/PKGBUILD`).
+
+- **On-screen task status (`desktop_status`):** the border and a corner badge now stay while the agent
+  thinks between calls, instead of vanishing 2 s after each action. The badge shows the agent's own few
+  words (`note`), else its last action in plain words (never typed text). `done: true` shows a green
+  "Agent finished" badge for 20 s, sends a desktop notification, ends the agent's handover, and gives
+  focus back to the window the user was in (unless they already moved on, or `stay: true`). After 45 s
+  without a call the badge says how long the agent has been quiet; after 5 minutes, or when the client
+  disconnects, it goes away. `done` is refused once if a window opened after the agent's last action (an
+  options dialog after "Export"), so an unfinished task isn't announced as finished. The handover badge shows the note next to the estimate. On GNOME and X11 the
+  notifications no longer claim the screen was released while a task is between two calls.
+- **`setup` on KDE Plasma** writes the per-user desktop entry that authorizes silent screenshots on older
+  KWin 6 releases, and says how to bind the panic-stop and take-back commands.
+
+### Changed
+- On KWin 6.6+ the border, badge and cards are left out of screenshots and screen recordings, so they can't
+  cover what a vision agent has to read.
+
+### Fixed
+- **KDE:** window positions are those of the content, not of the frame with its titlebar. Real clicks on
+  accessibility elements landed one titlebar (40 px) too high.
+- `desktop_focus` accepts a class or title substring with `--allow-workspace` too, like `desktop_snapshot`.
+- Typing into a dialog that the agent's own click or shortcut just opened is no longer refused with
+  "Keyboard focus moved"; windows that were already open still are.
+- The handover badge no longer names a take-back hotkey on Plasma, where none is bound by default.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

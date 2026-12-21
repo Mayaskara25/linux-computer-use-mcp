@@ -5682,6 +5682,7 @@ mod tests {
             active_lease: None,
             handover_candidates: daemon.screen_requests.current_candidates(),
             pending_picker: Some(forged_offer),
+            status: None,
         };
         std::fs::write(
             activity::state_file_path(&dir, std::process::id()),

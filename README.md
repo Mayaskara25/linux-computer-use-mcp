@@ -17,8 +17,9 @@
 ## Desktop Support
 
 - **Tested & ready:** Hyprland (Wayland) — tested with Claude Code and Antigravity (Gemini) on GTK3/4, Firefox, Qt, Chromium, ONLYOFFICE, and Logisim.
-- **Implemented, needs testers:** Sway / wlroots and X11 / Xvfb.
-- **Partial / coming soon:** GNOME (Mutter) & KDE (KWin) — portal screen capture works, window list & focus PRs welcome ([CONTRIBUTING.md](CONTRIBUTING.md)); AUR package coming once AUR sign-ups reopen.
+- **Verified on one native session (Plasma 6.8, single 1080p screen):** KDE Plasma 6 (Wayland, KWin scripting + ScreenShot2 + KGlobalAccel).
+- **Implemented, needs native testing:** Sway / wlroots, and X11 / Xvfb.
+- **Partial / coming soon:** GNOME (Mutter) — portal screen capture works, extension PRs welcome ([CONTRIBUTING.md](CONTRIBUTING.md)); AUR package coming once AUR sign-ups reopen.
 
 ## Quick Start
 
@@ -53,7 +54,7 @@ Add to your MCP client (Claude Code, Antigravity, Codex):
 
 - **[Setup, Daemon Mode & Toolkit Tips](docs/SETUP.md)** — prebuilt binaries, Arch `PKGBUILD`, `--read-only` / `--allow-workspace` flags, warm UNIX-socket daemon, and Chromium/Qt accessibility flags.
 - **[Safety, Overlay, Waybar & Handover](docs/SAFETY.md)** — screen-in-use border states, Waybar config, handover mode, and panic-stop keybindings.
-- **[MCP Tools Reference](docs/TOOLS.md)** — all 24 tools, name targets, `desktop_batch` patterns, and vision fallback.
+- **[MCP Tools Reference](docs/TOOLS.md)** — all 25 tools, name targets, `desktop_batch` patterns, and vision fallback.
 - **[Benchmarks](BENCHMARKS.md)** · **[Testing & App Matrix](docs/TESTING.md)** · **[Contributing](CONTRIBUTING.md)** · **[Changelog](CHANGELOG.md)** · **[Security](SECURITY.md)**
 
 ---
