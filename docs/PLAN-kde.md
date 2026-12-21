@@ -155,9 +155,16 @@ accessibility element. Real-input checks in a native session are part of "done",
   the stop and take-back commands, which Plasma has no default for.
 - **Dialogs opened by the agent** were taken for the user stepping in (any desktop; found with Kate).
 
+**Fractional scaling: works.** At 125% and 150% (changed live, daemon running), real clicks were exact in screen
+and screenshot space, and ticked the right box in GTK3, GTK4 and Qt5.
+
+**Testing trap:** don't run a nested KWin through `dbus-run-session` with the real `XDG_RUNTIME_DIR`. The bus
+services it starts replace the real session's `at-spi/bus_0` socket, and apps started later get no accessibility
+(repair: `systemctl --user restart at-spi-dbus-bus.service`). They can also open portal dialogs on the real screen.
+Set a private `XDG_RUNTIME_DIR` before `dbus-run-session`.
+
 **Not tested yet**
-- Fractional scaling and more than one screen (geometry, badge placement, ScreenShot2 pixel mapping). A headless
-  `kwin_wayland --virtual --scale 1.5` was killed at startup twice on this machine, so this needs a real session.
+- More than one screen (geometry, badge placement, ScreenShot2 pixel mapping).
 - KWin older than 6.8: the ScreenShot2 authorization path and the desktop entry `setup` writes.
 - Tiling, activities, per-screen virtual desktops, screen-edge actions, Plasma on X11.
 - Non-US keyboard layouts (typing goes through US keycodes on every desktop).
