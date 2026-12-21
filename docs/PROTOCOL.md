@@ -227,7 +227,7 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 **Task status `[0.4.1]`:** `desktop_status { "note"?, "done"?, "stay"? }` tells the user what the agent is doing. It sends no input and works in read-only mode.
 - `note` is flattened to one line of at most 80 characters and stays on the badge until the next note, `done`, or the session's disconnect. One of `note` and `done: true` is required.
 - Without it the badge shows the last action in plain words. A task starts with the first input action (or a second look at the screen within a minute).
-- `done: true` ends the task. An active handover of this session ends as with `desktop_request_screen { "done": true }`. Otherwise, if the agent's window still has focus, focus returns to the window the user was in when the task first used real input; `stay: true` skips that.
+- `done: true` ends the task. It is refused once per window that opened on the agent's workspace after its last real input and is still open (a dialog waiting for an answer); calling again accepts it. An active handover of this session ends as with `desktop_request_screen { "done": true }`. Otherwise, if the agent's window still has focus, focus returns to the window the user was in when the task first used real input; `stay: true` skips that.
 - `state-<pid>.json` carries it as `status: { "note", "action", "background", "done", "updated_ms" }` for other renderers.
 
 ```json request

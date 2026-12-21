@@ -156,7 +156,8 @@ accessibility element. Real-input checks in a native session are part of "done",
 - **Dialogs opened by the agent** were taken for the user stepping in (any desktop; found with Kate).
 
 **Not tested yet**
-- Fractional scaling and more than one screen (geometry, badge placement, ScreenShot2 pixel mapping).
+- Fractional scaling and more than one screen (geometry, badge placement, ScreenShot2 pixel mapping). A headless
+  `kwin_wayland --virtual --scale 1.5` was killed at startup twice on this machine, so this needs a real session.
 - KWin older than 6.8: the ScreenShot2 authorization path and the desktop entry `setup` writes.
 - Tiling, activities, per-screen virtual desktops, screen-edge actions, Plasma on X11.
 - Non-US keyboard layouts (typing goes through US keycodes on every desktop).

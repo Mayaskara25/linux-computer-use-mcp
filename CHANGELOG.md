@@ -16,7 +16,8 @@ All notable changes to this project are documented here. The format follows
   "Agent finished" badge for 20 s, sends a desktop notification, ends the agent's handover, and gives
   focus back to the window the user was in (unless they already moved on, or `stay: true`). After 45 s
   without a call the badge says how long the agent has been quiet; after 5 minutes, or when the client
-  disconnects, it goes away. The handover badge shows the note next to the estimate. On GNOME and X11 the
+  disconnects, it goes away. `done` is refused once if a window opened after the agent's last action (an
+  options dialog after "Export"), so an unfinished task isn't announced as finished. The handover badge shows the note next to the estimate. On GNOME and X11 the
   notifications no longer claim the screen was released while a task is between two calls.
 - **`setup` on KDE Plasma** writes the per-user desktop entry that authorizes silent screenshots on older
   KWin 6 releases, and says how to bind the panic-stop and take-back commands.

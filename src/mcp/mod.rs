@@ -2023,6 +2023,8 @@ pub struct ClientSession {
     first_seen: HashMap<String, tokio::time::Instant>,
     /// When this session's last real-input call started.
     last_input_start: Option<tokio::time::Instant>,
+    /// New windows already named to the agent by `desktop_status` `done`.
+    reported_windows: HashSet<String>,
     /// The window the user was in when this session's current task first used real input.
     user_window: Option<UserPlace>,
     /// Outbound notification queue for `desktop/subscribe` events (`None` for ephemeral lease sessions).
@@ -2078,6 +2080,7 @@ impl ClientSession {
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
+            reported_windows: HashSet::new(),
             user_window: None,
             event_channel,
         }
@@ -2112,6 +2115,7 @@ impl ClientSession {
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
+            reported_windows: HashSet::new(),
             user_window: None,
             event_channel: None,
         }
@@ -2909,6 +2913,14 @@ impl ClientSession {
                 .set_status(self.session_id, note, false);
             return Ok(text_content("Status shown to the user".to_string()));
         }
+        if let Some(w) = self.unanswered_window().await {
+            bail!(
+                "Not marked as finished: `{}` ({}) opened after your last action and may be waiting for an answer. Look at it (desktop_snapshot window_id \"{}\"), then call this again",
+                w.class,
+                w.title.chars().take(60).collect::<String>(),
+                w.id
+            );
+        }
         let keep = args.get("stay").and_then(Value::as_bool).unwrap_or(false);
         let handover = self
             .daemon
@@ -2941,6 +2953,30 @@ impl ClientSession {
         }
         self.daemon.activity.set_status(self.session_id, note, true);
         Ok(text_content(text))
+    }
+
+    /// A window on the agent's workspace that opened after its last input and is still open (an
+    /// options dialog after "Export"). Reported once per window: the agent may well want it there.
+    async fn unanswered_window(&mut self) -> Option<WindowInfo> {
+        let input = self.last_input_start?;
+        // Slow apps open the next dialog a second or two after the click.
+        let settle = Duration::from_millis(1500).saturating_sub(input.elapsed());
+        tokio::time::sleep(settle).await;
+        let windows = self.daemon.backend.list_windows().await.ok()?;
+        self.remember_first_seen(&windows);
+        let workspace = windows
+            .iter()
+            .find(|w| self.key_window.as_deref() == Some(w.id.as_str()))
+            .or_else(|| windows.iter().find(|w| w.focused))?
+            .workspace
+            .clone();
+        let new = windows.into_iter().find(|w| {
+            w.workspace == workspace
+                && self.first_seen.get(&w.id).is_some_and(|t| *t >= input)
+                && !self.reported_windows.contains(&w.id)
+        })?;
+        self.reported_windows.insert(new.id.clone());
+        Some(new)
     }
 
     /// Focus the window the user was in, unless they already moved on by themselves.
@@ -6084,13 +6120,18 @@ impl ClientSession {
         });
 
         let mut body = String::with_capacity(list.len() + 256);
-        let _ = write!(
-            body,
-            "Window: {win_desc}\nAT-SPI2: app={} visited={} elements={} walk={walk_ms:.1}ms{screenshot_note}",
-            snap.matched_app.as_deref().unwrap_or("(none)"),
-            snap.visited_nodes,
-            self.elements.len(),
-        );
+        if vision {
+            // No tree was read: its counters would only say so in a confusing way.
+            let _ = write!(body, "Window: {win_desc}{screenshot_note}");
+        } else {
+            let _ = write!(
+                body,
+                "Window: {win_desc}\nAT-SPI2: app={} visited={} elements={} walk={walk_ms:.1}ms{screenshot_note}",
+                snap.matched_app.as_deref().unwrap_or("(none)"),
+                snap.visited_nodes,
+                self.elements.len(),
+            );
+        }
         if let (Some(t), true) = (&self.last_shot, image_block.is_some()) {
             let _ = write!(
                 body,
@@ -10968,6 +11009,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn done_is_refused_once_when_a_window_opened_after_the_last_input() {
+        let (daemon, dir) = bg_daemon("done-dialog", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(daemon, "t");
+        // Every window of the backend is first seen after this input.
+        sess.last_input_start = Some(tokio::time::Instant::now());
+        let done = json!({ "done": true });
+        let n = sess.daemon.backend.list_windows().await.unwrap().len();
+        let r = call_session(&mut sess, "desktop_status", done.clone()).await;
+        assert_eq!(r["isError"], true);
+        assert!(text_of(&r).contains("opened after your last action"));
+        let mut tries = 1;
+        while call_session(&mut sess, "desktop_status", done.clone()).await["isError"] == true {
+            tries += 1;
+            assert!(tries <= n, "a window is reported more than once");
+        }
+        // Windows that were there before the input never stand in the way.
+        sess.reported_windows.clear();
+        sess.last_input_start = Some(tokio::time::Instant::now());
+        let r = call_session(&mut sess, "desktop_status", done).await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn status_tool_needs_a_note_and_works_read_only() {
         let (daemon, dir) = bg_daemon("status-tool", Box::new(TwoWsBackend), true);
         let mut sess = ClientSession::new(daemon, "t");
@@ -11100,6 +11165,7 @@ mod tests {
         let snap = call_session(&mut sess, "desktop_snapshot", json!({ "window_id": "0x2" })).await;
         let t = text_of(&snap);
         assert!(t.contains("vision-only mode") && !t.contains("e1 "), "{t}");
+        assert!(!t.contains("AT-SPI2:"), "{t}");
         for (tool, args) in [
             ("desktop_press", json!({ "element_id": "e1" })),
             ("desktop_press", json!({ "target": { "name": "Go" } })),

@@ -1731,11 +1731,11 @@ mod tests {
         daemon.set_lock_guard(SessionLockGuard::with_probe(probe.clone(), Duration::ZERO));
         let mut s = ClientSession::new(Arc::clone(&daemon), "c");
 
-        // Create one short-TTL item (100 ms) and one long-TTL item (30 s).
+        // Create one short-TTL item (600 ms, so a busy machine still locks first) and one long-TTL item (30 s).
         let (err, _) = call_tool(
             &mut s,
             "overlay_bubble",
-            json!({"id": "short", "text": "expires while locked", "ttl_ms": 100}),
+            json!({"id": "short", "text": "expires while locked", "ttl_ms": 600}),
         )
         .await;
         assert!(!err);
@@ -1772,7 +1772,7 @@ mod tests {
             CanvasCommand::SetLocked { locked: true }
         );
 
-        // Wait past short's 100 ms TTL while locked -> short expires and sends Remove.
+        // Wait past short's TTL while locked -> short expires and sends Remove.
         assert!(matches!(
             renderer.next_cmd().await,
             CanvasCommand::Remove { ref id, .. } if id == "short"
