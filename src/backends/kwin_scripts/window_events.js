@@ -47,6 +47,9 @@ function emitWindowEvent(kind, w, allowDeleted) {
 }
 
 workspace.windowAdded.connect(function(w) {
+  if (w && String(w.resourceClass) === "linux-desktop-mcp" && w.excludeFromCapture === false) {
+    w.excludeFromCapture = true;
+  }
   emitWindowEvent("opened", w, false);
 });
 

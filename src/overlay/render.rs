@@ -196,6 +196,17 @@ impl PickerLayout {
     }
 }
 
+/// Label of the handover badge's button. The documented hotkey is a line in a Hyprland/Sway config;
+/// Plasma binds nothing until the user adds it, so there the button must not promise a key.
+fn takeback_label() -> &'static str {
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE"));
+    if kde {
+        "Take back the screen: click here"
+    } else {
+        "Take back: SUPER+SHIFT+H or click here"
+    }
+}
+
 /// Human-friendly duration label for handover estimates (e.g. `~3 min`, `~45 s`).
 pub fn format_estimate_duration(secs: u64) -> String {
     if secs >= 90 {
@@ -494,9 +505,9 @@ impl CanvasRenderer {
     /// Compute logical layout for the active-handover badge (top status line + clickable Take back
     /// button whose rect is the surface's sole input region).
     pub fn layout_handover_badge(&mut self, text: &str) -> HandoverBadgeLayout {
-        const TAKEBACK_LABEL: &str = "Take back: SUPER+SHIFT+H or click here";
+        let takeback_label = takeback_label();
         let (tw, _) = self.measure_text(text, None, 13.0, 18.0, true);
-        let (bw_txt, _) = self.measure_text(TAKEBACK_LABEL, None, 12.0, 16.0, true);
+        let (bw_txt, _) = self.measure_text(takeback_label, None, 12.0, 16.0, true);
         let pad_x = 14.0;
         let top_w = pad_x * 2.0 + 8.0 + 8.0 + tw;
         let btn_w = (bw_txt + 24.0).ceil() as i32;
@@ -521,7 +532,7 @@ impl CanvasRenderer {
         text: &str,
         hovered: bool,
     ) {
-        const TAKEBACK_LABEL: &str = "Take back: SUPER+SHIFT+H or click here";
+        let takeback_label = takeback_label();
         let s_u = scale.max(1);
         let s = s_u as f32;
         let (bw, bh) = (layout.width * s_u, layout.height * s_u);
@@ -572,7 +583,7 @@ impl CanvasRenderer {
         } else {
             [0x27, 0x27, 0x2A, 235]
         };
-        self.draw_button(&mut pixmap, layout.takeback_rect, TAKEBACK_LABEL, btn_bg, s);
+        self.draw_button(&mut pixmap, layout.takeback_rect, takeback_label, btn_bg, s);
         Self::copy_pixmap_to_argb8888(&pixmap, dst);
     }
 

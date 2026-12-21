@@ -38,11 +38,11 @@ Two independent layers must work for a desktop to be "supported":
 | List windows + geometry | ✅ | ✅ | ✅ KWin 6 scripting over D-Bus | ⏳ bundled GNOME Shell extension | ✅ |
 | Focus window | ✅ | ✅ | ✅ KWin 6 scripting (switches desktop) | ⏳ extension | ✅ |
 | Screenshots | ✅ grim | ✅ grim | ✅ KWin ScreenShot2 (portal fallback) | ⚠️ portal → ⏳ extension | ✅ |
-| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify native) | ⏳ extension | ⏳ |
+| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ⏳ extension | ⏳ |
 | Workspace guard | ✅ | ⏳ | ✅ virtual desktops (`"1"`, `"2"`, …; `"all"` refused) | ⏳ workspaces | ⏳ |
 | Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ✅ KWin 6 scripting | ⏳ extension | ✅ xdotool |
 | Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI |
-| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell (verify native) | ⏳ extension | ⏳ |
+| Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ⏳ extension | ⏳ |
 | Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
@@ -189,10 +189,12 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
   that open on the wrong workspace. Measurements only, no page text, titles or history; can be turned off.
 
 ### 0.4.x: follow-ups
-- **Handover badge shows the agent's latest note:** during a handover the screen shows the agent's workspace,
+- **Done (unreleased): task status on screen** (`desktop_status`), which replaces the note idea below. The
+  border and badge stay between calls, "finished" is shown and notified, and focus returns to the user.
+- ~~**Handover badge shows the agent's latest note:** during a handover the screen shows the agent's workspace,
   so the user can't read the agent's own terminal or chat (found in the 0.4.0 live checks, where instructions
   had to go through `overlay_bubble`). The badge gains one line with the agent's latest short status, set with
-  `desktop_request_screen { "request_id", "note" }` (length-capped, plain text), next to the estimate.
+  `desktop_request_screen { "request_id", "note" }` (length-capped, plain text), next to the estimate.~~
 - **KDE Plasma backend** (pulled forward from 0.6, see [`docs/PLAN-kde.md`](docs/PLAN-kde.md)), if it is
   ready before 0.5.
 

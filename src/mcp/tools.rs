@@ -56,7 +56,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 24 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 25 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -102,6 +102,18 @@ pub fn tool_definitions() -> &'static Value {
             "name": "desktop_review",
             "description": "After a task: your input actions, each target's state now, windows opened/closed. Text.",
             "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" } } }
+        },
+        {
+            "name": "desktop_status",
+            "description": "Tell the user, on screen, what you are doing; done:true when finished or stopping.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "A few plain words: current step, or the result when done (max 80 chars)." },
+                    "done": { "type": "boolean", "description": "Task over: ends your handover and refocuses the window the user was in." },
+                    "stay": { "type": "boolean", "description": "With done: keep your window in front for the user to see." }
+                }
+            }
         },
         {
             "name": "desktop_cursor",
@@ -471,8 +483,8 @@ mod tests {
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
     /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3),
     /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), `overlay_text`/`overlay_image`/`overlay_draw` (WP5b),
-    /// and handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`).
-    const BYTES_BUDGET: usize = 17150;
+    /// `desktop_status` (0.4.1), and handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`).
+    const BYTES_BUDGET: usize = 17750;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -483,7 +495,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {
@@ -505,6 +517,7 @@ mod tests {
             "desktop_ocr",
             "desktop_cursor",
             "desktop_review",
+            "desktop_status",
             "desktop_request_screen",
             "overlay_bubble",
             "overlay_text",

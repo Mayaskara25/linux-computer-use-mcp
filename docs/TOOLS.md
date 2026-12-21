@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-`linux-desktop-mcp` exposes 24 MCP tools over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
+`linux-desktop-mcp` exposes 25 MCP tools over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
 
 Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_focus`) and `desktop_batch` accepts `observe` (`"none"` / `"diff"` (default) / `"full"`) and `settle_ms` (default `150`, range `0–5000`) and appends the resulting snapshot to its response, so no separate snapshot call is needed after an action.
 
@@ -41,6 +41,7 @@ Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_pres
 | :--- | :--- | :--- |
 | `desktop_batch` | Execute up to 20 `{tool, args, expect?}` actions in order, then return one observation. Waits `step_delay_ms` (default `60`, `0–2000`) between steps so slow toolkits (GTK dialogs, Electron) settle. | `actions` (required, 1–20 items), `step_delay_ms`, `stop_on_error` (default `true`: stops at first error or unmet `expect` and reports step, last state, completed steps, and current UI) |
 | `desktop_wait_for` | Poll until a `target` or `window` `appears`/`disappears`, is `enabled`/`focused`, or matches a `value`. Read-only; also usable inside `desktop_batch`. | `target` / `window`, `state`, `value`, `timeout_ms` (default `5000`, max `30000`) |
+| `desktop_status` | Tell the user, on screen, what the agent is doing; `done: true` shows "Agent finished", ends the agent's handover and refocuses the window the user was in. Sends no input. | `note` (max 80 chars), `done`, `stay` (with `done`: keep the agent's window in front) |
 | `desktop_wait` | Fixed settle delay for UI transitions. | `ms` (required) |
 | `desktop_request_screen` | Request a short real-input step lease (`mode: "steps"`) or an ongoing screen handover (`mode: "handover"`) via the overlay prompt; also used to poll, update `estimate_s`, cancel, or end (`done: true`) a request. | `window_id`, `mode`, `reason`, `estimate_s` (`1–1800`), `steps` (1–10 items), `deadline_s`, `wait_ms` (default `0`, max `30000`), `request_id`, `cancel`, `done` |
 

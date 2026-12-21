@@ -526,7 +526,8 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
     if allowed.is_empty() {
         return None;
     }
-    let matched = windows_for_selector(windows, spec);
+    // The same selectors desktop_snapshot takes: an ID, or a class/title substring.
+    let matched = windows_matching(windows, spec);
     if matched.is_empty() {
         return Some(format!(
             "Input blocked: Focus blocked: no window matches `{spec}` (allowed: {})",
@@ -751,6 +752,47 @@ fn windows_matching<'a>(windows: &'a [WindowInfo], spec: &str) -> Vec<&'a Window
         .collect()
 }
 
+/// After this long without real input, the next one starts a new task for [`UserPlace`].
+const USER_PLACE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// Where the user was before the agent took over the pointer or keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserPlace {
+    window: String,
+    workspace: String,
+}
+
+/// Plain words for the on-screen status. Never includes typed text or element names: the line is
+/// shown on a screen other people may see.
+fn status_words(name: &str, args: &Value) -> Option<String> {
+    Some(match name {
+        "desktop_press" | "desktop_double_click" | "desktop_long_press" => "Clicking".into(),
+        "desktop_type" => "Typing".into(),
+        "desktop_hotkey" => {
+            let keys: Vec<&str> = args
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            // A single plain character is typed text, not a shortcut.
+            if keys.len() < 2 && keys.iter().all(|k| k.chars().count() < 2) {
+                "Pressing a key".into()
+            } else {
+                format!("Pressing {}", keys.join("+"))
+            }
+        }
+        "desktop_scroll" => "Scrolling".into(),
+        "desktop_drag" => "Dragging".into(),
+        "desktop_focus" => "Switching window".into(),
+        "desktop_batch" => "Doing several steps".into(),
+        "desktop_wait_for" => "Waiting for the app".into(),
+        "desktop_snapshot" | "desktop_zoom" | "desktop_ocr" | "desktop_get_text" => {
+            "Looking at the screen".into()
+        }
+        _ => return None,
+    })
+}
+
 /// Record each open window's current title in `past` (bounded), and forget closed windows.
 fn remember_titles(past: &mut HashMap<String, Vec<String>>, windows: &[WindowInfo]) {
     past.retain(|id, _| windows.iter().any(|w| &w.id == id));
@@ -870,6 +912,10 @@ fn step_delay_ms(args: &Value) -> u64 {
 }
 
 /// Append `extra` to the first text block of `content`.
+fn text_content(text: String) -> Vec<Value> {
+    vec![json!({ "type": "text", "text": text })]
+}
+
 fn append_text(content: &mut Vec<Value>, extra: &str) {
     if let Some(Value::String(t)) = content.first_mut().and_then(|c| c.get_mut("text")) {
         t.push('\n');
@@ -1973,6 +2019,12 @@ pub struct ClientSession {
     in_screen_lease: bool,
     /// Short human summary of this session's most recent action (for the `handover` picker card).
     last_action_summary: String,
+    /// When each open window was first listed in this session.
+    first_seen: HashMap<String, tokio::time::Instant>,
+    /// When this session's last real-input call started.
+    last_input_start: Option<tokio::time::Instant>,
+    /// The window the user was in when this session's current task first used real input.
+    user_window: Option<UserPlace>,
     /// Outbound notification queue for `desktop/subscribe` events (`None` for ephemeral lease sessions).
     event_channel: Option<Arc<events::SessionEventChannel>>,
 }
@@ -1983,6 +2035,7 @@ impl Drop for ClientSession {
             self.daemon
                 .canvas
                 .clear_session_on_disconnect(self.session_id);
+            self.daemon.activity.clear_status(self.session_id);
             self.daemon.events.unregister_session(self.session_id);
             self.daemon
                 .screen_requests
@@ -2023,6 +2076,9 @@ impl ClientSession {
             escalation: None,
             in_screen_lease: false,
             last_action_summary: String::new(),
+            first_seen: HashMap::new(),
+            last_input_start: None,
+            user_window: None,
             event_channel,
         }
     }
@@ -2054,6 +2110,9 @@ impl ClientSession {
             escalation: None,
             in_screen_lease: true,
             last_action_summary: String::new(),
+            first_seen: HashMap::new(),
+            last_input_start: None,
+            user_window: None,
             event_channel: None,
         }
     }
@@ -2250,7 +2309,7 @@ impl ClientSession {
                             "name": "linux-desktop-mcp",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Try background input once; if it does not take, use real input: a step request for a click or two, a handover for more."
+                        "instructions": "Try background input once; if it does not take, use real input: a step request for a click or two, a handover for more. The user sees a status line while you work: say what you are doing with desktop_status when the step changes, and call it with done:true when the task is finished or you stop."
                     }),
                 )
             }
@@ -2363,6 +2422,7 @@ impl ClientSession {
         let (args, note) = match &windows {
             Some(ws) => {
                 remember_titles(&mut self.past_titles, ws);
+                self.remember_first_seen(ws);
                 match resolve_past_titles(&self.past_titles, ws, args) {
                     Some((rewritten, note)) => (std::borrow::Cow::Owned(rewritten), Some(note)),
                     None => (std::borrow::Cow::Borrowed(args), None),
@@ -2370,8 +2430,36 @@ impl ClientSession {
             }
             None => (std::borrow::Cow::Borrowed(args), None),
         };
+        let real_input = activity::classify_tool(name, &args)
+            == Some(activity::Activity::Controlling)
+            && !is_background_call(name, &args);
+        let started = tokio::time::Instant::now();
+        // An earlier task that never said it was done: where the user was then is old news.
+        if self
+            .last_input_start
+            .is_some_and(|t| started.duration_since(t) > USER_PLACE_MAX_AGE)
+        {
+            self.user_window = None;
+        }
+        let user_place = (real_input && !self.in_screen_lease && self.user_window.is_none())
+            .then(|| {
+                windows
+                    .as_deref()
+                    .and_then(|ws| ws.iter().find(|w| w.focused))
+            })
+            .flatten()
+            .map(|w| UserPlace {
+                window: w.id.clone(),
+                workspace: w.workspace.clone(),
+            });
         let mut result = self.dispatch_tool_inner(name, &args).await;
         self.escalation = None;
+        if real_input && result.is_ok() {
+            self.last_input_start = Some(started);
+            if user_place.is_some() {
+                self.user_window = user_place;
+            }
+        }
         if let (Some(note), Ok(content)) = (note, result.as_mut()) {
             append_text(content, &note);
         }
@@ -2389,11 +2477,33 @@ impl ClientSession {
         let windows_after = self.daemon.backend.list_windows().await.ok();
         if let Some(ws) = &windows_after {
             remember_titles(&mut self.past_titles, ws);
+            self.remember_first_seen(ws);
         }
         if !self.in_screen_lease {
             self.publish_handover_candidate(windows_after.as_deref().or(windows.as_deref()));
         }
         result
+    }
+
+    fn remember_first_seen(&mut self, windows: &[WindowInfo]) {
+        self.first_seen
+            .retain(|id, _| windows.iter().any(|w| &w.id == id));
+        let now = tokio::time::Instant::now();
+        for w in windows {
+            self.first_seen.entry(w.id.clone()).or_insert(now);
+        }
+    }
+
+    /// Whether `now` is a window of the same app as `acted_on`, on the same workspace, that opened
+    /// after this session's last input: the dialog that input opened, not the user stepping in.
+    fn opened_by_last_input(&self, now: &WindowInfo, acted_on: &WindowInfo) -> bool {
+        now.pid.is_some()
+            && now.pid == acted_on.pid
+            && now.workspace == acted_on.workspace
+            && match (self.last_input_start, self.first_seen.get(&now.id)) {
+                (Some(input), Some(seen)) => *seen >= input,
+                _ => false,
+            }
     }
 
     fn record_last_action_summary(&mut self, name: &str, args: &Value) {
@@ -2402,6 +2512,7 @@ impl ClientSession {
             "desktop_list_windows"
                 | "desktop_cursor"
                 | "desktop_review"
+                | "desktop_status"
                 | "desktop_wait"
                 | "overlay_bubble"
                 | "overlay_text"
@@ -2759,6 +2870,7 @@ impl ClientSession {
                     kind
                 };
                 let target = self.activity_target_label(name, args, prefetched_windows.as_deref());
+                self.track_status(name, args, kind);
                 Some(
                     self.daemon
                         .activity
@@ -2770,6 +2882,95 @@ impl ClientSession {
 
         self.dispatch_inner(name, args, prefetched_windows, input_guard.as_deref_mut())
             .await
+    }
+
+    /// Keep the on-screen status line in step with what this session is doing.
+    fn track_status(&self, name: &str, args: &Value, kind: activity::Activity) {
+        if !self.in_screen_lease
+            && let Some(words) = status_words(name, args)
+        {
+            self.daemon
+                .activity
+                .track_action(self.session_id, &words, kind);
+        }
+    }
+
+    /// `desktop_status`: the agent's own words on screen, or "finished" (which also ends its
+    /// handover and gives the user back the window they were in). Sends no input.
+    async fn tool_status(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+        let done = args.get("done").and_then(Value::as_bool).unwrap_or(false);
+        if !done && note.trim().is_empty() {
+            bail!("Pass `note` (what you are doing, a few words) or `done`: true");
+        }
+        if !done {
+            self.daemon
+                .activity
+                .set_status(self.session_id, note, false);
+            return Ok(text_content("Status shown to the user".to_string()));
+        }
+        let keep = args.get("stay").and_then(Value::as_bool).unwrap_or(false);
+        let handover = self
+            .daemon
+            .screen_requests
+            .active_handover()
+            .filter(|h| h.session_id == self.session_id);
+        let place = self.user_window.take();
+        let mut text = "Finished: shown to the user".to_string();
+        if let Some(ho) = handover {
+            self.daemon
+                .screen_requests
+                .end_handover(
+                    &self.daemon,
+                    "agent finished",
+                    Some((self.session_id, &ho.request_id)),
+                    false,
+                )
+                .await?;
+            // The agent ended it itself: its next call needs no "handover ended" refusal.
+            let _ = self
+                .daemon
+                .screen_requests
+                .take_ended_handover_reason(self.session_id);
+            text.push_str("; handover ended and their screen restored");
+        } else if !keep
+            && let Some(place) = place
+            && self.return_user_to(&place).await
+        {
+            text.push_str("; their previous window has focus again");
+        }
+        self.daemon.activity.set_status(self.session_id, note, true);
+        Ok(text_content(text))
+    }
+
+    /// Focus the window the user was in, unless they already moved on by themselves.
+    async fn return_user_to(&mut self, place: &UserPlace) -> bool {
+        if self.daemon.require_writable("desktop_focus").await.is_err() {
+            return false;
+        }
+        let Ok(windows) = self.daemon.backend.list_windows().await else {
+            return false;
+        };
+        let Some(focused) = windows.iter().find(|w| w.focused) else {
+            return false;
+        };
+        let agent_has_focus = self.key_window.as_deref() == Some(focused.id.as_str());
+        let still_there = windows
+            .iter()
+            .any(|w| w.id == place.window && w.workspace == place.workspace);
+        if !agent_has_focus || focused.id == place.window || !still_there {
+            return false;
+        }
+        let ok = self
+            .daemon
+            .backend
+            .focus_window(&place.window)
+            .await
+            .is_ok();
+        if ok {
+            self.key_window = None;
+        }
+        ok
     }
 
     /// Resolve the human-readable activity target label (window class) for `status` / overlay.
@@ -3021,6 +3222,7 @@ impl ClientSession {
                 // ones raises it to controlling (the tracker never lowers a state).
                 if slot.is_none() || kind == activity::Activity::Controlling {
                     let label = self.activity_target_label(name, args, ws);
+                    self.track_status("desktop_batch", args, kind);
                     *slot = Some(
                         self.daemon
                             .activity
@@ -3445,6 +3647,7 @@ impl ClientSession {
             "desktop_ocr" => self.tool_ocr(args, prefetched_windows).await,
             "desktop_get_text" => self.tool_get_text(args).await,
             "desktop_review" => self.tool_review(args).await,
+            "desktop_status" => self.tool_status(args).await,
             "desktop_wait" => self.tool_wait(args).await,
             "desktop_cursor" => self.tool_cursor().await,
             "desktop_request_screen" => {
@@ -4431,6 +4634,13 @@ impl ClientSession {
             && let Some(w) = windows.iter().find(|w| w.id == want)
             && f.pid.is_some()
             && f.pid == w.pid
+        {
+            self.key_window = Some(f.id.clone());
+            return Ok(());
+        }
+        if let Some(f) = focused
+            && let Some(w) = windows.iter().find(|w| w.id == want)
+            && self.opened_by_last_input(f, w)
         {
             self.key_window = Some(f.id.clone());
             return Ok(());
@@ -7959,7 +8169,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
 
         let wins = srv
             .handle_request(json!({
@@ -8442,6 +8652,7 @@ mod tests {
         // Focus: by address, by class selector, unknown selector.
         assert!(focus_block_reason(&allowed, &ws, "0xb").is_none());
         assert!(focus_block_reason(&allowed, &ws, "class:calc").is_none());
+        assert!(focus_block_reason(&allowed, &ws, "Calc").is_none());
         assert!(
             focus_block_reason(&allowed, &ws, "0xa")
                 .unwrap()
@@ -10702,6 +10913,71 @@ mod tests {
         async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
             Ok(Some(vec!["1".into()]))
         }
+    }
+
+    #[test]
+    fn status_words_never_show_typed_text() {
+        let w = |n: &str, a: Value| status_words(n, &a);
+        assert_eq!(
+            w("desktop_type", json!({ "text": "hunter2" })).unwrap(),
+            "Typing"
+        );
+        assert_eq!(
+            w("desktop_hotkey", json!({ "keys": ["ctrl", "s"] })).unwrap(),
+            "Pressing ctrl+s"
+        );
+        assert_eq!(
+            w("desktop_hotkey", json!({ "keys": ["h"] })).unwrap(),
+            "Pressing a key"
+        );
+        assert!(w("desktop_list_windows", json!({})).is_none());
+    }
+
+    #[tokio::test]
+    async fn dialog_opened_by_own_input_takes_the_keys_but_an_older_window_does_not() {
+        let (daemon, dir) = bg_daemon("own-dialog", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(daemon, "t");
+        let win = |id: &str, pid: Option<i32>, ws: &str| WindowInfo {
+            id: id.into(),
+            class: "kate".into(),
+            title: id.into(),
+            workspace: ws.into(),
+            rect: Rect::new(0, 0, 10, 10),
+            focused: false,
+            pid,
+        };
+        let (main, old) = (win("main", Some(5), "1"), win("old", Some(5), "1"));
+        sess.remember_first_seen(&[main.clone(), old.clone()]);
+        std::thread::sleep(Duration::from_millis(2));
+        sess.last_input_start = Some(tokio::time::Instant::now());
+        let dialog = win("dialog", Some(5), "1");
+        let (other_app, elsewhere) = (win("x", Some(6), "1"), win("y", Some(5), "2"));
+        sess.remember_first_seen(&[
+            main.clone(),
+            old.clone(),
+            dialog.clone(),
+            other_app.clone(),
+            elsewhere.clone(),
+        ]);
+        assert!(sess.opened_by_last_input(&dialog, &main));
+        // The user going to an older window, another app or another workspace is not a dialog.
+        assert!(!sess.opened_by_last_input(&old, &main));
+        assert!(!sess.opened_by_last_input(&other_app, &main));
+        assert!(!sess.opened_by_last_input(&elsewhere, &main));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_tool_needs_a_note_and_works_read_only() {
+        let (daemon, dir) = bg_daemon("status-tool", Box::new(TwoWsBackend), true);
+        let mut sess = ClientSession::new(daemon, "t");
+        let r = call_session(&mut sess, "desktop_status", json!({})).await;
+        assert_eq!(r["isError"], true);
+        let r = call_session(&mut sess, "desktop_status", json!({ "note": "Reading" })).await;
+        assert!(r["isError"].is_null(), "{}", text_of(&r));
+        let r = call_session(&mut sess, "desktop_status", json!({ "done": true })).await;
+        assert!(text_of(&r).starts_with("Finished"), "{}", text_of(&r));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

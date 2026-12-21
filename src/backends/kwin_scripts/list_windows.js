@@ -32,8 +32,16 @@ var out = [];
 
 for (var i = 0; i < raw.length; i++) {
   var w = raw[i];
+  // Our own border, badge and cards are for the user: keep them out of screenshots, where a badge
+  // could cover what the agent has to read. (Property of KWin 6.6+; ignored before that.)
+  if (w && String(w.resourceClass) === "linux-desktop-mcp" && w.excludeFromCapture === false) {
+    w.excludeFromCapture = true;
+  }
   if (!isAppWindow(w)) continue;
-  var g = w.frameGeometry;
+  // The content area, without KWin's titlebar and borders: AT-SPI positions are relative to it, so
+  // the frame's origin would put every element click one titlebar too high.
+  var g = w.clientGeometry;
+  if (!g || g.width <= 0 || g.height <= 0) g = w.frameGeometry;
   var desks = [];
   var wd = w.desktops || [];
   for (var j = 0; j < wd.length; j++) {
