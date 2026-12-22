@@ -28,7 +28,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Known issues
 - On desktops that draw the mouse pointer into screenshots, a pointer resting on the window is listed as an icon.
-- The virtual screen has been tested on a Hyprland host only.
+- The virtual screen has been tested on Hyprland and KDE Plasma hosts only.
 
 ## [0.4.2] - 2026-12-22
 

@@ -16,7 +16,7 @@ function isAppWindow(w) {
   }
   var cls = String(w.resourceClass || "");
   var name = String(w.resourceName || "");
-  if (cls === "linux-desktop-mcp" || name === "linux-desktop-mcp") {
+  if (cls === "linux-desktop-mcp" || (!cls && name === "linux-desktop-mcp")) {
     return false;
   }
   var g = w.frameGeometry;

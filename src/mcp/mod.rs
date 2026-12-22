@@ -5913,16 +5913,7 @@ impl ClientSession {
                 "text": format!("Focused window {window_id}")
             })]);
         }
-        // Invalidate cached element coordinates so stale IDs from the previous window can't fire.
-        self.elements = ElementMap::default();
-        self.ids.reset();
-        self.shown_ids.clear();
-        self.window_key = None;
-        self.window_class = None;
-        self.prev_view = None;
-        self.last_window_arg = None;
-        self.last_shot = None;
-        self.last_frame_hash = None;
+        self.forget_window();
         Ok(vec![json!({
             "type": "text",
             "text": format!("Focused window {window_id}")
@@ -6484,6 +6475,19 @@ impl ClientSession {
     }
 
     /// `desktop_launch`: start a program on the virtual screen and wait for its window.
+    /// Another window is in use now: stale IDs and coordinates of the previous one must not fire.
+    fn forget_window(&mut self) {
+        self.elements = ElementMap::default();
+        self.ids.reset();
+        self.shown_ids.clear();
+        self.window_key = None;
+        self.window_class = None;
+        self.prev_view = None;
+        self.last_window_arg = None;
+        self.last_shot = None;
+        self.last_frame_hash = None;
+    }
+
     async fn tool_launch(&mut self, args: &Value) -> Result<Vec<Value>> {
         let argv = parse_argv(args)?;
         let Some(env) = crate::screen::active() else {
@@ -6550,7 +6554,7 @@ impl ClientSession {
         let text = match window {
             Some(w) => {
                 // Follow-up calls without a window mean the new one.
-                self.last_window_arg = None;
+                self.forget_window();
                 self.key_window = Some(w.id.clone());
                 format!(
                     "Started `{program}` (pid {pid}) after {} ms: window [{}] {:?} ({})",

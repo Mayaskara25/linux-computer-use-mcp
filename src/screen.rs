@@ -442,11 +442,24 @@ fn start_bus(dir: &Path) -> Result<Child> {
     Ok(child)
 }
 
+/// Runs sway with the given arguments and ends it when told to end. The second `wait` is for the
+/// first one being interrupted by the signal.
+const SWAY_KEEPER: &str = r#"sway "$@" & p=$!
+trap 'kill "$p" 2>/dev/null' TERM INT HUP
+wait "$p"; s=$?
+if kill -0 "$p" 2>/dev/null; then wait "$p"; s=$?; fi
+exit "$s""#;
+
 fn start_sway(dir: &Path, software: bool) -> Result<Child> {
     require_program("sway", "sway")?;
     let conf = dir.join("sway.conf");
     let conf = conf.to_string_lossy();
-    let mut cmd = tied_command("sway");
+    // Distributions give sway `cap_sys_nice`. For a program with file capabilities the kernel clears
+    // the parent-death signal, so sway would outlive us after a crash: a shell keeps that signal and
+    // passes it on. Without new privileges sway stays readable in /proc, for `end_leftovers`.
+    let mut cmd = Command::new("setpriv");
+    cmd.args(["--no-new-privs", "--pdeathsig", "TERM", "--"])
+        .args(["sh", "-c", SWAY_KEEPER, "sway"]);
     for k in HOST_ONLY {
         cmd.env_remove(k);
     }
