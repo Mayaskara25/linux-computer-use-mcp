@@ -51,6 +51,20 @@ Verify your environment with `linux-desktop-mcp doctor`.
 - `--read-only`: allow inspection/snapshots while blocking all clicks and keystrokes.
 - `--allow-workspace <name>` (or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9`): refuse mutating input unless the focused window is on that workspace.
 
+## Agent Skill
+
+[`skills/linux-desktop/SKILL.md`](../skills/linux-desktop/SKILL.md) teaches an agent to work in few turns: one snapshot, one
+batch, name targets, and what to do when a step is refused. It is built into the binary, so it matches the tools
+you have installed.
+
+```bash
+linux-desktop-mcp skill --install               # into ~/.claude/skills and ~/.agents/skills, whichever exist
+linux-desktop-mcp skill --install --dir <path>  # into another skills folder
+linux-desktop-mcp skill                         # print it
+```
+
+Run it again after updating. If you edited the installed file, your version is kept as `SKILL.md.bak`.
+
 ## Warm UNIX-Socket Daemon Mode (CLI-First Agents)
 
 Agents that prefer chaining CLI commands can run a persistent local daemon so every call reuses warm Hyprland, AT-SPI2, `/dev/uinput`, and `ElementMap` state (`< 1 ms` RTT, avoiding `120 ms` `uinput` re-init):

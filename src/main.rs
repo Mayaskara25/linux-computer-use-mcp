@@ -206,6 +206,17 @@ enum Commands {
         spot: Option<String>,
     },
 
+    /// Print the bundled agent skill (SKILL.md: how to use these tools with few turns), or install it
+    Skill {
+        /// Write it into the skill folders of your agents (~/.claude/skills, ~/.agents/skills)
+        #[arg(long)]
+        install: bool,
+
+        /// Install into this skills folder instead
+        #[arg(long, value_name = "SKILLS_DIR", requires = "install")]
+        dir: Option<PathBuf>,
+    },
+
     /// Print whether an agent is idle / observing / controlling the screen (or STOPPED)
     Status {
         /// Emit one waybar custom-module JSON line instead of text
@@ -603,6 +614,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 ),
                 None => "badge: auto (a free spot, kept while the layout stays the same)".into(),
             });
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Skill { install, dir } => {
+            use linux_desktop_mcp::skill;
+            if !install {
+                out_line(skill::SKILL_MD.trim_end());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let dirs = match dir {
+                Some(dir) => vec![dir],
+                None => {
+                    let home = std::env::var_os("HOME")
+                        .filter(|h| !h.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("HOME is not set; pass --dir"))?;
+                    skill::default_dirs(std::path::Path::new(&home))
+                }
+            };
+            for dir in dirs {
+                out_line(&skill::install(&dir)?);
+            }
+            out_line("Restart your agent app to load it.");
             Ok(ExitCode::SUCCESS)
         }
         Commands::Status { waybar, follow } => {

@@ -11,5 +11,6 @@ pub mod overlay;
 pub mod profiles;
 pub mod session_lock;
 pub mod setup;
+pub mod skill;
 pub mod types;
 pub mod vision;

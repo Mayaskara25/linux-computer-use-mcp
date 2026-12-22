@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Agent skill** (`skills/linux-desktop/SKILL.md`), built into the binary: `linux-desktop-mcp skill` prints it and
+  `linux-desktop-mcp skill --install` puts it into the skill folders of your agents.
+
+### Fixed
+- **GTK3 dropdowns** (`GtkComboBox`) are really set in the background. The server reported "Selected option" while the
+  app kept its old choice, and could no longer be closed.
+
+### Known issues
+- Firefox 162 no longer lists the options of a closed `<select>`, so a dropdown on a hidden workspace can't be set in
+  the background there. It needs real input (`desktop_request_screen`).
+
 ## [0.4.1] - 2026-12-22
 
 ### Added

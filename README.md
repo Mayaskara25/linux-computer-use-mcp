@@ -50,6 +50,12 @@ Add to your MCP client (Claude Code, Antigravity, Codex):
 }
 ```
 
+Then give your agent the bundled skill, so it knows the fast way to use the tools instead of finding out by trial and error:
+
+```bash
+linux-desktop-mcp skill --install
+```
+
 ## Documentation
 
 - **[Setup, Daemon Mode & Toolkit Tips](docs/SETUP.md)** — prebuilt binaries, Arch `PKGBUILD`, `--read-only` / `--allow-workspace` flags, warm UNIX-socket daemon, and Chromium/Qt accessibility flags.
