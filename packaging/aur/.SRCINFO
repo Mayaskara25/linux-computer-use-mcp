@@ -1,6 +1,6 @@
 pkgbase = linux-desktop-mcp
 	pkgdesc = Computer-use MCP server for Linux/Wayland (AT-SPI2 accessibility trees + /dev/uinput input)
-	pkgver = 0.4.0
+	pkgver = 0.4.1
 	pkgrel = 1
 	url = https://github.com/Mayaskara25/linux-computer-use-mcp
 	install = linux-desktop-mcp.install
@@ -18,7 +18,7 @@ pkgbase = linux-desktop-mcp
 	optdepends = imagemagick: fast X11 screenshots via import
 	optdepends = scrot: X11 screenshots fallback
 	optdepends = libnotify: overlay fallback notifications via notify-send
-	source = linux-desktop-mcp-0.4.0.tar.gz::https://github.com/Mayaskara25/linux-computer-use-mcp/archive/refs/tags/v0.4.0.tar.gz
-	sha256sums = 95ed01fd028366cf4afe92569aa2dec7aa2e6704f0cbd8cf3630b0677ac87c99
+	source = linux-desktop-mcp-0.4.1.tar.gz::https://github.com/Mayaskara25/linux-computer-use-mcp/archive/refs/tags/v0.4.1.tar.gz
+	sha256sums = 3df53433a7ea6e9072db3419475ef83f23c182bb84d853f05db9927546419a80
 
 pkgname = linux-desktop-mcp
