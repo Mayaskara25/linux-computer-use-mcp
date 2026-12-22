@@ -26,6 +26,12 @@ All notable changes to this project are documented here. The format follows
   KWin 6 releases, and says how to bind the panic-stop and take-back commands.
 
 ### Changed
+- **The status badge finds its own place** and stays there. On Hyprland it is a slim pill inside the gap around
+  windows when that gap is 18 px or more, so it covers nothing; otherwise it sits at the edge and fades under the
+  pointer. It starts at the top middle (it was the top right, over close buttons and notifications), keeps clear
+  of bars, and moves only if a notification or panel shows up in its spot. That is remembered per screen until
+  the layout changes. `linux-desktop-mcp badge <spot>` fixes it by hand; `badge auto` goes back.
+- On Hyprland, screenshots show the window underneath instead of our badge or cards (needs `grim` 1.5).
 - On KWin 6.6+ the border, badge and cards are left out of screenshots and screen recordings, so they can't
   cover what a vision agent has to read.
 

@@ -176,6 +176,31 @@ impl HyprlandBackend {
         Ok((pos.x, pos.y))
     }
 
+    /// Pictures of the windows that our own badge or cards cover, so the agent sees the app rather
+    /// than our status. Costs one more small IPC query when nothing is covered.
+    async fn uncover(&self, region: Option<Rect>) -> Result<(Rect, Vec<(Uncover, RgbImage)>)> {
+        let layers = self.query_json_bytes("layers").await?;
+        if !String::from_utf8_lossy(&layers).contains("\"linux-desktop-mcp-") {
+            return Ok((Rect::default(), Vec::new()));
+        }
+        let (clients, monitors) = tokio::join!(
+            self.query_json_bytes("clients"),
+            self.query_json_bytes("monitors")
+        );
+        let (clients, monitors) = (clients?, monitors?);
+        let shot_rect = match region {
+            Some(r) => r,
+            None => parse_desktop_bounds(&monitors)?,
+        };
+        let mut windows = Vec::new();
+        for u in plan_uncover(&layers, &clients, &monitors, region)? {
+            if let Ok(picture) = run_grim(&["-T".to_string(), u.stable_id.clone()]).await {
+                windows.push((u, picture));
+            }
+        }
+        Ok((shot_rect, windows))
+    }
+
     /// Run a Hyprland dispatcher command (e.g. `focuswindow address:0x...`),
     /// preferring the direct UNIX socket and falling back to `hyprctl dispatch ...`.
     async fn dispatch(&self, dispatcher: &str, arg: &str) -> Result<()> {
@@ -266,18 +291,23 @@ pub(crate) async fn capture_with_grim(
     region: Option<Rect>,
     scale_hint: Option<f64>,
 ) -> Result<RgbImage> {
-    let mut cmd = Command::new("grim");
-    cmd.kill_on_drop(true);
+    let mut args = Vec::new();
     if let Some(rect) = region {
         if !rect.is_non_empty() {
             bail!("Capture region must have non-zero width and height");
         }
-        cmd.args(["-g", &rect.to_grim_geometry()]);
+        args.extend(["-g".to_string(), rect.to_grim_geometry()]);
     }
     if let Some(scale_arg) = format_grim_scale(scale_hint) {
-        cmd.args(["-s", &scale_arg]);
+        args.extend(["-s".to_string(), scale_arg]);
     }
-    cmd.args(["-t", "ppm", "-"]);
+    run_grim(&args).await
+}
+
+async fn run_grim(args: &[String]) -> Result<RgbImage> {
+    let mut cmd = Command::new("grim");
+    cmd.kill_on_drop(true);
+    cmd.args(args).args(["-t", "ppm", "-"]);
 
     let output = tokio::time::timeout(GRIM_TIMEOUT, cmd.output())
         .await
@@ -314,6 +344,146 @@ struct HyprClient {
     pid: Option<i32>,
     #[serde(default)]
     focus_history_id: i32,
+    /// Hyprland's handle for single-window capture (`grim -T`).
+    #[serde(default)]
+    stable_id: Option<String>,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    fullscreen: i32,
+    #[serde(default)]
+    hidden: bool,
+}
+
+/// A window under one of our own badges or cards, to be painted over it in a screenshot.
+#[derive(Debug, PartialEq, Eq)]
+struct Uncover {
+    stable_id: String,
+    window: Rect,
+    /// Parts of the screen to repaint.
+    areas: Vec<Rect>,
+}
+
+/// Which windows lie under our on-screen status and cards, bottom to top. The border is left out:
+/// it only touches the screen's outermost pixels.
+fn plan_uncover(
+    layers: &[u8],
+    clients: &[u8],
+    monitors: &[u8],
+    region: Option<Rect>,
+) -> Result<Vec<Uncover>> {
+    let layers: serde_json::Value = serde_json::from_slice(layers)?;
+    let int = |v: &serde_json::Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
+    let ours: Vec<Rect> = layers
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+        .filter_map(|o| o["levels"].as_object())
+        .flat_map(|levels| levels.values())
+        .filter_map(|l| l.as_array())
+        .flatten()
+        .filter(|l| {
+            l["namespace"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("linux-desktop-mcp-") && !n.ends_with("-overlay"))
+        })
+        .filter_map(|l| {
+            Some(Rect::new(
+                int(&l["x"])?,
+                int(&l["y"])?,
+                u32::try_from(int(&l["w"])?).ok()?,
+                u32::try_from(int(&l["h"])?).ok()?,
+            ))
+        })
+        .filter_map(|r| match region {
+            Some(region) => intersect(r, region),
+            None => Some(r),
+        })
+        .collect();
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    let monitors: serde_json::Value = serde_json::from_slice(monitors)?;
+    let visible: Vec<&str> = monitors
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| {
+            [
+                m["activeWorkspace"]["name"].as_str(),
+                m["specialWorkspace"]["name"].as_str(),
+            ]
+        })
+        .flatten()
+        .filter(|n| !n.is_empty())
+        .collect();
+    let mut clients: Vec<HyprClient> = serde_json::from_slice(clients)?;
+    clients.retain(|c| c.mapped && !c.hidden && visible.contains(&c.workspace.name.as_str()));
+    clients.sort_by_key(|c| {
+        (
+            c.workspace.name.starts_with("special"),
+            c.fullscreen > 0,
+            c.floating,
+            -c.focus_history_id,
+        )
+    });
+    Ok(clients
+        .into_iter()
+        .filter_map(|c| {
+            let [w, h] = c.size.map(|n| u32::try_from(n).unwrap_or(0));
+            let window = Rect::new(c.at[0], c.at[1], w, h);
+            let areas: Vec<Rect> = ours.iter().filter_map(|r| intersect(*r, window)).collect();
+            let stable_id = c
+                .stable_id
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            (!areas.is_empty()).then_some(Uncover {
+                stable_id,
+                window,
+                areas,
+            })
+        })
+        .collect())
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let right = |r: Rect| i64::from(r.x) + i64::from(r.width);
+    let bottom = |r: Rect| i64::from(r.y) + i64::from(r.height);
+    let w = u32::try_from(right(a).min(right(b)) - i64::from(x)).ok()?;
+    let h = u32::try_from(bottom(a).min(bottom(b)) - i64::from(y)).ok()?;
+    (w > 0 && h > 0).then(|| Rect::new(x, y, w, h))
+}
+
+/// Copy `areas` of a window's own picture into a screenshot of `shot_rect` (logical pixels; the
+/// two pictures may have different scales).
+fn paint_window(shot: &mut RgbImage, shot_rect: Rect, picture: &RgbImage, u: &Uncover) {
+    if !shot_rect.is_non_empty() || !u.window.is_non_empty() {
+        return;
+    }
+    let sx = f64::from(shot.width()) / f64::from(shot_rect.width);
+    let sy = f64::from(shot.height()) / f64::from(shot_rect.height);
+    let px = f64::from(picture.width()) / f64::from(u.window.width);
+    let py = f64::from(picture.height()) / f64::from(u.window.height);
+    let span = |from: i32, len: u32, origin: i32, scale: f64, max: u32| {
+        let at = |v: i32| {
+            ((f64::from(v) - f64::from(origin)) * scale)
+                .round()
+                .max(0.0) as u32
+        };
+        at(from).min(max)..at(from.saturating_add_unsigned(len)).min(max)
+    };
+    for a in &u.areas {
+        for y in span(a.y, a.height, shot_rect.y, sy, shot.height()) {
+            let wy = (f64::from(y) + 0.5) / sy + f64::from(shot_rect.y - u.window.y);
+            for x in span(a.x, a.width, shot_rect.x, sx, shot.width()) {
+                let wx = (f64::from(x) + 0.5) / sx + f64::from(shot_rect.x - u.window.x);
+                let (ix, iy) = ((wx * px).max(0.0) as u32, (wy * py).max(0.0) as u32);
+                if let Some(p) = picture.get_pixel_checked(ix, iy) {
+                    shot.put_pixel(x, y, *p);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -634,7 +804,16 @@ impl CompositorBackend for HyprlandBackend {
         region: Option<Rect>,
         scale_hint: Option<f64>,
     ) -> Result<RgbImage> {
-        capture_with_grim(region, scale_hint).await
+        let (shot, uncover) =
+            tokio::join!(capture_with_grim(region, scale_hint), self.uncover(region));
+        let mut shot = shot?;
+        // Best effort: a badge in the picture is better than no picture.
+        if let Ok((shot_rect, windows)) = uncover {
+            for (u, picture) in &windows {
+                paint_window(&mut shot, shot_rect, picture, u);
+            }
+        }
+        Ok(shot)
     }
 
     async fn desktop_bounds(&self) -> Result<Rect> {
@@ -1044,6 +1223,62 @@ pub(crate) fn decode_ppm_p6_to_rgb(mut data: Vec<u8>) -> Result<RgbImage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn our_badge_is_replaced_by_the_windows_under_it() {
+        let layers =
+            br#"{"eDP-1":{"levels":{"1":[{"x":0,"y":0,"w":200,"h":20,"namespace":"waybar"}],
+            "3":[{"x":0,"y":0,"w":200,"h":6,"namespace":"linux-desktop-mcp-overlay"},
+                 {"x":40,"y":10,"w":40,"h":20,"namespace":"linux-desktop-mcp-badge"}]}}}"#;
+        let monitors = br#"[{"activeWorkspace":{"name":"9"},"specialWorkspace":{"name":""}}]"#;
+        let client = |id: &str, ws: &str, at: &str, float: bool, extra: &str| {
+            format!(
+                r#"{{"address":"0x{id}","at":{at},"size":[100,100],"workspace":{{"name":"{ws}"}},
+                "class":"a","title":"t","pid":1,"floating":{float},"stableId":"{id}"{extra}}}"#
+            )
+        };
+        let clients = format!(
+            "[{},{},{},{},{}]",
+            client("f1", "9", "[60,0]", true, ""),
+            client("a1", "9", "[0,20]", false, ""),
+            client("b1", "1", "[0,20]", false, ""),
+            client("c1", "9", "[0,20]", false, r#","hidden":true"#),
+            client("zz", "9", "[0,20]", false, ""),
+        );
+        let plan = plan_uncover(layers, clients.as_bytes(), monitors, None).unwrap();
+        // Tiled first, then the floating window on top of it; hidden, off-screen and
+        // unaddressable windows are skipped. The gap above the tiled window stays as it is.
+        assert_eq!(plan.len(), 2, "{plan:?}");
+        assert_eq!(plan[0].stable_id, "a1");
+        assert_eq!(plan[0].areas, vec![Rect::new(40, 20, 40, 10)]);
+        assert_eq!(plan[1].stable_id, "f1");
+        assert_eq!(plan[1].areas, vec![Rect::new(60, 10, 20, 20)]);
+        // A capture elsewhere needs nothing.
+        let away = Some(Rect::new(0, 60, 50, 20));
+        assert!(
+            plan_uncover(layers, clients.as_bytes(), monitors, away)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Half-scale screenshot of 20,0 100x50; the window's picture has twice its logical size.
+        let mut shot = RgbImage::from_pixel(50, 25, image::Rgb([9, 9, 9]));
+        let mut picture = RgbImage::from_pixel(200, 200, image::Rgb([1, 1, 1]));
+        for y in 0..200 {
+            for x in 100..200 {
+                picture.put_pixel(x, y, image::Rgb([2, 2, 2]));
+            }
+        }
+        paint_window(&mut shot, Rect::new(20, 0, 100, 50), &picture, &plan[0]);
+        assert_eq!(shot.get_pixel(10, 9).0, [9, 9, 9]);
+        assert_eq!(shot.get_pixel(9, 12).0, [9, 9, 9]);
+        assert_eq!(shot.get_pixel(10, 10).0, [1, 1, 1]);
+        assert_eq!(shot.get_pixel(14, 14).0, [1, 1, 1]);
+        assert_eq!(shot.get_pixel(15, 14).0, [2, 2, 2]);
+        assert_eq!(shot.get_pixel(29, 14).0, [2, 2, 2]);
+        assert_eq!(shot.get_pixel(30, 14).0, [9, 9, 9]);
+        assert_eq!(shot.get_pixel(20, 15).0, [9, 9, 9]);
+    }
+
     #[test]
     fn parses_visible_workspaces_from_monitors() {
         let json = br#"[

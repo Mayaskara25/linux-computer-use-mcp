@@ -90,3 +90,14 @@ Pass `--image-out /tmp/shot.jpg` to `call` to save returned screenshots to a fil
 - **Chromium / Chrome:** AT-SPI2 tree with `--force-renderer-accessibility`
 - **ONLYOFFICE Desktop Editors:** vision fallback for canvas; AT-SPI2 tree for native GTK dialogs
 - **Logisim-evolution:** vision fallback
+
+## Where the status badge goes
+
+The badge chooses its own place when it first appears and keeps it while the screen's layout stays the same. On
+Hyprland it reads the bars, panels and window gap: with a gap (`gaps_out`) of 18 px or more it sits inside the gap
+and covers nothing; with less, it sits at the edge, lets clicks through and fades under the pointer. If another
+panel or a notification shows up in its place, it moves once and stays there. On other desktops it is at the top
+middle.
+
+`linux-desktop-mcp badge top-left` fixes the place (`top`, `bottom`, `top-left`, `top-right`, `bottom-left`,
+`bottom-right`); `linux-desktop-mcp badge auto` lets it choose again; without a value it prints the setting.

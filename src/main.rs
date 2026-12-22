@@ -199,6 +199,13 @@ enum Commands {
     /// Normally auto-started by `serve`; single instance, exits when no server is running.
     Overlay,
 
+    /// Show or set where the on-screen status badge goes. By default it picks a free spot itself and
+    /// stays there; `auto` returns to that and forgets what it learned.
+    Badge {
+        /// auto, top, bottom, top-left, top-right, bottom-left or bottom-right
+        spot: Option<String>,
+    },
+
     /// Print whether an agent is idle / observing / controlling the screen (or STOPPED)
     Status {
         /// Emit one waybar custom-module JSON line instead of text
@@ -571,6 +578,31 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Overlay => {
             // Blocking Wayland loop; nothing else runs on this thread.
             linux_desktop_mcp::overlay::run()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Badge { spot } => {
+            use clap::ValueEnum;
+            use linux_desktop_mcp::overlay::placement::{Memory, Spot};
+            let path = Memory::path();
+            let mut memory = Memory::load(&path);
+            if let Some(spot) = spot {
+                memory = Memory::default();
+                if spot != "auto" {
+                    memory.fixed = Some(Spot::from_str(&spot, true).map_err(|_| {
+                        anyhow::anyhow!(
+                            "Unknown spot `{spot}` (auto, top, bottom, top-left, top-right, bottom-left, bottom-right)"
+                        )
+                    })?);
+                }
+                memory.save(&path)?;
+            }
+            out_line(&match memory.fixed.and_then(|s| s.to_possible_value()) {
+                Some(v) => format!(
+                    "badge: {} (used from the next time it appears)",
+                    v.get_name()
+                ),
+                None => "badge: auto (a free spot, kept while the layout stays the same)".into(),
+            });
             Ok(ExitCode::SUCCESS)
         }
         Commands::Status { waybar, follow } => {

@@ -3,6 +3,7 @@
 //! Used by WP1's badges and interactive Allow/Deny screen-request prompt, and structured as
 //! the shared rendering engine for WP5's companion canvas (`overlay_*` tools).
 
+use super::placement::SLIM_HEIGHT;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cosmic_text::{
@@ -431,14 +432,15 @@ impl CanvasRenderer {
         }
     }
 
-    /// Measure a status badge pill for `text` in logical pixels.
-    pub fn measure_badge(&mut self, text: &str) -> (u32, u32) {
-        let (tw, _) = self.measure_text(text, None, 13.0, 18.0, true);
+    /// Measure a status badge pill for `text` in logical pixels (`slim`: fits in a window gap).
+    pub fn measure_badge(&mut self, text: &str, slim: bool) -> (u32, u32) {
+        let font = if slim { 11.5 } else { 13.0 };
+        let (tw, _) = self.measure_text(text, None, font, 18.0, true);
         let pad_x = 14.0;
         let dot = 8.0;
         let gap = 8.0;
         let w = (pad_x * 2.0 + dot + gap + tw).ceil() as u32;
-        let h = 30;
+        let h = if slim { SLIM_HEIGHT } else { 30 };
         (w.max(80), h)
     }
 
@@ -457,6 +459,8 @@ impl CanvasRenderer {
             return;
         };
         let s = scale.max(1) as f32;
+        let slim = height <= SLIM_HEIGHT * scale.max(1);
+        let (font, text_y) = if slim { (11.5, 0.0) } else { (13.0, 6.0) };
         let (wf, hf) = (width as f32, height as f32);
         Self::fill_rounded_rect(
             &mut pixmap,
@@ -483,7 +487,7 @@ impl CanvasRenderer {
             &mut pixmap,
             (14.0 + 4.0) * s,
             hf * 0.5,
-            4.0 * s,
+            if slim { 3.0 } else { 4.0 } * s,
             Color::from_rgba8(255, 255, 255, 255),
         );
         // Label text.
@@ -491,9 +495,9 @@ impl CanvasRenderer {
             &mut pixmap,
             text,
             14.0 + 8.0 + 8.0,
-            6.0,
+            text_y,
             None,
-            13.0,
+            font,
             18.0,
             true,
             [255, 255, 255, 255],
@@ -2178,7 +2182,7 @@ mod tests {
         let center_idx = (((layout.height / 2) * layout.width + (layout.width / 2)) * 4) as usize;
         assert!(buf[center_idx + 3] > 200);
 
-        let (bw, bh) = r.measure_badge("Agent using your screen: 3 s");
+        let (bw, bh) = r.measure_badge("Agent using your screen: 3 s", false);
         let mut bbuf = vec![0u8; (bw * bh * 4) as usize];
         r.render_badge(
             &mut bbuf,

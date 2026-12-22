@@ -19,7 +19,7 @@ Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. Without `
 
 | State | Visual Indicator | When |
 | :--- | :--- | :--- |
-| `background` | Teal corner badge (*"AGENT WORKING IN BACKGROUND"*) | Background AT-SPI2 actions or hidden-workspace work — your mouse/keyboard are untouched |
+| `background` | Teal badge (*"AGENT WORKING IN BACKGROUND"*) | Background AT-SPI2 actions or hidden-workspace work — your mouse/keyboard are untouched |
 | `observing` | Blue `#3B82F6` border | Snapshots, text reads, or screenshots of a visible window |
 | `controlling` | Orange `#F97316` border | Active `/dev/uinput` keyboard/mouse input or focus |
 | `asking` | Pulsing amber `#F59E0B` border + **Allow / Deny** card | `desktop_request_screen` waiting for your approval |
@@ -29,7 +29,7 @@ Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. Without `
 | `stopped` | Red `#EF4444` border | Panic-stop is active (even while idle) |
 | `idle` | None | No task, or no call for 5 minutes, or the agent's client disconnected |
 
-The badge text comes from the agent (`desktop_status { "note": "…" }`, one line, 80 characters), else from its last action ("Clicking", "Typing"); typed text and element names never appear. On KWin 6.6+ the border and badges are left out of screenshots and recordings.
+The badge text comes from the agent (`desktop_status { "note": "…" }`, one line, 80 characters), else from its last action ("Clicking", "Typing"); typed text and element names never appear. On KWin 6.6+ the border and badges are left out of screenshots and recordings. On Hyprland the agent's own screenshots show the window underneath instead of the badge (`grim` 1.5+).
 
 ## Waybar Status Module
 

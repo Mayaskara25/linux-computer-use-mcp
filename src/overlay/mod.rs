@@ -8,6 +8,7 @@
 //! panic stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
 //! unavailable (GNOME, X11).
 
+pub mod placement;
 pub mod protocol;
 pub mod render;
 
@@ -385,6 +386,8 @@ const BADGE_PAD_X: u32 = 12;
 const BADGE_PAD_Y: u32 = 7;
 const BADGE_DOT: u32 = 8;
 const BADGE_MARGIN: i32 = 12;
+/// How often a visible badge checks whether something else appeared in its spot.
+const PLACE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const PROMPT_TOP_MARGIN: i32 = 52;
 
 /// 5x7 glyphs (one byte per row, low 5 bits, MSB = leftmost) for the badge text.
@@ -1682,17 +1685,33 @@ fn hypr_ipc_socket() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
-/// Read the global cursor position from Hyprland (`cursorpos` answers `"x, y"`).
-fn hypr_cursor_pos(socket: &Path) -> Option<(i32, i32)> {
+/// One request to Hyprland's IPC socket.
+fn hypr_query(socket: &Path, command: &str) -> Option<String> {
     let mut s = StdUnixStream::connect(socket).ok()?;
     let t = Some(Duration::from_millis(60));
     s.set_read_timeout(t).ok()?;
     s.set_write_timeout(t).ok()?;
-    s.write_all(b"cursorpos").ok()?;
+    s.write_all(command.as_bytes()).ok()?;
     let mut out = String::new();
     s.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Read the global cursor position from Hyprland (`cursorpos` answers `"x, y"`).
+fn hypr_cursor_pos(socket: &Path) -> Option<(i32, i32)> {
+    let out = hypr_query(socket, "cursorpos")?;
     let (x, y) = out.trim().split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Where one screen's badge is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BadgePlace {
+    spot: placement::Spot,
+    /// Fits inside the gap around windows (see [`placement::SLIM_HEIGHT`]).
+    slim: bool,
+    /// Vertical margin for the slim and the normal badge.
+    slim_margin: i32,
 }
 
 /// Which canvas items to put on screen. None while a screen-request prompt card is showing: canvas
@@ -1801,6 +1820,12 @@ struct Overlay {
     canvas_faded: HashSet<CanvasItemKey>,
     last_hover_poll: Instant,
     hypr_socket: Option<PathBuf>,
+    /// Chosen spot per screen while its badge is up.
+    badge_places: HashMap<wl_output::WlOutput, BadgePlace>,
+    badge_layouts: HashMap<wl_output::WlOutput, placement::Layout>,
+    last_place_check: Instant,
+    /// Badges drawn faded because the pointer is over them (Hyprland only).
+    badge_faded: HashSet<wl_output::WlOutput>,
     pending_canvas_events: Vec<(u64, CanvasEvent)>,
 }
 
@@ -1859,6 +1884,10 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         canvas_faded: HashSet::new(),
         last_hover_poll: Instant::now(),
         hypr_socket: hypr_ipc_socket(),
+        badge_places: HashMap::new(),
+        badge_layouts: HashMap::new(),
+        last_place_check: Instant::now(),
+        badge_faded: HashSet::new(),
         pending_canvas_events: Vec::new(),
     };
 
@@ -1918,7 +1947,7 @@ fn run_layer_shell(dir: &Path) -> std::result::Result<(), Fallback> {
         } else {
             FALLBACK_POLL_INTERVAL
         };
-        if !state.canvas_surfaces.is_empty() && state.hypr_socket.is_some() {
+        if state.needs_hover_poll() {
             timeout = timeout.min(HOVER_POLL_INTERVAL);
         }
         if state.active_picker.is_some() {
@@ -2190,6 +2219,7 @@ impl Overlay {
 
     fn tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
         self.update_hover_fade(now);
+        self.check_badge_place(now, qh);
         if self.is_pulsing() {
             let amber = pulse_amber(now.duration_since(self.pulse_origin).as_secs_f32());
             let had_configured = self.has_configured_surface();
@@ -2233,8 +2263,13 @@ impl Overlay {
             return;
         }
         let outputs: Vec<_> = self.output_state.outputs().collect();
+        let borders = self.surfaces.len();
         for out in outputs {
             self.ensure_output_surfaces(&out, qh);
+        }
+        if self.surfaces.len() > borders && !self.badges.is_empty() {
+            // A border drawn later would lie on top of a badge in the window gap.
+            self.recreate_badges(qh);
         }
         self.redraw_all(now);
     }
@@ -2263,6 +2298,8 @@ impl Overlay {
             wl.commit();
         }
         self.badges.clear();
+        self.badge_places.clear();
+        self.badge_faded.clear();
         self.handover_badge_layout = None;
         self.badge_hovered = None;
         self.badge_pressed = None;
@@ -2599,9 +2636,24 @@ impl Overlay {
 
     /// Fade canvas items under the pointer (unless it is on one of their buttons); redraw the
     /// ones whose state changed. Polls the cursor only while canvas items are on screen.
+    /// A normal-size badge covers part of a window, so it fades under the pointer like canvas
+    /// items. The slim one covers nothing, and the handover badge has a button.
+    fn badge_can_fade(&self, output: &wl_output::WlOutput) -> bool {
+        self.handover_badge_layout.is_none()
+            && self.badge_places.get(output).is_some_and(|p| !p.slim)
+    }
+
+    fn needs_hover_poll(&self) -> bool {
+        self.hypr_socket.is_some()
+            && (!self.canvas_surfaces.is_empty()
+                || self.badges.iter().any(|b| self.badge_can_fade(&b.output)))
+    }
+
     fn update_hover_fade(&mut self, now: Instant) {
         if self.canvas_surfaces.is_empty() {
             self.canvas_faded.clear();
+        }
+        if !self.needs_hover_poll() {
             return;
         }
         let Some(sock) = self.hypr_socket.clone() else {
@@ -2614,6 +2666,39 @@ impl Overlay {
         let Some((cx, cy)) = hypr_cursor_pos(&sock) else {
             return;
         };
+        let mut faded_badges = HashSet::new();
+        for b in &self.badges {
+            let Some((w, h)) = b.size else { continue };
+            let Some(info) = self.output_state.info(&b.output) else {
+                continue;
+            };
+            let (Some((ox, oy)), Some(out), Some(place)) = (
+                info.logical_position,
+                info.logical_size,
+                self.badge_places.get(&b.output),
+            ) else {
+                continue;
+            };
+            if !self.badge_can_fade(&b.output) {
+                continue;
+            }
+            let screen = placement::Layout {
+                size: out,
+                ..placement::Layout::default()
+            };
+            let layout = self.badge_layouts.get(&b.output).unwrap_or(&screen);
+            let (x, y, w, h) = layout.badge_rect(place.spot, (w, h), false);
+            let (x, y) = (x + ox, y + oy);
+            if cx >= x && cx < x + w && cy >= y && cy < y + h {
+                faded_badges.insert(b.output.clone());
+            }
+        }
+        if faded_badges != self.badge_faded {
+            self.badge_faded = faded_badges;
+            for i in 0..self.badges.len() {
+                self.draw_badge(i);
+            }
+        }
         let mut faded = HashSet::new();
         for surf in &self.canvas_surfaces {
             let Some((w, h)) = surf.size else { continue };
@@ -2825,13 +2910,18 @@ impl Overlay {
             self.clear_badges();
             return;
         };
-        let (w, h, ho_layout) = if spec.handover_daemon_pid.is_some() {
-            let layout = self.renderer.layout_handover_badge(&spec.text);
-            (layout.width, layout.height, Some(layout))
-        } else {
-            let (w, h) = self.renderer.measure_badge(&spec.text);
-            (w, h, None)
+        let ho_layout = spec
+            .handover_daemon_pid
+            .is_some()
+            .then(|| self.renderer.layout_handover_badge(&spec.text));
+        let (normal, slim) = match &ho_layout {
+            Some(l) => ((l.width, l.height), (l.width, l.height)),
+            None => (
+                self.renderer.measure_badge(&spec.text, false),
+                self.renderer.measure_badge(&spec.text, true),
+            ),
         };
+        let handover = ho_layout.is_some();
         let changed =
             self.badge_spec.as_ref() != Some(&spec) || self.handover_badge_layout != ho_layout;
         self.badge_spec = Some(spec);
@@ -2842,6 +2932,16 @@ impl Overlay {
             if self.closed_outputs.contains(&output) {
                 continue;
             }
+            let place = match self.badge_places.get(&output) {
+                Some(p) => *p,
+                None => self.place_badge(&output, normal),
+            };
+            let (w, h) = if place.slim { slim } else { normal };
+            let margin = if place.slim && !handover {
+                place.slim_margin
+            } else {
+                placement::default_margin()
+            };
             let Ok(region) = Region::new(&self.compositor) else {
                 return;
             };
@@ -2861,6 +2961,10 @@ impl Overlay {
                         .set_input_region(Some(region.wl_region()));
                     let prev_size = self.badges[idx].size;
                     if prev_size != Some((w, h)) {
+                        let side = placement::default_margin();
+                        self.badges[idx]
+                            .layer
+                            .set_margin(margin, side, margin, side);
                         self.badges[idx].layer.set_size(w, h);
                         self.badges[idx].layer.commit();
                     } else {
@@ -2881,10 +2985,22 @@ impl Overlay {
                 Some("linux-desktop-mcp-badge"),
                 Some(&output),
             );
-            layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+            let mut anchor = if place.spot.is_top() {
+                Anchor::TOP
+            } else {
+                Anchor::BOTTOM
+            };
+            if place.spot.is_left() {
+                anchor |= Anchor::LEFT;
+            } else if place.spot.is_right() {
+                anchor |= Anchor::RIGHT;
+            }
+            layer.set_anchor(anchor);
             layer.set_size(w, h);
-            layer.set_margin(BADGE_MARGIN, BADGE_MARGIN, 0, 0);
-            layer.set_exclusive_zone(-1);
+            let side = placement::default_margin();
+            layer.set_margin(margin, side, margin, side);
+            // 0: next to bars that reserve space, not on top of them.
+            layer.set_exclusive_zone(0);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
             layer.set_input_region(Some(region.wl_region()));
             layer.commit();
@@ -2897,6 +3013,80 @@ impl Overlay {
                 drawn: None,
             });
         }
+    }
+
+    /// The screen's layout from Hyprland (`None` on other compositors).
+    fn hypr_layout(&self, output: &str) -> Option<placement::Layout> {
+        let sock = self.hypr_socket.as_deref()?;
+        placement::Layout::from_hyprland(
+            output,
+            &hypr_query(sock, "j/monitors")?,
+            &hypr_query(sock, "j/layers")?,
+            &hypr_query(sock, "j/getoption general:gaps_out")?,
+        )
+    }
+
+    /// Choose the badge's spot on `output` and remember it (see [`placement`]).
+    fn place_badge(&mut self, output: &wl_output::WlOutput, size: (u32, u32)) -> BadgePlace {
+        let path = placement::Memory::path();
+        let mut memory = placement::Memory::load(&path);
+        let name = self.output_state.info(output).and_then(|i| i.name);
+        let layout = name.as_deref().and_then(|n| self.hypr_layout(n));
+        let place = match (&name, &layout) {
+            (Some(name), Some(layout)) => {
+                let (spot, learned) = memory.choose(name, layout, size);
+                if learned && let Err(err) = memory.save(&path) {
+                    eprintln!("linux-desktop-mcp overlay: badge spot not saved ({err:#})");
+                }
+                BadgePlace {
+                    spot,
+                    slim: layout.fits_gap(spot),
+                    slim_margin: layout.margin(spot, true),
+                }
+            }
+            _ => BadgePlace {
+                spot: memory.fixed.unwrap_or(placement::Spot::ORDER[0]),
+                slim: false,
+                slim_margin: 0,
+            },
+        };
+        self.badge_places.insert(output.clone(), place);
+        if let Some(layout) = layout {
+            self.badge_layouts.insert(output.clone(), layout);
+        }
+        place
+    }
+
+    /// Move the badge if a notification or panel showed up in its spot (then it stays moved).
+    fn check_badge_place(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        if self.badges.is_empty()
+            || self.hypr_socket.is_none()
+            || now.duration_since(self.last_place_check) < PLACE_CHECK_INTERVAL
+        {
+            return;
+        }
+        self.last_place_check = now;
+        let current: Vec<_> = self
+            .badges
+            .iter()
+            .filter_map(|b| Some((b.output.clone(), b.size?)))
+            .collect();
+        let mut moved = false;
+        for (output, size) in current {
+            let old = self.badge_places.get(&output).copied();
+            moved |= old != Some(self.place_badge(&output, size));
+        }
+        if moved {
+            self.recreate_badges(qh);
+        }
+    }
+
+    fn recreate_badges(&mut self, qh: &QueueHandle<Self>) {
+        let places = std::mem::take(&mut self.badge_places);
+        let spec = self.badge_spec.take();
+        self.clear_badges();
+        self.badge_places = places;
+        self.update_badge(spec, qh);
     }
 
     fn draw_badge(&mut self, idx: usize) {
@@ -2933,6 +3123,9 @@ impl Overlay {
         } else {
             self.renderer
                 .render_badge(canvas, bw, bh, scale, spec.rgb, &spec.text);
+            if self.badge_faded.contains(&self.badges[idx].output) {
+                fade_premultiplied(canvas, HOVER_FADE);
+            }
         }
         let b = &mut self.badges[idx];
         let wl = b.layer.wl_surface();
