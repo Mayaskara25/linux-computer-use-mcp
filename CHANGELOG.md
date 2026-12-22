@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A snapshot `filter` with a `name` also searches what is scrolled out of view, the full text of cut-off names, and field
+  values. Matches print up to 200 characters.
+- The observation after an action no longer keeps the `filter` of the last snapshot, which could hide what the action
+  changed.
+- `interactive_only` snapshots say how many texts they leave out, and later ones name the texts that are new, such as a
+  confirmation message.
+- After pressing something that is scrolled out of view, the observation names the texts that changed out there.
+
+### Fixed
+- **Qt5 dropdowns**: pressing an option that the app accepts but doesn't commit was reported as a success. It is now an
+  error that says what the dropdown still shows.
+- A `filter` that matches nothing said that the window has no elements and advised a screenshot.
+- `near` failed when the text it names was itself one of the matches.
+- Pressing a table row that has no action names the button inside it.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

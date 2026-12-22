@@ -28,8 +28,8 @@ use tokio::task::JoinSet;
 
 use self::targets::Condition;
 use crate::a11y::element_map::{
-    DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, is_visual_role,
-    render_snapshot,
+    DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, UiElement, ViewOpts, is_text_role,
+    is_visual_role, render_snapshot, role_abbrev,
 };
 use crate::a11y::events as a11y_events;
 use crate::a11y::{
@@ -636,6 +636,25 @@ fn parse_pointer(args: &Value) -> Result<InputMode> {
 }
 
 /// An off-screen page element has no on-screen point to click.
+/// `(label: "a"; "b")`, or nothing without texts.
+fn new_texts_note<'a>(label: &str, texts: impl Iterator<Item = &'a String>) -> String {
+    const MAX: usize = 6;
+    let all: Vec<&String> = texts.collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = all
+        .iter()
+        .take(MAX)
+        .map(|t| format!("{:?}", t.chars().take(200).collect::<String>()))
+        .collect();
+    let more = match all.len().saturating_sub(MAX) {
+        0 => String::new(),
+        n => format!("; and {n} more"),
+    };
+    format!("({label}: {}{more})\n", shown.join("; "))
+}
+
 fn offscreen_no_click(name: &str) -> String {
     format!(
         "`{name}` is outside the visible part of the page, so it has no point to click, and its accessibility action did not work. No input was sent. Scroll it into view (desktop_scroll on the page, on a visible workspace), snapshot, and retry"
@@ -1046,6 +1065,9 @@ fn normalized_view_opts(opts: &ViewOpts) -> ViewOpts {
     norm
 }
 
+/// Element names by `(bus, path)`.
+type NamesByNode = HashMap<(String, String), String>;
+
 /// What the previous snapshot printed, used for diff snapshots.
 struct PrevView {
     window_key: String,
@@ -1377,6 +1399,8 @@ pub(super) struct FakeAtspiNode {
     pub text: String,
     /// Optional checked state for radio buttons / check boxes in tests.
     pub checked: Option<bool>,
+    /// Current accessible name, where a test reads it again after an action.
+    pub name: Option<String>,
 }
 
 #[cfg(test)]
@@ -1669,6 +1693,21 @@ impl SharedDaemon {
         }
         let a11y = self.ensure_a11y().await.ok()?;
         a11y.element_brief(bus, path).await.map(|b| b.checked)
+    }
+
+    /// The current name of an AT-SPI element, `None` when it can't be read.
+    async fn element_name(&self, bus: &str, path: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(fake) = self
+            .fake_atspi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return fake.nodes.get(path).and_then(|n| n.name.clone());
+        }
+        let a11y = self.ensure_a11y().await.ok()?;
+        a11y.element_brief(bus, path).await.map(|b| b.name)
     }
 
     /// Remove this process's activity state file and approval socket (clean shutdown).
@@ -2079,6 +2118,10 @@ pub struct ClientSession {
     window_class: Option<String>,
     prev_view: Option<PrevView>,
     pub(super) last_window_arg: Option<String>,
+    /// Texts an `interactive_only` view left out, to name the new ones next time.
+    hidden_text: Option<HashSet<String>>,
+    /// Window and element names before a press outside the visible area.
+    offscreen_before: Option<(String, NamesByNode)>,
     pub(super) last_shot: Option<ShotTransform>,
     /// Sampled 64-bit hash of the previous raw screenshot for `(window_key, hash)`, used to
     /// report `visual=changed|unchanged` on zero-AT-SPI2 windows (Swing/games/canvases).
@@ -2164,6 +2207,8 @@ impl ClientSession {
             window_class: None,
             prev_view: None,
             last_window_arg: None,
+            hidden_text: None,
+            offscreen_before: None,
             last_shot: None,
             last_frame_hash: None,
             recent_paste_settled: false,
@@ -2203,6 +2248,8 @@ impl ClientSession {
             window_class: Some(seed.window_class.clone()),
             prev_view: None,
             last_window_arg: Some(seed.window_id.clone()),
+            hidden_text: None,
+            offscreen_before: None,
             last_shot: seed.last_shot,
             last_frame_hash: None,
             recent_paste_settled: false,
@@ -4018,16 +4065,7 @@ impl ClientSession {
             if prev.view_opts.max_tokens != DEFAULT_MAX_TOKENS {
                 args["max_tokens"] = json!(prev.view_opts.max_tokens);
             }
-            if prev.view_opts.filter_role.is_some() || prev.view_opts.filter_name.is_some() {
-                let mut f = serde_json::Map::new();
-                if let Some(r) = &prev.view_opts.filter_role {
-                    f.insert("role".into(), json!(r));
-                }
-                if let Some(n) = &prev.view_opts.filter_name {
-                    f.insert("name".into(), json!(n));
-                }
-                args["filter"] = Value::Object(f);
-            }
+            // Not the filter: it was for finding something, and would hide what the action changed.
         }
         let win_arg = self
             .last_window_arg
@@ -4051,12 +4089,20 @@ impl ClientSession {
             }
             Err(err) => return Err(err),
         };
-        Ok(content
+        let mut text = content
             .first()
             .and_then(|c| c.get("text"))
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_string())
+            .to_string();
+        let changes = self.offscreen_changes().await;
+        if !changes.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&changes);
+        }
+        Ok(text)
     }
 
     async fn tool_batch(&mut self, args: &Value, input: &mut InputState) -> Result<Vec<Value>> {
@@ -4380,6 +4426,51 @@ impl ClientSession {
             }
         }
         false
+    }
+
+    /// After a background press on a dropdown's option: the other option the dropdown still shows,
+    /// if the press did not commit (Qt5 reports success and only highlights the item). `None` when
+    /// it took, or when the dropdown isn't named after its choice, so nothing can be told.
+    async fn option_not_taken(&self, item: &UiElement) -> Option<String> {
+        if item.role != "list item" {
+            return None;
+        }
+        let all = self.elements.elements();
+        let combo_of = |e: &UiElement| {
+            let mut at = e.parent;
+            for _ in 0..4 {
+                let i = at?;
+                let up = all.get(i)?;
+                if up.role == "combo box" {
+                    return Some(i);
+                }
+                at = up.parent;
+            }
+            None
+        };
+        let combo = combo_of(item)?;
+        let shown = all[combo].match_name().trim().to_string();
+        let wanted = item.match_name().trim();
+        let names_another_option = shown != wanted
+            && all.iter().any(|e| {
+                e.role == "list item"
+                    && e.match_name().trim() == shown
+                    && combo_of(e) == Some(combo)
+            });
+        if shown.is_empty() || !names_another_option {
+            return None;
+        }
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = self
+                .daemon
+                .element_name(&all[combo].bus, &all[combo].path)
+                .await?;
+            if now.trim() != shown {
+                return None;
+            }
+        }
+        Some(shown)
     }
 
     /// Whether `desktop_type`'s target is a browser address bar (Firefox: combo box "Search with
@@ -6052,6 +6143,13 @@ impl ClientSession {
             self.show_for_picture(w).await;
         }
 
+        // Looking for a text: search what is scrolled out of view as well, as name targets do.
+        let deep = opts.filter_name.is_some();
+        let max_elements = if deep {
+            max_elements.max(targets::WALK_MAX_ELEMENTS)
+        } else {
+            max_elements
+        };
         let t0 = Instant::now();
         #[cfg(test)]
         let fake_walk = self.daemon.pop_fake_walk();
@@ -6096,7 +6194,7 @@ impl ClientSession {
                         &windows,
                         max_elements,
                         DEFAULT_MAX_DEPTH,
-                        false,
+                        deep,
                         learned_page_wait,
                     ),
                     self.daemon.backend.capture_screen(capture_region),
@@ -6110,7 +6208,7 @@ impl ClientSession {
                             &windows,
                             max_elements,
                             DEFAULT_MAX_DEPTH,
-                            false,
+                            deep,
                             learned_page_wait,
                         )
                         .await,
@@ -6129,7 +6227,7 @@ impl ClientSession {
                         &windows,
                         max_elements,
                         DEFAULT_MAX_DEPTH,
-                        false,
+                        deep,
                         learned_page_wait,
                     )
                     .await?
@@ -6229,7 +6327,9 @@ impl ClientSession {
             let som_boxes: Vec<(String, Rect)> = if annotate_som {
                 view.element_ids()
                     .into_iter()
-                    .filter_map(|id| self.elements.get(id).map(|el| (el.id.clone(), el.rect)))
+                    .filter_map(|id| self.elements.get(id))
+                    .filter(|el| !el.offscreen)
+                    .map(|el| (el.id.clone(), el.rect))
                     .collect()
             } else {
                 Vec::new()
@@ -6293,6 +6393,7 @@ impl ClientSession {
 
         let omitted = view.omitted;
         let lines = view.lines;
+        let nothing_listed = lines.is_empty();
         let scope_key = view.scope_note.clone().unwrap_or_default();
         let (baseline, scope_changed) =
             diff_baseline(self.prev_view.as_ref(), &key, &opts, &scope_key);
@@ -6345,7 +6446,8 @@ impl ClientSession {
         ) {
             let _ = writeln!(body, "({hint})");
         }
-        if snap.offscreen_page_nodes > 0 {
+        // A name filter has searched those too.
+        if snap.offscreen_page_nodes > 0 && !deep {
             let _ = writeln!(
                 body,
                 "({} more elements are outside the visible area (scrolled out): a `target` name reaches them, with `near` naming text on the same row; they are pressed in the background, without scrolling, and desktop_get_text with a `target` reads them)",
@@ -6384,7 +6486,20 @@ impl ClientSession {
         } else if scope_changed && mode != SnapMode::Full {
             body.push_str("(scope changed: full view)\n");
         }
-        body.push_str(&list);
+        if opts.interactive_only {
+            body.push_str(&self.hidden_text_note(window_changed || ids_reset));
+        } else {
+            self.hidden_text = None;
+        }
+        if (deep || opts.filter_role.is_some()) && nothing_listed {
+            let _ = writeln!(
+                body,
+                "(nothing in this window matches the filter; {} elements were searched. Snapshot without `filter` to see what is there)",
+                self.elements.len()
+            );
+        } else {
+            body.push_str(&list);
+        }
         if omitted > 0 {
             let _ = writeln!(
                 body,
@@ -6398,6 +6513,106 @@ impl ClientSession {
         }
 
         Ok(content)
+    }
+
+    /// A row that can't be pressed itself usually holds the button that can.
+    fn pressable_inside(&self, id: &str, row: &str) -> String {
+        let inside = self.elements.view(&ViewOpts {
+            root: Some(id.to_string()),
+            interactive_only: true,
+            ..ViewOpts::default()
+        });
+        let first = inside
+            .ok()
+            .and_then(|v| v.element_ids().first().map(|s| s.to_string()))
+            .and_then(|i| self.elements.get(&i));
+        match first {
+            Some(e) if !e.name.is_empty() => format!(
+                ". It contains {} {:?}: press that instead, with target {}",
+                role_abbrev(&e.role),
+                e.name,
+                json!({ "name": e.name, "near": row })
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// `interactive_only` views leave text out: say so once, then name the text that is new since the
+    /// last such view (the answer to a pressed button is usually a text).
+    fn hidden_text_note(&mut self, fresh: bool) -> String {
+        let texts: Vec<String> = self
+            .elements
+            .elements()
+            .iter()
+            .filter(|e| is_text_role(&e.role) && !e.match_name().trim().is_empty())
+            .map(|e| e.match_name().trim().to_string())
+            .collect();
+        let known = self.hidden_text.take().filter(|_| !fresh);
+        let note = match &known {
+            None if texts.is_empty() => String::new(),
+            None => format!(
+                "({} text elements left out by interactive_only; new ones will be named here)\n",
+                texts.len()
+            ),
+            Some(known) => new_texts_note("new text", texts.iter().filter(|t| !known.contains(*t))),
+        };
+        self.hidden_text = Some(texts.into_iter().collect());
+        note
+    }
+
+    /// After pressing something that is scrolled out of view: what changed out there, which the
+    /// snapshot of the visible part cannot show.
+    async fn offscreen_changes(&mut self) -> String {
+        let Some((window, before)) = self.offscreen_before.take() else {
+            return String::new();
+        };
+        #[cfg(test)]
+        let faked = self.daemon.pop_fake_walk();
+        #[cfg(not(test))]
+        let faked: Option<ElementMap> = None;
+        let after = match faked {
+            Some(m) => m,
+            None => {
+                let Ok(windows) = self.daemon.backend.list_windows().await else {
+                    return String::new();
+                };
+                let Some(w) = windows.iter().find(|w| w.id == window) else {
+                    return String::new();
+                };
+                let Ok(a11y) = self.daemon.ensure_a11y().await else {
+                    return String::new();
+                };
+                match a11y
+                    .snapshot_window_opts(
+                        Some(w),
+                        &windows,
+                        targets::WALK_MAX_ELEMENTS,
+                        DEFAULT_MAX_DEPTH,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(s) => s.elements,
+                    Err(_) => return String::new(),
+                }
+            }
+        };
+        new_texts_note(
+            "changed outside the visible area",
+            after
+                .elements()
+                .iter()
+                .filter(|e| e.offscreen && !e.match_name().trim().is_empty())
+                .filter(|e| {
+                    before
+                        .get(&(e.bus.clone(), e.path.clone()))
+                        .map(String::as_str)
+                        != Some(e.match_name())
+                })
+                .map(|e| e.match_name().trim().to_string())
+                .collect::<Vec<_>>()
+                .iter(),
+        )
     }
 
     /// Bring `win` to the front of the virtual screen before a picture is taken of it: windows are
@@ -6864,6 +7079,19 @@ impl ClientSession {
         if let (true, Some(id)) = (mode != InputMode::Real, el_id) {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
+            if let (true, Some(w)) = (el.offscreen, self.window_key.clone()) {
+                self.offscreen_before = Some((
+                    w,
+                    self.elements
+                        .elements()
+                        .iter()
+                        .map(|e| {
+                            let id = (e.bus.clone(), e.path.clone());
+                            (id, e.match_name().to_string())
+                        })
+                        .collect(),
+                ));
+            }
             let tag = if mode == InputMode::Background {
                 "pointer:false"
             } else {
@@ -6913,6 +7141,15 @@ impl ClientSession {
                                     .profiles
                                     .record_relative_action(k, RelativeActionHint::Child);
                             }
+                        }
+                        // No click instead: the items of a closed list have no real position.
+                        if explicit_action.is_none()
+                            && let Some(shown) = self.option_not_taken(&el).await
+                        {
+                            bail!(
+                                "`{}` was not chosen: the app accepted the background `{act}`, but the dropdown still shows `{shown}` (Qt5 dropdowns commit only on a real click or Enter). It needs real input: open the dropdown and click the option with pointer:true, or on a hidden workspace ask with desktop_request_screen (those two presses as `steps`, or mode \"handover\" with reason and estimate_s)",
+                                el.name
+                            );
                         }
                         let took = match was_checked {
                             Some(false) => self.radio_became_checked(&el.bus, &el.path).await,
@@ -6976,7 +7213,11 @@ impl ClientSession {
                 bail!("{refusal}");
             }
             if el.offscreen {
-                bail!("{} ({refusal})", offscreen_no_click(&el.name));
+                bail!(
+                    "{} ({refusal}){}",
+                    offscreen_no_click(&el.name),
+                    self.pressable_inside(id, &el.name)
+                );
             }
             let focused = self.focus_for_real_input(Some(&refusal), input).await?;
             auto = Some(auto_note(&refusal, &focused));
@@ -9666,6 +9907,164 @@ mod tests {
             McpServer::with_state_dir(Box::new(DummyBackend), false, temp_state_dir("targets"));
         srv.daemon.set_fake_walks(maps);
         srv
+    }
+
+    fn block_text(v: &[Value]) -> String {
+        v[0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn name_filter_reads_past_the_cut_and_outside_the_visible_area() {
+        let mut long = mk(
+            "status bar",
+            "Account created for Priya Raman. Confir…",
+            "/msg",
+        );
+        long.full_name = Some("Account created for Priya Raman. Confirmation code: K7Q-410".into());
+        let mut far = mk("label", "Zip code", "/far");
+        far.offscreen = true;
+        let map = || ElementMap::from_elements(vec![long.clone(), far.clone()]);
+        let mut srv = fake_server(vec![map(), map()]);
+        let out = block_text(
+            &srv.session
+                .tool_snapshot(
+                    &json!({"window_id": "all", "filter": {"name": "code"}}),
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(out.contains("Confirmation code: K7Q-410"), "{out}");
+        assert!(out.contains("\"Zip code\" (scrolled out)"), "{out}");
+        // Nothing found is about the filter, not a reason to switch to screenshots.
+        let out = block_text(
+            &srv.session
+                .tool_snapshot(
+                    &json!({"window_id": "all", "filter": {"name": "xyz"}}),
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            out.contains("nothing in this window matches the filter; 2 elements"),
+            "{out}"
+        );
+        assert!(!out.contains("vision fallback"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn interactive_only_views_name_new_text() {
+        let btn = mk("push button", "Create account", "/b");
+        let head = mk("heading", "Sign up", "/h");
+        let msg = mk("status bar", "Code: K7Q-410", "/m");
+        let before = ElementMap::from_elements(vec![head.clone(), btn.clone()]);
+        let after = ElementMap::from_elements(vec![head, btn, msg]);
+        let mut srv = fake_server(vec![before, after]);
+        let args = json!({"window_id": "0x1", "interactive_only": true});
+        let out = block_text(&srv.session.tool_snapshot(&args, None).await.unwrap());
+        assert!(
+            out.contains("1 text elements left out by interactive_only"),
+            "{out}"
+        );
+        let out = srv.session.observe("diff", 0, false).await.unwrap();
+        assert!(out.contains("(new text: \"Code: K7Q-410\")"), "{out}");
+        assert!(!out.contains("Sign up"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn changes_outside_the_visible_area_are_reported_after_a_press_there() {
+        let off = |role: &str, name: &str, path: &str| {
+            let mut e = mk(role, name, path);
+            e.offscreen = true;
+            e
+        };
+        let top = mk("label", "Your orders", "/top");
+        let row = off("label", "Order #4821", "/r");
+        let status = off("label", "Shipped via UPS", "/s");
+        let mut srv = fake_server(vec![
+            ElementMap::from_elements(vec![top.clone()]),
+            ElementMap::from_elements(vec![top.clone(), row.clone(), status]),
+        ]);
+        srv.session.offscreen_before = Some((
+            "w".into(),
+            [&top, &row]
+                .map(|e| ((e.bus.clone(), e.path.clone()), e.name.clone()))
+                .into(),
+        ));
+        let out = srv.session.observe("diff", 0, false).await.unwrap();
+        assert!(
+            out.contains("(changed outside the visible area: \"Shipped via UPS\")"),
+            "{out}"
+        );
+        assert!(srv.session.offscreen_before.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_dropdown_option_that_did_not_commit_is_not_a_success() {
+        // Qt5: the item's action "succeeds", the dropdown keeps its choice.
+        for (after, ok) in [("Choose…", false), ("Pro", true)] {
+            let mut els = vec![
+                mk("combo box", "Choose…", "/c"),
+                mk("list item", "Choose…", "/c/0"),
+                mk("list item", "Pro", "/c/1"),
+            ];
+            for (i, e) in els.iter_mut().enumerate() {
+                e.id = format!("e{}", i + 1);
+                e.bus = ":1.5".into();
+                e.parent = (i > 0).then_some(0);
+            }
+            let mut srv = fake_server(vec![]);
+            srv.session.elements = ElementMap::from_elements(els);
+            srv.session.window_key = Some("0x1".into());
+            let mut fake = FakeAtspi::default();
+            fake.nodes.insert(
+                "/c".into(),
+                FakeAtspiNode {
+                    name: Some(after.into()),
+                    ..Default::default()
+                },
+            );
+            fake.nodes.insert(
+                "/c/1".into(),
+                FakeAtspiNode {
+                    actions: vec!["Toggle".into()],
+                    action_succeeds: true,
+                    ..Default::default()
+                },
+            );
+            srv.daemon.set_fake_atspi(fake);
+            let mut input = InputState::default();
+            let res = srv
+                .session
+                .tool_press(&json!({"element_id": "e3"}), None, &mut input)
+                .await;
+            match res {
+                Ok(v) => assert!(ok, "{}", block_text(&v)),
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    assert!(!ok && e.contains("still shows `Choose…`"), "{e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_pressed_names_its_button() {
+        let mut row = mk("table row", "Order #4821", "/row");
+        let mut btn = mk("push button", "Details", "/row/b");
+        btn.parent = Some(0);
+        row.id = "e1".into();
+        btn.id = "e2".into();
+        let mut srv = fake_server(vec![]);
+        srv.session.elements = ElementMap::from_elements(vec![row, btn]);
+        let id = srv.session.elements.elements()[0].id.clone();
+        let hint = srv.session.pressable_inside(&id, "Order #4821");
+        assert!(
+            hint.contains("It contains btn \"Details\"")
+                && hint.contains("\"near\":\"Order #4821\""),
+            "{hint}"
+        );
     }
 
     #[tokio::test]

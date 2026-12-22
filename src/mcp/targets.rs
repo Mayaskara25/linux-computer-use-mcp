@@ -133,7 +133,17 @@ fn order_by_near<'a>(
         })
         .collect();
     if anchors.is_empty() {
-        return None;
+        // Only the wanted elements themselves mention it (the text next to a label, both `txt`):
+        // measure from those and list them last.
+        let (own, others): (Vec<&UiElement>, Vec<&UiElement>) = hits
+            .iter()
+            .partition(|h| h.match_name().to_lowercase().contains(&want));
+        if own.is_empty() || others.is_empty() {
+            return (!own.is_empty()).then_some(own);
+        }
+        let mut ordered = order_by_near(all, &others, near)?;
+        ordered.extend(own);
+        return Some(ordered);
     }
     let pos = |id: &str| all.iter().position(|e| e.id == id).unwrap_or(usize::MAX);
     let cost = |h: &UiElement| -> u64 {
@@ -897,6 +907,17 @@ mod ambiguity_tests {
         let ordered = order_by_near(&all, &hits, "order #4821").unwrap();
         assert_eq!(ordered[0].id, "e4");
         assert!(order_by_near(&all, &hits, "Order #9999").is_none());
+        // The anchor is itself one of the matches (a text next to a text): it comes last.
+        let texts = vec![
+            at("t1", "label", "Order #4820", 4778),
+            at("t2", "label", "Lost", 4778),
+            at("t3", "label", "Order #4821", 4816),
+            at("t4", "label", "Shipped", 4816),
+        ];
+        let hits: Vec<&UiElement> = texts.iter().collect();
+        let ordered = order_by_near(&texts, &hits, "Order #4821").unwrap();
+        assert_eq!(ordered[0].id, "t4");
+        assert_eq!(ordered.last().unwrap().id, "t3");
         // Unknown geometry (hidden workspace): walk order decides.
         let mut flat = all.clone();
         for e in &mut flat {

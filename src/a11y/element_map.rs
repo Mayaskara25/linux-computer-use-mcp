@@ -330,6 +330,16 @@ pub fn render_snapshot(
     }
 }
 
+/// Longest name printed in a view filtered by name.
+const FILTERED_NAME_MAX: usize = 200;
+
+fn truncate_name(name: &str, max: usize) -> String {
+    match name.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", &name[..cut]),
+        None => name.to_string(),
+    }
+}
+
 /// What to print: scoping, filters and noise removal (all applied before diffing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewOpts {
@@ -861,7 +871,14 @@ impl ElementMap {
             idxs.retain(|&i| role_matches(&self.elements[i].role, &role));
         }
         if let Some(name) = opts.filter_name.as_deref().map(str::to_ascii_lowercase) {
-            idxs.retain(|&i| name_matches(&self.elements[i].name, &name, false));
+            // The whole text, not the part that fits a line: a confirmation code often sits past it.
+            idxs.retain(|&i| {
+                let e = &self.elements[i];
+                name_matches(e.match_name(), &name, false)
+                    || e.value
+                        .as_deref()
+                        .is_some_and(|v| name_matches(v, &name, false))
+            });
         }
         if opts.denoise {
             idxs.retain(|&i| {
@@ -891,11 +908,26 @@ impl ElementMap {
             .into_iter()
             .map(|i| {
                 let el = &self.elements[i];
-                let body = if opts.verbose {
+                // Someone who filters by text wants to read it.
+                let whole;
+                let el = match &el.full_name {
+                    Some(full) if opts.filter_name.is_some() => {
+                        whole = UiElement {
+                            name: truncate_name(full, FILTERED_NAME_MAX),
+                            ..el.clone()
+                        };
+                        &whole
+                    }
+                    _ => el,
+                };
+                let mut body = if opts.verbose {
                     verbose_body(el)
                 } else {
                     compact_body(el, opts.coords)
                 };
+                if el.offscreen {
+                    body.push_str(" (scrolled out)");
+                }
                 (priority(el), (el.id.clone(), body))
             })
             .collect();

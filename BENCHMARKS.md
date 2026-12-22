@@ -100,3 +100,50 @@ Key structural upgrades: end-to-end `RgbImage` + zero-copy in-place `P6` PPM dec
 | `cursor_accuracy` (5 points, Hyprland) | `0.00 px` | **`0.00 px`** | `mean=0.00 px`, `max=0.00 px` |
 | `bench` peak RSS (`VmHWM`) | `31,348 kB` | **`26,664 kB`** | **`-4.7 MB` (`-15%`)** |
 | **Live 4-Edge Overlay Footprint** | `16–133 MB` pinned SHM, `10 Hz` poll | **`6,396 kB` (`6.2 MB`) total RSS, `1` thread, `0 Hz` idle** | `inotify`-driven, 4-side simultaneous emerge/retract |
+
+---
+
+## Comparison with `computer-use-linux` (2026-12-22)
+
+[agent-sh/computer-use-linux](https://github.com/agent-sh/computer-use-linux) 0.7.73 (official release binary) and
+`linux-desktop-mcp` 0.5.0, on our own hidden-workspace tasks. An agent (Claude Haiku) works in a window on a workspace
+that isn't on screen, while the user's window keeps the focus. Four apps (Firefox, GTK3, GTK4, Qt5), three tasks each
+(fill in a form, open one of 200 orders, read an invoice behind a tab), three runs per cell.
+
+| | `linux-desktop-mcp` 0.5.0 | `computer-use-linux` 0.7.73 |
+| :--- | ---: | ---: |
+| Tasks completed | 25 / 35 | 22 / 36 |
+| Median time | 19.6 s | 27.1 s |
+| Median time, completed runs | 15.6 s | 26.0 s |
+| Mean input tokens per run | 236k | 485k |
+| Mean cost per run | $0.0080 | $0.0168 |
+| Runs in which the user's window lost focus | 1 | 3 |
+
+One of our 36 runs is left out of the first row: the real screen locked while it ran, and our server refuses input then.
+The other rows include it.
+
+Completed runs, ours / theirs:
+
+| | Form | Orders | Billing |
+| :--- | :---: | :---: | :---: |
+| Firefox | 2/3 · 2/3 | 2/3 · 0/3 | 3/3 · 3/3 |
+| GTK3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 2/3 |
+| GTK4 | 0/3 · 0/3 | 3/3 · 3/3 | 2/2 · 0/3 |
+| Qt5 | 0/3 · 0/3 | **1/3 · 3/3** | 3/3 · 3/3 |
+
+What this does and doesn't show:
+
+- The completion rates are too close to call with three runs per cell. The differences in time and tokens are clearer.
+- `computer-use-linux` was better at the Qt5 list: our agent opened the order but couldn't find the text that appeared
+  outside the visible part of the list.
+- Neither completed the GTK4 and Qt5 forms. In our runs the GTK4 check box and the Qt5 dropdown didn't react to
+  accessibility actions, and the request for the screen had nobody to approve it.
+- The tasks are ours and only cover background work. The prompt forbids taking focus, and many of the unfinished
+  `computer-use-linux` runs stopped for that reason. Its terminal and browser DevTools routes, other models and other
+  desktops were not tested.
+
+Setup: a private nested Hyprland 0.57.2 per run, each server with its own official skill, `/dev/uinput` hidden from both,
+`COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND=1`, and `--allow-workspace 9 --no-overlay` for ours. Two runs at a time on one
+machine, in alternating order.
+
+The changes made because of these runs are in the changelog. They have not been measured yet.
