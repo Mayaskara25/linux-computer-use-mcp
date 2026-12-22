@@ -770,6 +770,14 @@ struct UserPlace {
     workspace: String,
 }
 
+/// A window the agent's real input went to, kept after it closes (see `agent_in_front`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentWindow {
+    id: String,
+    pid: Option<i32>,
+    workspace: String,
+}
+
 /// Plain words for the on-screen status. Never includes typed text or element names: the line is
 /// shown on a screen other people may see.
 fn status_words(name: &str, args: &Value) -> Option<String> {
@@ -2039,6 +2047,8 @@ pub struct ClientSession {
     reported_windows: HashSet<String>,
     /// The window the user was in when this session's current task first used real input.
     user_window: Option<UserPlace>,
+    /// Windows this session's real input went to in the current task, latest last.
+    agent_windows: Vec<AgentWindow>,
     /// Outbound notification queue for `desktop/subscribe` events (`None` for ephemeral lease sessions).
     event_channel: Option<Arc<events::SessionEventChannel>>,
 }
@@ -2096,6 +2106,7 @@ impl ClientSession {
             status_at: None,
             reported_windows: HashSet::new(),
             user_window: None,
+            agent_windows: Vec::new(),
             event_channel,
         }
     }
@@ -2133,6 +2144,7 @@ impl ClientSession {
             status_at: None,
             reported_windows: HashSet::new(),
             user_window: None,
+            agent_windows: Vec::new(),
             event_channel: None,
         }
     }
@@ -2460,6 +2472,7 @@ impl ClientSession {
             .is_some_and(|t| started.duration_since(t) > USER_PLACE_MAX_AGE)
         {
             self.user_window = None;
+            self.agent_windows.clear();
         }
         let user_place = (real_input && !self.in_screen_lease && self.user_window.is_none())
             .then(|| {
@@ -2516,10 +2529,27 @@ impl ClientSession {
             remember_titles(&mut self.past_titles, ws);
             self.remember_first_seen(ws);
         }
+        if real_input && result.is_ok() {
+            // The key window may already have closed (Enter in a dialog): then `windows` has it.
+            let lists = [windows_after.as_deref(), windows.as_deref()];
+            self.remember_agent_window(lists.into_iter().flatten().flatten());
+        }
         if !self.in_screen_lease {
             self.publish_handover_candidate(windows_after.as_deref().or(windows.as_deref()));
         }
         result
+    }
+
+    fn remember_agent_window<'a>(&mut self, mut windows: impl Iterator<Item = &'a WindowInfo>) {
+        let Some(w) = windows.find(|w| self.key_window.as_deref() == Some(w.id.as_str())) else {
+            return;
+        };
+        self.agent_windows.retain(|a| a.id != w.id);
+        self.agent_windows.push(AgentWindow {
+            id: w.id.clone(),
+            pid: w.pid,
+            workspace: w.workspace.clone(),
+        });
     }
 
     fn remember_first_seen(&mut self, windows: &[WindowInfo]) {
@@ -2985,6 +3015,7 @@ impl ClientSession {
         {
             text.push_str("; their previous window has focus again");
         }
+        self.agent_windows.clear();
         self.daemon.activity.set_status(self.session_id, note, true);
         Ok(text_content(text))
     }
@@ -3021,14 +3052,22 @@ impl ClientSession {
         let Ok(windows) = self.daemon.backend.list_windows().await else {
             return false;
         };
-        let Some(focused) = windows.iter().find(|w| w.focused) else {
-            return false;
+        let focused = windows.iter().find(|w| w.focused);
+        let visible = match focused {
+            Some(_) => None,
+            None => self
+                .daemon
+                .backend
+                .visible_workspaces()
+                .await
+                .ok()
+                .flatten(),
         };
-        let agent_has_focus = self.key_window.as_deref() == Some(focused.id.as_str());
+        let agent_in_front = self.agent_in_front(&windows, visible.as_deref());
         let still_there = windows
             .iter()
             .any(|w| w.id == place.window && w.workspace == place.workspace);
-        if !agent_has_focus || focused.id == place.window || !still_there {
+        if !agent_in_front || focused.is_some_and(|f| f.id == place.window) || !still_there {
             return false;
         }
         let ok = self
@@ -3041,6 +3080,26 @@ impl ClientSession {
             self.key_window = None;
         }
         ok
+    }
+
+    /// Whether the user is still looking at the agent's work rather than at a window they chose.
+    /// When the agent's last window closed (a dialog it answered, an app it quit), focus falls to
+    /// another of its windows, or to nothing on a workspace that is now empty.
+    fn agent_in_front(&self, windows: &[WindowInfo], visible: Option<&[String]>) -> bool {
+        let last = windows
+            .iter()
+            .find(|w| self.key_window.as_deref() == Some(w.id.as_str()));
+        match (windows.iter().find(|w| w.focused), last) {
+            (Some(f), Some(w)) => f.id == w.id || self.opened_by_last_input(f, w),
+            (Some(f), None) => self.agent_windows.iter().any(|a| {
+                a.id == f.id || (a.pid.is_some() && a.pid == f.pid && a.workspace == f.workspace)
+            }),
+            (None, None) => self.agent_windows.last().is_some_and(|a| {
+                visible.is_some_and(|v| v.contains(&a.workspace))
+                    && !windows.iter().any(|w| w.workspace == a.workspace)
+            }),
+            (None, Some(_)) => false,
+        }
     }
 
     /// Resolve the human-readable activity target label (window class) for `status` / overlay.
@@ -11184,6 +11243,42 @@ mod tests {
         assert_eq!(r["isError"], true);
         assert!(text_of(&r).contains("never shown"), "{}", text_of(&r));
         assert!(daemon.fake_atspi_log().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_in_front_after_its_window_closed() {
+        let (daemon, dir) = bg_daemon("in-front", Box::new(TwoWsBackend), false);
+        let mut sess = ClientSession::new(daemon, "t");
+        let base = TwoWsBackend.list_windows().await.unwrap().remove(0);
+        let win = |id: &str, pid: i32, ws: &str, focused: bool| WindowInfo {
+            id: id.into(),
+            pid: Some(pid),
+            workspace: ws.into(),
+            focused,
+            ..base.clone()
+        };
+        let (main, dialog) = (win("0xa", 7, "9", true), win("0xd", 8, "9", true));
+        let user = |focused| win("0xu", 1, "1", focused);
+        let nine = ["9".to_string()];
+        // No input yet: nothing in front is the agent's.
+        assert!(!sess.agent_in_front(std::slice::from_ref(&main), None));
+        for w in [&main, &dialog] {
+            sess.key_window = Some(w.id.clone());
+            sess.remember_agent_window(std::iter::once(w));
+        }
+        // The dialog (another process, like GIMP's exporter) closed: focus fell to the main window.
+        assert!(sess.agent_in_front(&[main.clone(), user(false)], None));
+        // A window of the same app the agent never touched, on its workspace only.
+        assert!(sess.agent_in_front(&[win("0xb", 7, "9", true)], None));
+        assert!(!sess.agent_in_front(&[win("0xb", 7, "1", true)], None));
+        // The app quit: an empty workspace is on screen, or the user went elsewhere.
+        assert!(sess.agent_in_front(&[user(false)], Some(&nine)));
+        assert!(!sess.agent_in_front(&[user(false)], Some(&["3".to_string()])));
+        assert!(!sess.agent_in_front(&[user(false)], None));
+        // The user moved on, with the dialog closed or still open.
+        assert!(!sess.agent_in_front(&[win("0xa", 7, "9", false), user(true)], None));
+        assert!(!sess.agent_in_front(&[win("0xd", 8, "9", false), user(true)], None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,7 +15,8 @@ All notable changes to this project are documented here. The format follows
   thinks between calls, instead of vanishing 2 s after each action. The badge shows the agent's own few
   words (`note`), else its last action in plain words (never typed text). `done: true` shows a green
   "Agent finished" badge for 20 s, sends a desktop notification, ends the agent's handover, and gives
-  focus back to the window the user was in (unless they already moved on, or `stay: true`). After 45 s
+  focus back to the window the user was in (unless they already moved on, or `stay: true`), also when the
+  agent's last dialog or app has closed. After 45 s
   without a call the badge says how long the agent has been quiet; after 5 minutes, or when the client
   disconnects, it goes away. `done` is refused once if a window opened after the agent's last action (an
   options dialog after "Export"), so an unfinished task isn't announced as finished. The handover badge shows the note next to the estimate.
