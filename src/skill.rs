@@ -59,12 +59,14 @@ mod tests {
     /// Every tool the skill names must exist.
     #[test]
     fn mentioned_tools_exist() {
-        let tools: Vec<&str> = crate::mcp::tools::tool_definitions()
+        let launch = crate::mcp::tools::launch_tool_definition();
+        let mut tools: Vec<&str> = crate::mcp::tools::tool_definitions()
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        tools.extend(launch["name"].as_str());
         for word in SKILL_MD.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if word.len() > "desktop_".len() && word.starts_with("desktop_") {
                 assert!(tools.contains(&word), "unknown tool {word}");

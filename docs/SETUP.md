@@ -51,6 +51,29 @@ Verify your environment with `linux-desktop-mcp doctor`.
 - `--read-only`: allow inspection/snapshots while blocking all clicks and keystrokes.
 - `--allow-workspace <name>` (or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9`): refuse mutating input unless the focused window is on that workspace.
 
+## Virtual Screen
+
+```json
+"args": ["serve", "--virtual-screen"]
+```
+
+The agent gets a hidden screen of its own (default 1280x800, e.g. `--virtual-screen=1600x1000`) instead of your desktop. It
+opens apps there with `desktop_launch`; your pointer, keyboard focus and clipboard stay yours, and it can't see your
+windows. Needs `sway` installed (`sudo pacman -S sway` or `sudo apt install sway`); you don't have to run it, and any
+Wayland or X11 desktop will do as host. X11 apps need `xorg-xwayland` as well. `/dev/uinput` isn't used.
+
+- `linux-desktop-mcp screen view` shows the agent's screen in a window (view only, no network). `screen list` lists
+  the running ones, and `screen launch -- <program> [args]` opens something on it for the agent.
+- The screen and everything on it closes when the server ends. Every MCP client that starts its own server gets its own
+  screen (about 120 MB plus the apps).
+- **It is not a sandbox.** Programs run as you, with your files and logins. An app that restores its last session does so
+  there too: a text editor may open your unsaved draft.
+- A browser that is already running on your desktop locks its profile. Give the agent another one:
+  `firefox --no-remote --profile <folder> <url>`, or `chromium --user-data-dir=<folder> --force-renderer-accessibility <url>`.
+- `--allow-workspace` can't be combined with it: that guard is for your own desktop.
+
+You can configure both, under two names, and let the agent choose: one server for your desktop and one with a virtual screen.
+
 ## Agent Skill
 
 [`skills/linux-desktop/SKILL.md`](../skills/linux-desktop/SKILL.md) teaches an agent to work in few turns: one snapshot, one

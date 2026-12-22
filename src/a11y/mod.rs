@@ -532,9 +532,15 @@ impl A11yClient {
     /// Discover the session AT-SPI2 bus address via `org.a11y.Bus.GetAddress` and
     /// open a persistent `zbus::Connection` to it.
     pub async fn connect() -> Result<Self> {
-        let session = zbus::Connection::session()
-            .await
-            .context("Failed to connect to session D-Bus")?;
+        let session = match crate::screen::active() {
+            Some(env) => {
+                zbus::connection::Builder::address(env.bus_address().as_str())?
+                    .build()
+                    .await
+            }
+            None => zbus::Connection::session().await,
+        }
+        .context("Failed to connect to session D-Bus")?;
 
         enable_a11y_status(&session).await;
 
@@ -810,9 +816,19 @@ impl A11yClient {
             self.add_unlisted_dialog_origins(&start_nodes[0], &mut tops)
                 .await;
         }
-        let tops = tops.as_slice();
 
         let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
+        let mut inset_window = None;
+        if let (Some(w), [app], [toolkit]) = (window, start_nodes.as_slice(), toolkits.as_slice())
+            && toolkit_omits_showing(toolkit)
+        {
+            inset_window = self.undo_frame_insets(app, w, &mut tops).await;
+        }
+        if let Some(w) = &inset_window {
+            start_nodes[0].origin = Some(w.rect);
+        }
+        let window = inset_window.as_ref().or(window);
+        let tops = tops.as_slice();
         for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
             node.lenient_showing = toolkit_omits_showing(&toolkit);
         }
@@ -878,6 +894,46 @@ impl A11yClient {
         Ok(self
             .snapshot_via_live_bfs(start_nodes, matched_app, window, tops, limits)
             .await)
+    }
+
+    /// Firefox can go on counting the margin of a drop shadow it no longer draws (sway tiles its
+    /// window after it opened): its frame then starts at e.g. 20,20 inside its own window, and so
+    /// does every element. Moves the origins in `tops` back by that much, and returns `window`
+    /// with its rect moved if its own frame is affected.
+    async fn undo_frame_insets(
+        &self,
+        app: &NodeRef,
+        window: &WindowInfo,
+        tops: &mut [TopOrigin],
+    ) -> Option<WindowInfo> {
+        let frames = get_children(&self.conn, &app.bus_name, app.path.as_str())
+            .await
+            .ok()?;
+        let title = window.title.trim().to_ascii_lowercase();
+        let only = frames.len() == 1;
+        let mut moved = None;
+        for (bus, path) in frames.iter().filter(|(b, _)| !b.is_empty()) {
+            let (name, raw) = tokio::join!(
+                get_name(&self.conn, bus, path.as_str()),
+                get_extents(&self.conn, bus, path.as_str(), 1),
+            );
+            let Some(raw) = raw else { continue };
+            let key = name.trim().to_ascii_lowercase();
+            for (_, rect) in tops.iter_mut().filter(|(t, _)| *t == key) {
+                if let Some(r) = undo_inset(raw, *rect) {
+                    *rect = r;
+                }
+            }
+            if (only || key == title)
+                && let Some(rect) = undo_inset(raw, window.rect)
+            {
+                moved = Some(WindowInfo {
+                    rect,
+                    ..window.clone()
+                });
+            }
+        }
+        moved
     }
 
     /// For showing dialog children of `app` that no listed window matches by title, query the
@@ -4487,6 +4543,17 @@ fn popup_anchor(raw: Rect, win: Rect) -> Rect {
     Rect::new(x, y, width as u32, height as u32)
 }
 
+/// The origin for a window at `win` whose frame reports `raw` inside it: `None` when the frame
+/// starts at the corner as it should, or is something else than the whole window.
+fn undo_inset(raw: Rect, win: Rect) -> Option<Rect> {
+    const MAX_SHADOW: i32 = 64;
+    let shifted = (0..=MAX_SHADOW).contains(&raw.x)
+        && (0..=MAX_SHADOW).contains(&raw.y)
+        && (raw.x, raw.y) != (0, 0);
+    let whole = raw.width.abs_diff(win.width) <= 2 && raw.height.abs_diff(win.height) <= 2;
+    (shifted && whole).then(|| popup_anchor(raw, win))
+}
+
 /// Convert window-relative AT-SPI2 extents (`ATSPI_COORD_TYPE_WINDOW`) into logical
 /// screen coordinates using `window_rect`, with saturating arithmetic.
 fn normalize_rect(raw: Rect, window_rect: Option<Rect>) -> Rect {
@@ -5356,6 +5423,21 @@ mod tests {
         assert_eq!(focus_editable_in([&button, &idle].into_iter()), Some(false));
         assert_eq!(focus_editable_in([&button, &entry].into_iter()), Some(true));
         assert_eq!(focus_editable_in([&idle].into_iter()), None);
+    }
+
+    #[test]
+    fn stale_shadow_margin_is_taken_off_the_origin() {
+        let win = Rect::new(100, 50, 1280, 800);
+        let o = undo_inset(Rect::new(20, 20, 1280, 800), win).unwrap();
+        // An element at the frame's corner lands on the window's corner; the far edge stays.
+        assert_eq!(
+            normalize_rect(Rect::new(20, 20, 10, 10), Some(o)),
+            Rect::new(100, 50, 10, 10)
+        );
+        assert_eq!(o.x + o.width as i32, win.x + win.width as i32);
+        assert_eq!(undo_inset(Rect::new(0, 0, 1280, 800), win), None);
+        assert_eq!(undo_inset(Rect::new(20, 20, 400, 300), win), None);
+        assert_eq!(undo_inset(Rect::new(100, 50, 1280, 800), win), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-`linux-desktop-mcp` exposes 25 MCP tools over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
+`linux-desktop-mcp` exposes 25 MCP tools (26 with a virtual screen) over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
 
 Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_focus`) and `desktop_batch` accepts `observe` (`"none"` / `"diff"` (default) / `"full"`) and `settle_ms` (default `150`, range `0–5000`) and appends the resulting snapshot to its response, so no separate snapshot call is needed after an action.
 
@@ -24,6 +24,7 @@ Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_pres
 
 | Tool | Behavior | Key Parameters |
 | :--- | :--- | :--- |
+| `desktop_launch` | Virtual screen only (`serve --virtual-screen`): start a program and wait for its window. An argument list, never a shell line. | `argv` (required, e.g. `["gimp", "/home/me/a.png"]`), `wait_ms` (default `10000`, max `60000`) |
 | `desktop_focus` | Focus a window (`window_id`) or an accessible element (`element_id` / `target`). | `window_id`, `element_id`, `target`, `pointer` (`false`: background only, `true`: real, omit: auto), `action_settle_ms` |
 | `desktop_press` | Click by `element_id`, name `target`, or `(x, y)`. Supports AT-SPI2 background actions before falling back to `/dev/uinput`. | `element_id`, `target`, `x`, `y`, `button` (`left` / `right` / `middle`), `action`, `pointer`, `action_settle_ms`, `coord_space` |
 | `desktop_double_click` | Double-click an `element_id`, `target`, or `(x, y)`. | `element_id`, `target`, `x`, `y`, `button`, `coord_space` |
@@ -90,10 +91,24 @@ Prefer a single `desktop_batch` with name targets and `expect` over multiple age
 
 ## Vision Fallback (Canvas & Non-Accessible Apps)
 
-For applications that expose no useful AT-SPI2 tree (canvas apps such as ONLYOFFICE, Java/Swing apps such as Logisim-evolution, or games), combine:
+When a window exposes no useful AT-SPI2 tree (terminals, games, canvas apps, some Java apps), `desktop_snapshot` reads its
+picture instead, attaches the marked screenshot and lists what it found:
 
-1. `desktop_snapshot` with `include_screenshot: true`
-2. `desktop_zoom` for full-resolution or `2x`/`3x` nearest-neighbour crops without replacing the stored screenshot `coord_space`
-3. `desktop_ocr` (requires optional `tesseract` + `eng` language data, e.g. `sudo pacman -S tesseract tesseract-data-eng` on Arch)
+```text
+e1 ocr Export @66,72,39x12
+e2 ocr "Delete all" @178,71,55x10
+e4 ico @57,137,33x33
+```
 
-> **Privacy note:** Unlike AT-SPI2 snapshots, `desktop_ocr` reads whatever text is visibly rendered on screen and cannot distinguish unmasked password fields.
+`ocr` is text (needs `tesseract` with `eng` data, e.g. `sudo pacman -S tesseract tesseract-data-eng`) and `ico` an icon or shape
+without text. Press them by ID or name like any element; an `ocr` label matches every `role`, since pixels don't tell a
+button from a link. This uses real input, and only works while the window is on a visible workspace or a virtual screen.
+Reading takes about a second for a full window; an unchanged picture is not read again.
+
+For what isn't labelled:
+
+1. `x`/`y` from the screenshot with `coord_space: "screenshot"`
+2. `desktop_zoom` for full-resolution or `2x`/`3x` crops without replacing the stored `coord_space`
+3. `desktop_ocr` for text in any region
+
+> **Privacy note:** Unlike AT-SPI2 snapshots, `desktop_ocr` and `ocr` labels read whatever text is visibly rendered on screen and cannot distinguish unmasked password fields.

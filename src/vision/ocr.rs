@@ -45,6 +45,34 @@ struct OcrWord {
 /// Parse `tesseract ... tsv` output, dropping words with confidence `< min_conf`, and group
 /// surviving words into lines ordered by `(page, block, paragraph, line)` and left-to-right.
 pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<OcrLine> {
+    parse_lines(tsv, min_conf, false)
+}
+
+/// Like [`parse_tsv`], but words with a wide gap between them stay apart: `File  Edit  View` in a
+/// menu bar is three things to click, not one.
+pub fn parse_tsv_columns(tsv: &str, min_conf: f32) -> Vec<OcrLine> {
+    parse_lines(tsv, min_conf, true)
+}
+
+fn split_columns(words: Vec<OcrWord>) -> Vec<Vec<OcrWord>> {
+    let mut out: Vec<Vec<OcrWord>> = Vec::new();
+    for w in words {
+        match out.last_mut() {
+            Some(run)
+                if run.last().is_some_and(|p| {
+                    let gap = w.left - (p.left + p.width as i32);
+                    f64::from(gap) <= 1.2 * f64::from(p.height.max(w.height))
+                }) =>
+            {
+                run.push(w);
+            }
+            _ => out.push(vec![w]),
+        }
+    }
+    out
+}
+
+fn parse_lines(tsv: &str, min_conf: f32, columns: bool) -> Vec<OcrLine> {
     let mut groups: BTreeMap<(u32, u32, u32, u32), Vec<OcrWord>> = BTreeMap::new();
 
     for raw_line in tsv.lines() {
@@ -100,12 +128,15 @@ pub fn parse_tsv(tsv: &str, min_conf: f32) -> Vec<OcrLine> {
     }
 
     let mut out = Vec::with_capacity(groups.len());
-    for mut words in groups.into_values() {
-        if words.is_empty() {
-            continue;
-        }
+    let runs = groups.into_values().flat_map(|mut words| {
         words.sort_by_key(|w| w.left);
-
+        if columns {
+            split_columns(words)
+        } else {
+            vec![words]
+        }
+    });
+    for words in runs.filter(|w| !w.is_empty()) {
         let mut min_x = i64::MAX;
         let mut min_y = i64::MAX;
         let mut max_x = i64::MIN;
@@ -357,6 +388,22 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         // Line 3: boundary check: 59.9 dropped, 60.0 kept.
         assert_eq!(lines[2].text, "KeepMe");
         assert_eq!(lines[2].rect, Rect::new(10, 220, 25, 14));
+    }
+
+    #[test]
+    fn menu_bar_words_stay_apart_but_phrases_stay_together() {
+        let texts: Vec<String> = parse_tsv_columns(SAMPLE_TSV, DEFAULT_MIN_CONF)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        // 10 px between 16 px high words is a space; "File Edit Search" below has wide gaps.
+        assert_eq!(texts, ["File Edit", "Save As", "KeepMe"]);
+        let menu = "\
+5\t1\t1\t1\t1\t1\t10\t10\t24\t12\t95\tFile
+5\t1\t1\t1\t1\t2\t50\t10\t24\t12\t95\tEdit
+5\t1\t1\t1\t1\t3\t90\t10\t40\t12\t95\tSearch";
+        assert_eq!(parse_tsv_columns(menu, DEFAULT_MIN_CONF).len(), 3);
+        assert_eq!(parse_tsv(menu, DEFAULT_MIN_CONF).len(), 1);
     }
 
     #[test]

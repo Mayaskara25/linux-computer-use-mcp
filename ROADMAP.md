@@ -43,7 +43,7 @@ Two independent layers must work for a desktop to be "supported":
 | Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ✅ KWin 6 scripting | ⏳ extension | ✅ xdotool |
 | Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI |
 | Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ⏳ extension | ⏳ |
-| Virtual screen (`--virtual-screen`) | ⏳ 0.5 | ⏳ 0.5 | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 (headless sway, any host) | ⏳ 0.5 |
+| Virtual screen (`--virtual-screen`) | ✅ | ⏳ untested | ⏳ untested (headless sway, any host) | ⏳ untested (headless sway, any host) | ⏳ untested |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
 
@@ -93,10 +93,9 @@ them and are enforced in this binary, never left to clients such as `saathi`:
    same code path) halts host input, background input and virtual-screen input.
 5. **Host lock means stop.** While the host session is locked, the virtual screen also refuses input and canvas
    items are hidden, so nothing runs or renders unattended behind the lock screen.
-6. **Zero network still holds.** `screen view` must not open a TCP listener: wayvnc (or any viewer bridge) is
-   bound to a Unix socket or `127.0.0.1` only, and `doctor` warns otherwise.
-7. **Launching programs is opt-in.** `desktop_launch` works inside the virtual screen, or on the host only for
-   commands named with `--allow-launch <name>`. It takes an argv array, never a shell string.
+6. **Zero network still holds.** `screen view` is a local window fed by local captures; nothing listens.
+7. **Launching programs is opt-in.** `desktop_launch` works only on a virtual screen. It takes an argv array, never
+   a shell string.
 
 ## Releases
 
@@ -202,19 +201,12 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
   `desktop_request_screen { "request_id", "note" }` (length-capped, plain text), next to the estimate.~~
 - **Done in 0.4.1: KDE Plasma backend** (pulled forward from 0.6, see [`docs/PLAN-kde.md`](docs/PLAN-kde.md)).
 
-### 0.5.0: isolated virtual screen
-Stack plan Milestone 4 (`saathi --screen virtual`).
-- `linux-desktop-mcp screen start|stop|view|launch` and `serve --virtual-screen`: an unprivileged headless
-  wlroots compositor (`sway` or Hyprland with `WLR_BACKENDS=headless`, `WAYLAND_DISPLAY=wayland-saathi`).
-  Runs under any host desktop, GNOME and KDE included.
-- `WlrootsVirtualInput` (`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`, `--seat`-ready): no uinput
-  collision; separate pointer, focus and clipboard. The virtual keyboard uploads its own keymap, which is also
-  the path to non-US layouts (see Later).
-- `desktop_launch` (safety invariant 7); corner PiP preview via `overlay_image`; `screen view` handoff
-  (invariant 6); invariants 4–5 extended to the virtual screen.
-- **Tier B (Hyprland):** `hyprctl output create headless SAATHI-1` bound to a workspace, so windows already open
-  on the host can be driven in `pointer:false` mode and captured with `grim -o SAATHI-1`.
-- `doctor`: headless compositor, wayvnc and their listen addresses.
+### 0.5.0: virtual screen and labels from pixels (built, see [`docs/PLAN-0.5.md`](docs/PLAN-0.5.md))
+- `serve --virtual-screen`: headless `sway` with its own runtime directory, session bus, accessibility bus, pointer,
+  focus and clipboard. `desktop_launch`, `screen list | view | launch`, `doctor` check.
+- Automatic vision fallback (pulled forward from 0.7): text and icons read from the picture become elements.
+- **Left for later:** Tier B (a headless Hyprland output, so windows already open on the host can be captured while hidden);
+  `desktop_launch` on the host behind an allowlist; taking over a virtual screen by hand (`screen view` is view-only).
 
 ### 0.6.0: GNOME and KDE as first-class desktops
 - KDE backend via KWin scripting: windows, geometry, focus, cursor position, virtual-desktop guard; verify the
@@ -244,7 +236,7 @@ directory, and copy the `mcp-test` fixtures and checkers there. Only one desktop
 (log out to switch).
 
 ### 0.7.0: vision fallback and scale
-- Automatic fallback: an empty or useless tree returns a marked screenshot with a hint.
+- ~~Automatic fallback: an empty or useless tree returns a marked screenshot~~ — done in 0.5.0.
 - ~~OCR text layer (tesseract, optional dependency)~~ — done in 0.2.1 (`desktop_ocr`).
 - ~~Zoom tool: a full-resolution crop of a region~~ — done in 0.2.1 (`desktop_zoom`).
 - Toolkit profiles: move per-toolkit quirks out of the walker into one table; record real trees as test

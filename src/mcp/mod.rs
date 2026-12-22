@@ -28,7 +28,8 @@ use tokio::task::JoinSet;
 
 use self::targets::Condition;
 use crate::a11y::element_map::{
-    DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, render_snapshot,
+    DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, ViewOpts, is_visual_role,
+    render_snapshot,
 };
 use crate::a11y::events as a11y_events;
 use crate::a11y::{
@@ -46,7 +47,7 @@ use crate::input::uinput::{
 use crate::profiles::{self, ProfileStore, RelativeActionHint};
 use crate::session_lock::SessionLockGuard;
 use crate::types::{Rect, WindowInfo};
-use crate::vision::{ocr, som};
+use crate::vision::{labels, ocr, som};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const DESKTOP_PROTOCOL_VERSION: u32 = 1;
@@ -567,6 +568,23 @@ fn is_background_call(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// `argv` of `desktop_launch`: a list of strings, never a shell line.
+fn parse_argv(args: &Value) -> Result<Vec<String>> {
+    const HINT: &str = "`argv` must be a list of strings, program first (no shell), e.g. [\"gedit\", \"/home/me/a.txt\"]";
+    let list = args
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!(HINT))?;
+    let argv: Option<Vec<String>> = list
+        .iter()
+        .map(|v| v.as_str().filter(|s| !s.contains('\0')).map(str::to_string))
+        .collect();
+    match argv {
+        Some(a) if a.first().is_some_and(|p| !p.trim().is_empty()) => Ok(a),
+        _ => bail!(HINT),
+    }
+}
+
 /// Pointer distance (px) beyond which the user is considered to have moved the pointer.
 const USER_MOVED_THRESHOLD_PX: i64 = 4;
 
@@ -778,6 +796,48 @@ struct AgentWindow {
     workspace: String,
 }
 
+const VIRTUAL_SCREEN_INSTRUCTIONS: &str = "You have a virtual screen of your own, separate from the user's desktop: start programs with desktop_launch and use mouse and keyboard freely, nobody is interrupted. You cannot see or use windows on the user's desktop, and everything you start here closes when this session ends, so save files. The user sees a status line: say what you are doing with desktop_status when the step changes, and call it with done:true when the task is finished or you stop.";
+
+/// Tools that only make sense on the user's own desktop.
+fn virtual_screen_refusal(name: &str, args: &Value, confirm: bool) -> Option<String> {
+    match name {
+        "desktop_request_screen"
+            if !confirm || args.get("mode").and_then(Value::as_str) == Some("handover") =>
+        {
+            Some("Not needed: this is your own virtual screen, so real input is always allowed. Send it directly".into())
+        }
+        "overlay_text" | "overlay_image" | "overlay_draw" => Some(format!(
+            "`{name}` draws on the user's screen, but your windows are on a virtual screen they are not looking at. Use overlay_bubble (anchor \"corner\") to tell them something"
+        )),
+        "overlay_bubble"
+            if args
+                .get("anchor")
+                .is_some_and(|a| !a.is_null() && a.as_str() != Some("corner")) =>
+        {
+            Some("Only anchor \"corner\" works from a virtual screen: positions there mean nothing on the user's screen".into())
+        }
+        _ => None,
+    }
+}
+
+/// Explains labels read from the picture, at the top of a snapshot.
+fn labels_hint(n: usize, no_text: Option<&str>, matched_app: bool, image: bool) -> String {
+    let mut s = format!(
+        "(this window has no usable accessibility tree: {n} labels were read from the picture instead (ocr = text, ico = an icon or shape without text). Press them by ID or name like any element; this uses real input."
+    );
+    if image {
+        s.push_str(" For anything unlabelled use x/y with coord_space:\"screenshot\".");
+    }
+    if let Some(why) = no_text {
+        let _ = write!(s, " Text could not be read: {why}");
+    }
+    if !matched_app {
+        s.push_str(" Electron/Chromium apps show a real tree when started with --force-renderer-accessibility.");
+    }
+    s.push_str(")\n");
+    s
+}
+
 /// Plain words for the on-screen status. Never includes typed text or element names: the line is
 /// shown on a screen other people may see.
 fn status_words(name: &str, args: &Value) -> Option<String> {
@@ -801,6 +861,7 @@ fn status_words(name: &str, args: &Value) -> Option<String> {
         "desktop_drag" => "Dragging".into(),
         "desktop_focus" => "Switching window".into(),
         "desktop_batch" => "Doing several steps".into(),
+        "desktop_launch" => "Opening an app".into(),
         "desktop_wait_for" => "Waiting for the app".into(),
         "desktop_snapshot" | "desktop_zoom" | "desktop_ocr" | "desktop_get_text" => {
             "Looking at the screen".into()
@@ -1587,6 +1648,9 @@ impl SharedDaemon {
     /// Publish `state-<pid>.json` so the overlay / `status` can see this process, optionally
     /// auto-spawning the border overlay on first activity. Call inside the tokio runtime.
     pub fn enable_activity(&self, spawn_overlay: bool) {
+        if self.on_virtual_screen() {
+            self.activity.set_own_screen();
+        }
         self.activity.set_publish(true);
         self.activity.set_spawn_overlay(spawn_overlay);
     }
@@ -1828,6 +1892,15 @@ impl SharedDaemon {
         *self.bounds_cache.lock().await
     }
 
+    /// Whether the agent has a screen of its own instead of the user's desktop.
+    pub(crate) fn on_virtual_screen(&self) -> bool {
+        self.backend.is_virtual_screen()
+    }
+
+    fn can_launch(&self) -> bool {
+        self.on_virtual_screen() && !self.read_only
+    }
+
     pub(super) async fn require_writable(&self, tool: &str) -> Result<()> {
         if self.read_only {
             bail!("Read-only mode: tool `{tool}` is blocked (server started with --read-only)");
@@ -2023,6 +2096,9 @@ pub struct ClientSession {
     /// Element IDs that appeared in this session's tool output: only these may be acted on, so a
     /// guessed ID cannot hit an element the agent never saw.
     pub(super) shown_ids: HashSet<String>,
+    /// Labels of the last picture read: window, frame hash, labels. An unchanged window is not
+    /// read again.
+    label_cache: Option<(String, u64, labels::Labels)>,
     /// Input actions of this session, for `desktop_review`.
     journal: journal::Journal,
     /// Earlier titles of open windows (id -> titles, oldest first), so a window asked for by a
@@ -2095,6 +2171,7 @@ impl ClientSession {
             recent_action_event_settled: false,
             key_window: None,
             shown_ids: HashSet::new(),
+            label_cache: None,
             journal: journal::Journal::default(),
             past_titles: HashMap::new(),
             escalation: None,
@@ -2133,6 +2210,7 @@ impl ClientSession {
             recent_action_event_settled: false,
             key_window: Some(seed.window_id.clone()),
             shown_ids: seed.shown_ids.clone(),
+            label_cache: None,
             journal: journal::Journal::default(),
             past_titles: HashMap::new(),
             escalation: None,
@@ -2328,20 +2406,20 @@ impl ClientSession {
                                 "backend": self.daemon.backend.name(),
                                 "readOnly": self.daemon.read_only,
                                 "allowedWorkspaces": allowed,
-                                "virtualScreen": false,
+                                "virtualScreen": self.daemon.on_virtual_screen(),
                                 "backgroundInput": bg_input,
                                 "cursorQuery": cursor_query,
                                 "overlayCanvas": overlay_canvas,
                                 "events": true,
                                 "eventSettle": event_settle,
-                                "launch": false
+                                "launch": self.daemon.can_launch()
                             }
                         },
                         "serverInfo": {
                             "name": "linux-desktop-mcp",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "Try background input once; if it does not take, use real input: a step request for a click or two, a handover for more. The user sees a status line while you work: say what you are doing with desktop_status when the step changes, and call it with done:true when the task is finished or you stop."
+                        "instructions": if self.daemon.on_virtual_screen() { VIRTUAL_SCREEN_INSTRUCTIONS } else { "Try background input once; if it does not take, use real input: a step request for a click or two, a handover for more. The user sees a status line while you work: say what you are doing with desktop_status when the step changes, and call it with done:true when the task is finished or you stop." }
                     }),
                 )
             }
@@ -2363,7 +2441,15 @@ impl ClientSession {
                 }
                 Err(msg) => json_rpc_error(id, -32602, msg),
             },
-            "tools/list" => json_rpc_ok(id, json!({ "tools": tools::tool_definitions() })),
+            "tools/list" => {
+                let mut list = tools::tool_definitions().clone();
+                if self.daemon.can_launch()
+                    && let Some(l) = list.as_array_mut()
+                {
+                    l.push(tools::launch_tool_definition());
+                }
+                json_rpc_ok(id, json!({ "tools": list }))
+            }
             "tools/call" => {
                 let (name, args) = match params.as_object_mut() {
                     Some(p) => {
@@ -3768,7 +3854,15 @@ impl ClientSession {
         prefetched_windows: Option<Vec<WindowInfo>>,
         input: Option<&mut InputState>,
     ) -> Result<Vec<Value>> {
+        if name != "desktop_batch"
+            && self.daemon.on_virtual_screen()
+            && let Some(why) =
+                virtual_screen_refusal(name, args, !self.daemon.confirm_before().is_empty())
+        {
+            bail!(why);
+        }
         match name {
+            "desktop_launch" => self.tool_launch(args).await,
             "desktop_wait_for" => self.tool_wait_for(args).await,
             "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
             "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
@@ -5963,6 +6057,9 @@ impl ClientSession {
             _ => None,
         };
         let include_screenshot = include_screenshot && shot_block.is_none();
+        if include_screenshot && let Some(w) = &target_window {
+            self.show_for_picture(w).await;
+        }
 
         let t0 = Instant::now();
         #[cfg(test)]
@@ -6054,32 +6151,32 @@ impl ClientSession {
         };
         let walk_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        // No usable tree (Zed, games, canvases, Electron without the flag): attach a screenshot in
-        // this same call instead of making the agent ask again, unless it chose
-        // `include_screenshot` itself. Only for a window on a visible workspace (~60 ms).
+        // No usable tree (Zed, games, canvases, Electron without the flag): label what the picture
+        // shows, and attach it in this same call instead of making the agent ask again, unless it
+        // chose `include_screenshot` itself. Only for a window on a visible workspace.
         let mut captured_img = captured_img;
         let mut auto_shot = false;
-        if !cfg!(test)
-            && captured_img.is_none()
-            && args.get("include_screenshot").is_none()
-            && snap.elements.len() <= 2
-            && snap.visited_nodes < 50
+        let mut opts = opts;
+        let mut elements = snap.elements;
+        let mut labelled: Option<(usize, Option<String>)> = None;
+        if !vision
             && let Some(w) = target_window.as_ref()
-        {
-            let visible = self
-                .daemon
-                .backend
-                .visible_workspaces()
+            && let Some(l) = self
+                .labels_if_blind(w, &elements, snap.page_nodes, captured_img.as_ref())
                 .await
-                .ok()
-                .flatten();
-            if offscreen_reason(w, visible.as_deref()).is_none()
-                && let Ok(img) = self.daemon.backend.capture_screen(capture_region).await
-            {
-                captured_img = Some(img);
-                auto_shot = true;
+        {
+            if captured_img.is_none() && args.get("include_screenshot").is_none() {
+                captured_img = l.picture;
+                auto_shot = captured_img.is_some();
             }
+            if !l.labels.is_empty() {
+                // Icons have no name: their place is what tells them apart in the text.
+                opts.coords = true;
+            }
+            labelled = Some((l.labels.len(), l.no_text));
+            elements = elements.with_labels(l.labels);
         }
+        let opts = opts;
 
         // Build candidate IDs & view BEFORE committing session state so errors never corrupt cache.
         let key = target_window
@@ -6091,7 +6188,6 @@ impl ClientSession {
         } else {
             self.ids.clone()
         };
-        let mut elements = snap.elements;
         let ids_reset = next_ids.assign(&mut elements);
         let view = elements.view(&opts)?;
 
@@ -6192,7 +6288,7 @@ impl ClientSession {
                 " | screenshot={orig_w}x{orig_h}->{out_w}x{out_h} ({mime}, {:.1} KB b64{visual_note}{})",
                 (b64.len() as f64) / 1024.0,
                 if auto_shot {
-                    ", auto: no accessibility tree"
+                    ", auto: no usable accessibility tree"
                 } else {
                     ""
                 }
@@ -6242,6 +6338,13 @@ impl ClientSession {
             body.push_str(
                 "(vision-only mode: no accessibility tree; act at x/y from the screenshot with coord_space:\"screenshot\")\n",
             );
+        } else if let Some((n, no_text)) = labelled.filter(|(n, t)| *n > 0 || t.is_some()) {
+            body.push_str(&labels_hint(
+                n,
+                no_text.as_deref(),
+                snap.matched_app.is_some(),
+                image_block.is_some(),
+            ));
         } else if let Some(hint) = sparse_tree_hint(
             self.elements.len(),
             snap.visited_nodes,
@@ -6304,6 +6407,173 @@ impl ClientSession {
         }
 
         Ok(content)
+    }
+
+    /// Bring `win` to the front of the virtual screen before a picture is taken of it: windows are
+    /// stacked there like tabs, and nobody else is using it.
+    async fn show_for_picture(&mut self, win: &WindowInfo) {
+        if !self.daemon.on_virtual_screen() || win.focused {
+            return;
+        }
+        // A dialog of the same program floats above its window: leave both as they are.
+        let windows = self.daemon.backend.list_windows().await.unwrap_or_default();
+        if windows
+            .iter()
+            .any(|w| w.focused && (w.id == win.id || (w.pid.is_some() && w.pid == win.pid)))
+        {
+            return;
+        }
+        if self.daemon.backend.focus_window(&win.id).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    /// Labels read from `win`'s pixels, when its accessibility tree gives an agent nothing to work
+    /// with and the window can be seen. `picture` is a capture of it, if there already is one.
+    pub(super) async fn labels_if_blind(
+        &mut self,
+        win: &WindowInfo,
+        tree: &ElementMap,
+        page_nodes: Option<usize>,
+        picture: Option<&RgbImage>,
+    ) -> Option<BlindLabels> {
+        if cfg!(test)
+            || (labels::tree_is_usable(tree.elements()) && !page_is_missing(tree, page_nodes))
+        {
+            return None;
+        }
+        let visible = self
+            .daemon
+            .backend
+            .visible_workspaces()
+            .await
+            .ok()
+            .flatten();
+        if offscreen_reason(win, visible.as_deref()).is_some() {
+            return None;
+        }
+        let bounds = self.daemon.desktop_bounds_cached().await.ok()?;
+        let area = win.rect.intersect(bounds)?;
+        if picture.is_none() {
+            self.show_for_picture(win).await;
+        }
+        let own = match picture {
+            Some(_) => None,
+            None => Some(self.daemon.backend.capture_screen(Some(area)).await.ok()?),
+        };
+        let img = picture.or(own.as_ref())?;
+        let hash = full_frame_hash(img);
+        let cached = self
+            .label_cache
+            .as_ref()
+            .filter(|(id, h, _)| *id == win.id && *h == hash)
+            .map(|(_, _, l)| l.clone());
+        let found = match cached {
+            Some(l) => l,
+            None => {
+                let l = labels::label(img, area).await;
+                self.label_cache = Some((win.id.clone(), hash, l.clone()));
+                l
+            }
+        };
+        Some(BlindLabels {
+            labels: labels::without_covered(found.elements, tree.elements()),
+            no_text: found.no_text,
+            picture: own,
+        })
+    }
+
+    /// `desktop_launch`: start a program on the virtual screen and wait for its window.
+    async fn tool_launch(&mut self, args: &Value) -> Result<Vec<Value>> {
+        let argv = parse_argv(args)?;
+        let Some(env) = crate::screen::active() else {
+            bail!(
+                "Launch blocked: programs can only be started on a virtual screen (`serve --virtual-screen`)"
+            );
+        };
+        let wait = args
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .min(60_000);
+        let program = &argv[0];
+        if crate::screen::find_program(program).is_none() {
+            bail!("`{program}` was not found. Nothing was started");
+        }
+        let before: HashSet<String> = self
+            .daemon
+            .backend
+            .list_windows()
+            .await?
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        let (mut child, log) = env.launch(&argv)?;
+        let pid = child.id().unwrap_or(0);
+        let start = Instant::now();
+        let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+        let window = loop {
+            let new = self
+                .daemon
+                .backend
+                .list_windows()
+                .await?
+                .into_iter()
+                .filter(|w| !before.contains(&w.id))
+                .max_by_key(|w| w.focused);
+            if new.is_some() {
+                break new;
+            }
+            if exited.is_none()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                if !status.success() {
+                    bail!(
+                        "`{program}` ended without opening a window ({status}): {}",
+                        crate::screen::log_tail(&log)
+                    );
+                }
+                exited = Some((status, Instant::now()));
+            }
+            // A launcher that hands over to a running instance ends at once: give that a moment.
+            if exited.is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(3))
+                || start.elapsed() > Duration::from_millis(wait)
+            {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        };
+        // Reap it whenever it ends.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        let text = match window {
+            Some(w) => {
+                // Follow-up calls without a window mean the new one.
+                self.last_window_arg = None;
+                self.key_window = Some(w.id.clone());
+                format!(
+                    "Started `{program}` (pid {pid}) after {} ms: window [{}] {:?} ({})",
+                    start.elapsed().as_millis(),
+                    w.class,
+                    w.title,
+                    w.id
+                )
+            }
+            None => {
+                let said = crate::screen::log_tail(&log);
+                format!(
+                    "Started `{program}` (pid {pid}), but no new window appeared within {} ms{}. It may still be loading: desktop_wait_for a window, or desktop_list_windows",
+                    start.elapsed().as_millis(),
+                    if said.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (it printed: {said})")
+                    }
+                )
+            }
+        };
+        Ok(text_content(text))
     }
 
     async fn tool_zoom(&mut self, args: &Value) -> Result<Vec<Value>> {
@@ -6597,6 +6867,8 @@ impl ClientSession {
             };
             let refusal = if button != MouseButton::Left && explicit_action.is_none() {
                 "only the left button maps to an AT-SPI action".to_string()
+            } else if is_visual_role(&el.role) {
+                "it is a label read from the picture".to_string()
             } else if el.bus.is_empty() {
                 "element has no AT-SPI identity".to_string()
             } else {
@@ -7151,6 +7423,8 @@ impl ClientSession {
                     "`{}` is a password field; the write cannot be verified without reading it",
                     el.name
                 ))
+            } else if is_visual_role(&el.role) {
+                Err("it is a label read from the picture".to_string())
             } else if el.bus.is_empty() {
                 Err("element has no AT-SPI identity".to_string())
             } else {
@@ -7397,7 +7671,7 @@ impl ClientSession {
                 .await?;
             vec![json!({
                 "type": "text",
-                "text": format!("Typed {} ASCII chars via /dev/uinput", text.chars().count())
+                "text": format!("Typed {} ASCII chars with {}", text.chars().count(), if self.daemon.on_virtual_screen() { "the virtual keyboard" } else { "/dev/uinput" })
             })]
         };
         if submit {
@@ -7764,6 +8038,34 @@ fn parse_button(args: &Value) -> Result<MouseButton> {
 
 /// Fast 64-bit FNV-1a sampled frame hash (~30 µs at 1080p) to report `visual=changed|unchanged`
 /// on consecutive screenshots of the same window (helpful for zero-AT-SPI2 canvases like Swing).
+/// Labels for a window without a usable tree, and the capture they came from if one was made.
+pub(super) struct BlindLabels {
+    pub labels: Vec<crate::a11y::element_map::UiElement>,
+    pub no_text: Option<String>,
+    pub picture: Option<RgbImage>,
+}
+
+/// A browser window that shows a page whose content is missing from the tree (an empty tab has no
+/// content to miss).
+fn page_is_missing(tree: &ElementMap, page_nodes: Option<usize>) -> bool {
+    page_nodes == Some(0)
+        && tree.elements().iter().any(|e| {
+            e.role == "combo box"
+                && e.name.to_lowercase().contains("enter address")
+                && e.value
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && !v.starts_with("about:"))
+        })
+}
+
+fn full_frame_hash(img: &RgbImage) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write_u32(img.width());
+    h.write(img.as_raw());
+    h.finish()
+}
+
 fn sampled_frame_hash(img: &RgbImage) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for dim in [img.width(), img.height()] {
@@ -7908,7 +8210,7 @@ fn upscale_rgb_nearest(src: &RgbImage, scale: u32) -> RgbImage {
 /// Fast fixed-point (8-bit fractional) bilinear downscaler for 3-channel `RgbImage`.
 /// Avoids generic per-pixel floating-point kernel overhead (~3-5 ms for 1920x1080 -> 1280x720)
 /// while keeping small UI text and icons crisp.
-fn resize_rgb_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+pub(crate) fn resize_rgb_bilinear(src: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
     let (sw, sh) = src.dimensions();
     if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 {
         return RgbImage::new(dst_w, dst_h);
@@ -8515,6 +8817,64 @@ mod tests {
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]); // JPEG SOI magic
         let png = encode_rgb_png(&img).unwrap();
         assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']); // PNG magic
+    }
+
+    #[test]
+    fn virtual_screen_refuses_what_belongs_on_the_users_screen() {
+        let no = |n: &str, a: Value, confirm| virtual_screen_refusal(n, &a, confirm).is_some();
+        assert!(no("desktop_request_screen", json!({}), false));
+        // `--confirm-before` clicks still need the user, a handover never does.
+        assert!(!no("desktop_request_screen", json!({"steps": []}), true));
+        assert!(no(
+            "desktop_request_screen",
+            json!({"mode": "handover"}),
+            true
+        ));
+        assert!(no("overlay_draw", json!({}), false));
+        assert!(no("overlay_bubble", json!({"anchor": "e1"}), false));
+        assert!(no(
+            "overlay_bubble",
+            json!({"anchor": {"x": 1, "y": 2}}),
+            false
+        ));
+        assert!(!no("overlay_bubble", json!({"anchor": "corner"}), false));
+        assert!(!no("overlay_bubble", json!({"text": "hi"}), false));
+        assert!(!no("desktop_press", json!({}), false));
+    }
+
+    #[test]
+    fn launch_takes_a_list_not_a_shell_line() {
+        assert_eq!(
+            parse_argv(&json!({"argv": ["gedit", "a b; rm x"]})).unwrap(),
+            ["gedit", "a b; rm x"]
+        );
+        for bad in [
+            json!({}),
+            json!({"argv": "gedit a"}),
+            json!({"argv": []}),
+            json!({"argv": [" "]}),
+            json!({"argv": ["a", 1]}),
+            json!({"argv": ["a\0b"]}),
+        ] {
+            assert!(parse_argv(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_is_neither_listed_nor_possible_on_the_users_desktop() {
+        let mut srv =
+            McpServer::with_state_dir(Box::new(DummyBackend), false, temp_state_dir("launch"));
+        let list = srv
+            .handle_request(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await
+            .unwrap();
+        assert!(!list.to_string().contains("desktop_launch"));
+        let r = srv
+            .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "desktop_launch", "arguments": {"argv": ["true"]}}}))
+            .await
+            .unwrap();
+        assert!(r.to_string().contains("Launch blocked:"), "{r}");
     }
 
     #[test]

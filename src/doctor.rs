@@ -98,6 +98,24 @@ pub async fn run_doctor() -> bool {
     ));
 
     checks.push(check_tool(
+        "Virtual screen (sway, optional)",
+        "sway",
+        false,
+        "Install `sway` for `serve --virtual-screen`, a screen of the agent's own (e.g. `sudo pacman -S sway` or `sudo apt install sway`).",
+    ));
+    for tool in ["dbus-daemon", "setpriv"] {
+        // Present on practically every distribution: worth a line only when missing.
+        if find_in_path("sway").is_some() && find_in_path(tool).is_none() {
+            checks.push(check_tool(
+                "Virtual screen helper",
+                tool,
+                false,
+                "`serve --virtual-screen` needs `dbus-daemon` (package dbus) and `setpriv` (package util-linux).",
+            ));
+        }
+    }
+
+    checks.push(check_tool(
         "saathi (optional companion)",
         "saathi",
         false,

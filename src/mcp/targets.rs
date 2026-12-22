@@ -377,6 +377,7 @@ impl ClientSession {
         let faked = self.daemon.pop_fake_walk();
         #[cfg(not(test))]
         let faked: Option<crate::a11y::element_map::ElementMap> = None;
+        let mut page_nodes = None;
         let mut elements = match faked {
             Some(m) => m,
             None => {
@@ -407,9 +408,16 @@ impl ClientSession {
                             .await?
                     }
                 };
+                page_nodes = snap.page_nodes;
                 snap.elements
             }
         };
+        if let Some(w) = target.as_ref()
+            && !self.daemon.vision_only()
+            && let Some(l) = self.labels_if_blind(w, &elements, page_nodes, None).await
+        {
+            elements = elements.with_labels(l.labels);
+        }
         let key = target
             .as_ref()
             .map_or_else(|| "all".to_string(), |w| w.id.clone());

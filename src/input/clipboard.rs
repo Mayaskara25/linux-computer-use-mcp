@@ -11,7 +11,9 @@ const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 fn has_non_empty_env(key: &str) -> bool {
-    std::env::var_os(key).is_some_and(|v| !v.is_empty())
+    // A virtual screen has its own Wayland clipboard.
+    (key == "WAYLAND_DISPLAY" && crate::screen::active().is_some())
+        || std::env::var_os(key).is_some_and(|v| !v.is_empty())
 }
 
 /// Best-effort read of the current clipboard as text (`wl-paste --no-newline --type text/plain;charset=utf-8`
@@ -40,7 +42,9 @@ async fn read_capped_command(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<String> {
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    crate::screen::apply_active(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -85,7 +89,9 @@ pub async fn copy_text(text: &str) -> Result<()> {
 }
 
 async fn copy_with_command(program: &str, args: &[&str], text: &str) -> Result<()> {
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    crate::screen::apply_active(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

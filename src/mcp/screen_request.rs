@@ -5683,6 +5683,7 @@ mod tests {
             handover_candidates: daemon.screen_requests.current_candidates(),
             pending_picker: Some(forged_offer),
             status: None,
+            own_screen: false,
         };
         std::fs::write(
             activity::state_file_path(&dir, std::process::id()),

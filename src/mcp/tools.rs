@@ -473,6 +473,26 @@ pub fn tool_definitions() -> &'static Value {
     })
 }
 
+/// `desktop_launch`, listed only when the server has a virtual screen.
+pub fn launch_tool_definition() -> Value {
+    json!({
+        "name": "desktop_launch",
+        "description": "Start a program on your own virtual screen and wait for its window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": observed(json!({
+                "argv": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Program and arguments, e.g. [\"gedit\", \"/home/me/a.txt\"]; no shell."
+                },
+                "wait_ms": { "type": "integer", "description": "Max wait for the window (10000)." }
+            })),
+            "required": ["argv"]
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

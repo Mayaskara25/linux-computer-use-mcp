@@ -1,6 +1,6 @@
 [package]
 name = "linux-desktop-mcp"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 description = "Native Computer-Use MCP server for Linux & Wayland using live AT-SPI2 accessibility trees and direct /dev/uinput virtual input"
 license = "MIT"
@@ -27,6 +27,8 @@ smithay-client-toolkit = { version = "0.21", default-features = false }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1", features = ["rt", "net", "process", "io-util", "io-std", "time", "macros", "signal", "sync"] }
 wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]

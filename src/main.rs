@@ -14,6 +14,7 @@ use linux_desktop_mcp::input::MouseButton;
 use linux_desktop_mcp::input::clipboard;
 use linux_desktop_mcp::input::uinput::{UinputDriver, is_direct_typeable};
 use linux_desktop_mcp::mcp::{McpServer, call_unix_socket, default_socket_path};
+use linux_desktop_mcp::screen;
 use linux_desktop_mcp::session_lock;
 use linux_desktop_mcp::types::Rect;
 use linux_desktop_mcp::vision::som;
@@ -193,6 +194,18 @@ enum Commands {
         /// Disable learned per-app measurement profiles (also: LINUX_DESKTOP_MCP_NO_PROFILES=1).
         #[arg(long)]
         no_profiles: bool,
+
+        /// Give the agent a screen of its own (a headless sway) instead of your desktop: it opens
+        /// programs there with `desktop_launch`, and your pointer, focus and clipboard stay yours.
+        /// Watch it with `linux-desktop-mcp screen view`. Not a sandbox: programs run as you.
+        #[arg(long, num_args = 0..=1, default_missing_value = "default", value_name = "WxH")]
+        virtual_screen: Option<String>,
+    },
+
+    /// List, watch or use the virtual screens of running servers (`serve --virtual-screen`)
+    Screen {
+        #[command(subcommand)]
+        action: ScreenAction,
     },
 
     /// Draw the screen-in-use border (blue = observing, orange = controlling, red = stopped).
@@ -259,6 +272,30 @@ enum Commands {
         /// open it; the printed line then includes the path
         #[arg(long)]
         image_out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScreenAction {
+    /// Show the running virtual screens
+    List,
+
+    /// Watch a virtual screen in a window (view only)
+    View {
+        /// Server pid from `screen list` (needed only when several are running)
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+
+    /// Start a program on a virtual screen yourself, e.g. `screen launch -- gedit notes.txt`
+    Launch {
+        /// Server pid from `screen list` (needed only when several are running)
+        #[arg(long)]
+        pid: Option<u32>,
+
+        /// Program and arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
     },
 }
 
@@ -518,6 +555,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             lease_max_ms,
             confirm_before,
             no_profiles,
+            virtual_screen,
         } => {
             if lease_max_ms == 0
                 || lease_max_ms > linux_desktop_mcp::mcp::screen_request::HARD_LEASE_MAX_MS
@@ -527,6 +565,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     linux_desktop_mcp::mcp::screen_request::HARD_LEASE_MAX_MS
                 );
             }
+            // Kept until the server ends; dropping it closes the screen and everything on it.
+            let _screen = match virtual_screen {
+                Some(size) => {
+                    if !allow_workspace.is_empty() {
+                        bail!(
+                            "--allow-workspace is for your own desktop; a server with --virtual-screen never touches it"
+                        );
+                    }
+                    let (w, h) = screen::parse_size(&size)?;
+                    Some(screen::VirtualScreen::start(w, h).context("--virtual-screen")?)
+                }
+                None => None,
+            };
+            let on_screen = _screen.is_some();
             let mut server = McpServer::new(read_only)?;
             server.set_lease_max_ms(lease_max_ms);
             if let Some(spec) =
@@ -539,7 +591,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             let (ws_explicit, raw_allowed) = if !allow_workspace.is_empty() {
                 (true, allow_workspace)
-            } else if let Ok(env_val) = std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES") {
+            } else if let (false, Ok(env_val)) = (
+                on_screen,
+                std::env::var("LINUX_DESKTOP_MCP_ALLOW_WORKSPACES"),
+            ) {
                 (true, vec![env_val])
             } else {
                 (false, Vec::new())
@@ -584,6 +639,39 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             server.shutdown();
             result?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Screen { action } => {
+            match action {
+                ScreenAction::List => {
+                    let all = screen::list()?;
+                    if all.is_empty() {
+                        out_line("No virtual screens are running.");
+                    }
+                    for s in all {
+                        out_line(&format!(
+                            "pid {}  {}x{}  {}",
+                            s.pid,
+                            s.width,
+                            s.height,
+                            s.runtime_dir.display()
+                        ));
+                    }
+                }
+                ScreenAction::View { pid } => {
+                    linux_desktop_mcp::screen_view::run(&screen::pick(pid)?)?;
+                }
+                ScreenAction::Launch { pid, argv } => {
+                    let env = screen::pick(pid)?;
+                    let (child, log) = env.launch_detached(&argv)?;
+                    out_line(&format!(
+                        "Started `{}` (pid {child}) on the virtual screen of pid {}. Its output goes to {}.",
+                        argv[0],
+                        env.pid,
+                        log.display()
+                    ));
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Overlay => {

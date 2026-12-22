@@ -88,6 +88,8 @@ pub fn role_abbrev(role: &str) -> &str {
         "heading" => "h",
         "table row" => "row",
         "table cell" => "cell",
+        VISUAL_TEXT => "ocr",
+        VISUAL_ICON => "ico",
         other => other,
     }
 }
@@ -402,8 +404,18 @@ fn priority(el: &UiElement) -> u8 {
 fn keeps_unnamed(role: &str) -> bool {
     matches!(
         role_abbrev(role),
-        "in" | "pwd" | "cmb" | "sld" | "spin" | "chk" | "rad" | "sw" | "tgl"
+        "in" | "pwd" | "cmb" | "sld" | "spin" | "chk" | "rad" | "sw" | "tgl" | "ico"
     )
+}
+
+/// Role of a text line read from the picture (`vision::labels`).
+pub const VISUAL_TEXT: &str = "visual text";
+/// Role of an icon-sized shape found in the picture.
+pub const VISUAL_ICON: &str = "visual icon";
+
+/// A label read from pixels: there is no accessibility object behind it.
+pub fn is_visual_role(role: &str) -> bool {
+    matches!(role, VISUAL_TEXT | VISUAL_ICON)
 }
 
 /// Static, text-bearing roles (dropped by `interactive_only`, lowest budget priority).
@@ -666,7 +678,8 @@ pub fn role_matches(role: &str, want: &str) -> bool {
         "link" => "lnk",
         other => other,
     };
-    role_abbrev(role) == want || role.to_ascii_lowercase() == want
+    // Pixels don't tell a button from a link, so a label read from them fits any role.
+    role == VISUAL_TEXT || role_abbrev(role) == want || role.to_ascii_lowercase() == want
 }
 
 /// Case-insensitive name match against an ASCII-lowercase `want`: substring, or equality if `exact`.
@@ -705,6 +718,12 @@ impl ElementMap {
             index,
             modals: Vec::new(),
         }
+    }
+
+    /// Add labels read from the picture; IDs are assigned afterwards ([`IdRegistry::assign`]).
+    pub fn with_labels(mut self, labels: Vec<UiElement>) -> Self {
+        self.elements.extend(labels);
+        self
     }
 
     pub fn with_modals(mut self, modals: Vec<String>) -> Self {

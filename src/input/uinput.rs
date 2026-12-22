@@ -9,11 +9,41 @@ use evdev::{
 };
 
 use crate::input::MouseButton;
+use crate::input::virtual_input::{self, VirtualKeyboard, VirtualPointer};
 use crate::types::Rect;
 
 /// Default settle time after `UI_DEV_CREATE` so udev / libinput / compositor register
 /// the newly created virtual devices before the first event is emitted.
 pub const DEFAULT_DEVICE_SETTLE_MS: u64 = 120;
+
+/// The user's desktop (`/dev/uinput`), or the virtual screen's own devices.
+enum PointerDevice {
+    Uinput(VirtualDevice),
+    Screen(VirtualPointer),
+}
+
+impl PointerDevice {
+    fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+        match self {
+            Self::Uinput(d) => d.emit(events),
+            Self::Screen(d) => d.emit(events),
+        }
+    }
+}
+
+enum KeyboardDevice {
+    Uinput(VirtualDevice),
+    Screen(VirtualKeyboard),
+}
+
+impl KeyboardDevice {
+    fn emit(&mut self, events: &[InputEvent]) -> std::io::Result<()> {
+        match self {
+            Self::Uinput(d) => d.emit(events),
+            Self::Screen(d) => d.emit(events),
+        }
+    }
+}
 
 /// Pure-Rust `/dev/uinput` virtual absolute pointer + US keyboard driver.
 ///
@@ -21,8 +51,8 @@ pub const DEFAULT_DEVICE_SETTLE_MS: u64 = 120;
 /// individual clicks, drags, scrolls, and keystrokes execute in sub-millisecond time
 /// with zero `udev`/`libinput` re-enumeration overhead.
 pub struct UinputDriver {
-    pointer: VirtualDevice,
-    keyboard: VirtualDevice,
+    pointer: PointerDevice,
+    keyboard: KeyboardDevice,
     bounds: Rect,
     /// Precomputed panic-stop file path (`<dir>/STOP`) checked between multi-step inputs.
     stop_file: Option<PathBuf>,
@@ -46,13 +76,13 @@ const LONG_PRESS_STOP_POLL_MS: u64 = 50;
 /// RAII guard that synchronously releases a held pointer button (`value = 0`) if dropped
 /// early (e.g. when an async future is cancelled mid-sleep or on error).
 struct PointerButtonGuard<'a> {
-    pointer: &'a mut VirtualDevice,
+    pointer: &'a mut PointerDevice,
     key: Key,
     active: bool,
 }
 
 impl<'a> PointerButtonGuard<'a> {
-    fn press(pointer: &'a mut VirtualDevice, key: Key) -> Result<Self> {
+    fn press(pointer: &'a mut PointerDevice, key: Key) -> Result<Self> {
         pointer
             .emit(&[InputEvent::new(EventType::KEY, key.code(), 1)])
             .context("Failed to emit pointer button press")?;
@@ -90,12 +120,12 @@ impl Drop for PointerButtonGuard<'_> {
 /// RAII guard that synchronously releases any pressed keyboard keys/modifiers in reverse
 /// order if dropped early (e.g. on async cancellation mid-sleep).
 struct KeyboardKeysGuard<'a> {
-    keyboard: &'a mut VirtualDevice,
+    keyboard: &'a mut KeyboardDevice,
     pressed: Vec<Key>,
 }
 
 impl<'a> KeyboardKeysGuard<'a> {
-    fn new(keyboard: &'a mut VirtualDevice, capacity: usize) -> Self {
+    fn new(keyboard: &'a mut KeyboardDevice, capacity: usize) -> Self {
         Self {
             keyboard,
             pressed: Vec::with_capacity(capacity),
@@ -180,6 +210,18 @@ impl UinputDriver {
             bail!("Desktop bounds must have non-zero width and height");
         }
 
+        // On a virtual screen `/dev/uinput` is never opened: it would move the user's pointer.
+        if let Some(env) = crate::screen::active() {
+            let (pointer, keyboard) = virtual_input::connect(env, (bounds.width, bounds.height))?;
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+            return Ok(Self {
+                pointer: PointerDevice::Screen(pointer),
+                keyboard: KeyboardDevice::Screen(keyboard),
+                bounds,
+                stop_file: None,
+            });
+        }
+
         let max_x = i32::try_from(bounds.width.saturating_sub(1))
             .context("Desktop width exceeds i32::MAX")?;
         let max_y = i32::try_from(bounds.height.saturating_sub(1))
@@ -224,8 +266,8 @@ impl UinputDriver {
         }
 
         Ok(Self {
-            pointer,
-            keyboard,
+            pointer: PointerDevice::Uinput(pointer),
+            keyboard: KeyboardDevice::Uinput(keyboard),
             bounds,
             stop_file: None,
         })

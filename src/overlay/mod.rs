@@ -165,7 +165,9 @@ fn idle_badge(agg: &Aggregate, now_ms: u64) -> Option<BadgeSpec> {
             (DONE_BADGE_RGB, with_line("Agent finished", what))
         }
         StatusPhase::Thinking { quiet_ms } => {
-            let head = if live.status.background {
+            let head = if agg.own_screen {
+                "Agent thinking (on its own screen)"
+            } else if live.status.background {
                 "Agent thinking (in background)"
             } else {
                 "Agent thinking"
@@ -4047,6 +4049,7 @@ mod tests {
             handover_candidates: Vec::new(),
             pending_pickers: Vec::new(),
             status: None,
+            own_screen: false,
         }
     }
 
@@ -4623,6 +4626,7 @@ mod tests {
             handover_candidates: vec![c1.clone()],
             pending_picker: Some(offer1.clone()),
             status: None,
+            own_screen: false,
         };
         let sf2 = crate::activity::StateFile {
             pid: 99,
@@ -4638,6 +4642,7 @@ mod tests {
             handover_candidates: vec![c2.clone()],
             pending_picker: Some(offer2.clone()),
             status: None,
+            own_screen: false,
         };
         let combined = crate::activity::aggregate_files(&[sf1, sf2], false, |_| true);
         assert_eq!(combined.pending_pickers.len(), 2);

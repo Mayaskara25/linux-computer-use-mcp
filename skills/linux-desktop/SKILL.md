@@ -75,15 +75,28 @@ delete, publish). Do those only if the user asked for them.
 Wait for the thing itself: `desktop_wait_for`, or `expect` on the step that causes it. Use `desktop_wait` only
 if there is nothing to look for. Windows can be waited for with `appears`, `disappears` or `focused`.
 
-## When an app shows no elements (canvas, games, some Java and image editors)
+## When an app shows no elements (canvas, games, terminals, some Java apps)
 
-1. `desktop_snapshot` with `include_screenshot: true`, then click with `x`, `y` and `coord_space: "screenshot"`.
-2. For small detail, `desktop_zoom` into that region. Don't take a bigger screenshot.
-3. Prefer keyboard shortcuts and typed values to dragging and menus; they need no aiming.
-4. Batch the steps you are sure of (open dialog, type value, Enter) and look once at the end.
+The snapshot then reads the picture by itself: `ocr` items are text, `ico` items are icons, both marked on the attached
+screenshot. Press them by name or ID like any element. For the rest:
+
+1. Click what isn't labelled with `x`, `y` and `coord_space: "screenshot"`; `desktop_zoom` shows small detail.
+2. Prefer keyboard shortcuts and typed values to dragging and menus; they need no aiming.
+3. Batch the steps you are sure of (open dialog, type value, Enter) and look once at the end.
 
 Chromium and Electron apps expose their pages only when started with `--force-renderer-accessibility`. If the
 page is empty, tell the user or carry on by screenshot.
+
+## If you have `desktop_launch`: a screen of your own
+
+Then this server works on a hidden screen, not on the user's desktop. Their open windows aren't there.
+
+- Open what you need: `desktop_launch {"argv": ["gimp", "/home/me/photo.png"]}`. The first snapshot comes back with it.
+- Real input and screenshots always work, so never ask for the screen. Windows are stacked; `desktop_focus` switches.
+- Browser: use a separate profile, `["firefox", "--no-remote", "--profile", "<folder>", "<url>"]`. The user's own is locked while
+  their browser runs, and logins aren't in the new one.
+- Programs use the user's real files. An editor may reopen their unsaved draft: open a new document, don't type into it.
+- Save your work: everything closes when the session ends.
 
 ## When background input doesn't take
 

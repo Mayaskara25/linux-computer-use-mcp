@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod uinput;
+pub mod virtual_input;
 
 use std::str::FromStr;
 

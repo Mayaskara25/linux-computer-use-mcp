@@ -10,6 +10,8 @@
 ## Highlights
 
 - **Semantic UI first, vision fallback when needed:** reads AT-SPI2 accessibility trees so agents target `"Save"` by name/role instead of guessing pixels, with screenshot + zoom + optional `tesseract` OCR for canvas apps.
+- **A screen of its own (`serve --virtual-screen`):** the agent opens and uses apps on a hidden screen while you keep working; watch it with `linux-desktop-mcp screen view`.
+- **Apps without an accessibility tree:** text and icons are read from the picture and become clickable elements like any other.
 - **Native input, no root daemon:** real keyboard/mouse events via `/dev/uinput` (`0.00 px` pointer error verified on Hyprland) using a seat-local `uaccess` rule.
 - **Built-in safety & visibility UX:** live `wlr-layer-shell` screen border (observing / controlling / asking / stopped), interactive **handover** mode, Waybar status module, workspace confinement, lock-screen guard, and a global **panic-stop** hotkey.
 - **Fast, tiny Rust binary:** ~3.4 MB stripped binary, zero Python/GI dependencies, `< 1 ms` warm AT-SPI2 snapshots, and optional warm UNIX-socket daemon mode.
@@ -58,9 +60,10 @@ linux-desktop-mcp skill --install
 
 ## Documentation
 
+- **[Virtual screen](docs/SETUP.md#virtual-screen)** — give the agent a screen of its own, so it never touches yours.
 - **[Setup, Daemon Mode & Toolkit Tips](docs/SETUP.md)** — prebuilt binaries, Arch `PKGBUILD`, `--read-only` / `--allow-workspace` flags, warm UNIX-socket daemon, and Chromium/Qt accessibility flags.
 - **[Safety, Overlay, Waybar & Handover](docs/SAFETY.md)** — screen-in-use border states, Waybar config, handover mode, and panic-stop keybindings.
-- **[MCP Tools Reference](docs/TOOLS.md)** — all 25 tools, name targets, `desktop_batch` patterns, and vision fallback.
+- **[MCP Tools Reference](docs/TOOLS.md)** — all tools, name targets, `desktop_batch` patterns, and vision fallback.
 - **[Benchmarks](BENCHMARKS.md)** · **[Testing & App Matrix](docs/TESTING.md)** · **[Contributing](CONTRIBUTING.md)** · **[Changelog](CHANGELOG.md)** · **[Security](SECURITY.md)**
 
 ---

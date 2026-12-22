@@ -306,6 +306,7 @@ pub(crate) async fn capture_with_grim(
 
 async fn run_grim(args: &[String]) -> Result<RgbImage> {
     let mut cmd = Command::new("grim");
+    crate::screen::apply_active(&mut cmd);
     cmd.kill_on_drop(true);
     cmd.args(args).args(["-t", "ppm", "-"]);
 

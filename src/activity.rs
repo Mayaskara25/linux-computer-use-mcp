@@ -218,6 +218,9 @@ pub struct StateFile {
     pub pending_picker: Option<PickerOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
+    /// The agent works on a virtual screen of its own, not on the user's.
+    #[serde(default)]
+    pub own_screen: bool,
 }
 
 /// Combined view over all live server processes.
@@ -239,6 +242,8 @@ pub struct Aggregate {
     pub pending_pickers: Vec<PickerOffer>,
     /// Task status to show: the busiest process's own, else the most recently active one's.
     pub status: Option<LiveStatus>,
+    /// The process shown works on its own virtual screen.
+    pub own_screen: bool,
 }
 
 impl Aggregate {
@@ -254,6 +259,7 @@ impl Aggregate {
             handover_candidates: Vec::new(),
             pending_pickers: Vec::new(),
             status: None,
+            own_screen: false,
         }
     }
 }
@@ -332,6 +338,9 @@ fn aggregate_files_by(
             latest_status = Some(b);
         }
     }
+    agg.own_screen = latest_status
+        .or(best.map(|(_, f)| f))
+        .is_some_and(|f| f.own_screen);
     agg.status = latest_status.and_then(|f| {
         f.status.as_ref().map(|s| LiveStatus {
             pid: f.pid,
@@ -698,6 +707,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
             | "desktop_scroll"
             | "desktop_type"
             | "desktop_hotkey"
+            | "desktop_launch"
     )
 }
 
@@ -793,6 +803,7 @@ struct Inner {
     read_only: bool,
     publish: AtomicBool,
     spawn_overlay: AtomicBool,
+    own_screen: AtomicBool,
     notify: Arc<Notify>,
     data: Mutex<Data>,
 }
@@ -827,6 +838,7 @@ impl Inner {
             handover_candidates: d.handover_candidates.clone(),
             pending_picker: d.pending_picker.clone(),
             status: d.status.clone(),
+            own_screen: self.own_screen.load(Ordering::Relaxed),
         };
         if let Err(err) = write_state_file_direct(&self.dir, &file) {
             eprintln!("linux-desktop-mcp: activity state write failed: {err:#}");
@@ -969,6 +981,7 @@ impl ActivityTracker {
             read_only,
             publish: AtomicBool::new(publish),
             spawn_overlay: AtomicBool::new(spawn_overlay),
+            own_screen: AtomicBool::new(false),
             notify: Arc::new(Notify::new()),
             data: Mutex::new(Data {
                 state: State::Idle,
@@ -1031,6 +1044,15 @@ impl ActivityTracker {
             .store(spawn_overlay, Ordering::Relaxed);
     }
 
+    /// All work happens on a virtual screen: never a border or a handover offer on the user's.
+    pub fn set_own_screen(&self) {
+        self.inner.own_screen.store(true, Ordering::Relaxed);
+    }
+
+    fn own_screen(&self) -> bool {
+        self.inner.own_screen.load(Ordering::Relaxed)
+    }
+
     pub fn check_stop(&self) -> Result<()> {
         check_stop(&self.inner.dir)
     }
@@ -1049,6 +1071,7 @@ impl ActivityTracker {
             let mut d = inner.lock();
             d.busy += 1;
             let want = match activity {
+                _ if inner.own_screen.load(Ordering::Relaxed) => State::Background,
                 Activity::Background => State::Background,
                 Activity::Observing => State::Observing,
                 Activity::Controlling => State::Controlling,
@@ -1155,6 +1178,9 @@ impl ActivityTracker {
 
     /// Publish the current daemon's connected sessions with a window (for the `handover` picker).
     pub fn set_handover_candidates(&self, candidates: Vec<HandoverCandidate>) {
+        if self.own_screen() {
+            return;
+        }
         let mut d = self.inner.lock();
         if d.handover_candidates == candidates {
             return;
@@ -1211,7 +1237,7 @@ impl ActivityTracker {
             }
         };
         next.action = sanitize_note(words);
-        next.background = kind == Activity::Background;
+        next.background = kind == Activity::Background || self.own_screen();
         d.status_session = session;
         if d.status.as_ref() != Some(&next) {
             d.status = Some(next);
@@ -1379,6 +1405,7 @@ mod tests {
             handover_candidates: Vec::new(),
             pending_picker: None,
             status: None,
+            own_screen: false,
         }
     }
 
@@ -1386,6 +1413,23 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ldm-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn work_on_a_virtual_screen_is_never_shown_as_use_of_the_users() {
+        let dir = std::env::temp_dir().join(format!("ldm-own-screen-{}", std::process::id()));
+        let t = ActivityTracker::new(dir.clone(), false, false, false);
+        t.set_own_screen();
+        t.set_publish(true);
+        let _g = t.begin(Activity::Controlling, "gimp");
+        t.track_action(1, "Clicking", Activity::Controlling);
+        let agg = aggregate(&dir);
+        assert_eq!(agg.state, State::Background);
+        assert!(agg.own_screen);
+        assert!(agg.status.unwrap().status.background);
+        drop(_g);
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1496,6 +1540,7 @@ mod tests {
             handover_candidates: Vec::new(),
             pending_picker: None,
             status: None,
+            own_screen: false,
         };
         std::fs::write(&mismatched_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
 
@@ -1514,6 +1559,7 @@ mod tests {
             handover_candidates: Vec::new(),
             pending_picker: None,
             status: None,
+            own_screen: false,
         };
         write_state_file(&dir, &valid).unwrap();
 

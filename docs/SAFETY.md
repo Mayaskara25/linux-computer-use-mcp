@@ -65,6 +65,16 @@ When an agent working on a hidden workspace needs ongoing real input (e.g., a fi
 - **User offers:** run `linux-desktop-mcp handover` to open the session-picker card on the overlay and click the session you want to hand over to.
 - **Take back anytime:** click **Take back** on the overlay badge or run `linux-desktop-mcp takeback`. Moving the mouse does not end a handover. Every end path (`done: true`, take-back, estimate + 15 s grace, panic stop, screen lock, disconnect, or window close) automatically restores your workspace, focused window, and pointer position. `--confirm-before` still gates Publish/Save/Post clicks during a handover.
 
+## Virtual Screen
+
+With `serve --virtual-screen` the agent works on a hidden screen and never sends input to yours. The badge on your screen still
+says so while it works. The panic stop, the lock-screen guard and `--read-only` apply there unchanged, and `--confirm-before`
+still asks you. Watch it any time with `linux-desktop-mcp screen view`. It separates screens, not permissions: programs there
+run as you and can read and change your files.
+
+In apps without an accessibility tree, `--confirm-before` recognises a button by the text read from the picture. A misread or
+icon-only button isn't recognised, so don't rely on it there.
+
 ## Panic Stop
 
 `linux-desktop-mcp stop` creates a `STOP` file; every mutating tool in every running server immediately fails until you run `linux-desktop-mcp resume`. This is checked between `desktop_batch` actions, on every drag step (releasing held mouse buttons), and every 32 characters of long typing. Read-only tools keep working.

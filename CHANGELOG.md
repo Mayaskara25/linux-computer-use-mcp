@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Virtual screen** (`serve --virtual-screen[=1280x800]`): the agent gets a screen of its own, a headless `sway` with a
+  separate session bus, accessibility tree, pointer, focus and clipboard. Your desktop isn't touched, no
+  `/dev/uinput` is used, and every app is visible to real input and screenshots, so no screen requests are needed.
+  It ends with the server, also after a crash. Needs `sway`. It is not a sandbox: programs run as you.
+- **`desktop_launch`**: starts a program on the virtual screen (an argument list, never a shell) and waits for its
+  window. Listed only when there is a virtual screen.
+- **`linux-desktop-mcp screen list | view | launch`**: `view` watches a virtual screen in a window, without input or
+  network.
+- **Labels for apps without an accessibility tree**: a snapshot that finds nothing usable now reads the window's picture
+  and lists its text (`ocr`, with `tesseract`) and icons (`ico`) as elements, marked on the attached screenshot.
+  They work like others: `desktop_press` by ID or by name, `desktop_wait_for`, diffs.
+- `doctor` checks for `sway`.
+
+### Fixed
+- **Firefox element positions** were shifted by the margin of its window shadow (20 px) where the compositor tiles the
+  window without one, so real clicks could miss.
+
+### Known issues
+- On desktops that draw the mouse pointer into screenshots, a pointer resting on the window is listed as an icon.
+- The virtual screen has been tested on a Hyprland host only.
+
 ## [0.4.2] - 2026-12-22
 
 ### Added

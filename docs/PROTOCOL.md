@@ -57,7 +57,7 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
 
 ### Response `[0.3]`
 Fields that depend on the machine are `"*"` here (it matches anything, see §7). Typical values: `backend` `"hyprland"`,
-`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` / `eventSettle` `true`, `version` `"0.4.2"`.
+`allowedWorkspaces` `["9"]`, `backgroundInput` / `cursorQuery` / `eventSettle` `true`, `version` `"0.5.0"`.
 ```json response
 {
   "jsonrpc": "2.0",
@@ -116,7 +116,7 @@ Tool execution or safety-guard rejections return a normal MCP tool result with `
 | Real input attempted by another session while a handover is active | `Input blocked: another session has an active screen handover` | `[0.4]` |
 | Canvas unavailable on this desktop | result `{ "supported": false }` (not an error) | `[0.4]` |
 | `--confirm-before` label on the clicked button (element name, or OCR under raw coordinates); approve it as a `desktop_request_screen` step. Keys are not gated | `Clicking ` … ` needs the user's approval first` | `[0.4]` |
-| `desktop_launch` command not allowed | `Launch blocked:` | `[0.5]` |
+| `desktop_launch` without a virtual screen | `Launch blocked:` | `[0.5]` |
 
 Example: an element id this session never received (ids are per session, §1.3):
 ```json request
@@ -132,7 +132,7 @@ Example: an element id this session never received (ids are per session, §1.3):
 | Read-only tools | allowed | allowed | allowed | n/a |
 | Pointer/keyboard input (uinput or virtual input) | refused | refused | refused | focused window (and target window when an element is named) |
 | `pointer: false` input (AT-SPI `Action` / `Selection` / `GrabFocus` / `EditableText`) | refused | refused | refused | **window owning the target element** (the window of the snapshot it came from; elements from an all-windows snapshot are refused) |
-| `desktop_launch` `[0.5]` | refused | refused | refused | n/a (allowlist, §4.2) |
+| `desktop_launch` `[0.5]` | refused | refused | refused | n/a (virtual screen only) |
 | `overlay_*` `[0.4]` | allowed (so a client can show why it stopped) | refused, and existing items are hidden | allowed (no input reaches apps) | n/a |
 
 On a virtual screen `[0.5]` the same rows apply. The host's panic stop and the host's session lock also block virtual-screen input.
@@ -186,7 +186,7 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 | `desktop_hotkey` | `keys: ["ctrl", "s"]`. | `[0.2.1 live]` |
 | `desktop_batch` | Up to 20 ordered `{ tool, args, expect? }` steps with `step_delay_ms` and single trailing observation. | `[0.2.1 live]` |
 | `desktop_request_screen` | Ask user for a short screen lease (`steps`) or interactive handover (`mode: "handover"`, `estimate_s`) on an allowed window; poll/cancel, update `estimate_s`, or end (`done: true`) via `request_id`. | `[0.4]` |
-| `desktop_launch` | `argv: ["firefox", "--new-window"]`, `wait_window?: bool`, `timeout_ms?`. | `[0.5]` |
+| `desktop_launch` | `argv: ["firefox", "--new-window"]`, `wait_ms?` (default 10000). Listed only when `capabilities.desktop.launch` is `true`. | `[0.5]` |
 
 **Input modes `[0.3.1]`:** `desktop_press`, `desktop_type` and element `desktop_focus` take `pointer?: bool`.
 - Omitted (auto, the default): with an element, the AT-SPI path runs first, in the background (action/Selection, `EditableText`, `GrabFocus`). If the app refuses it, the snapshot's window is focused, the focus is verified, and real input follows in the same call; the reply ends with `(auto: background input refused: …)`. A window on a hidden workspace is never focused: the call fails with `hidden workspace` (suggesting `desktop_request_screen`) and no input is sent. A press with an explicit `action` never falls back to a click. Without an element, input is real, as before.
@@ -222,7 +222,7 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 {"request_id": "r3", "status": "done", "results": [{"step": 1, "tool": "desktop_press", "ok": true, "output": "Clicked Left at (120, 45)"}], "lease_ms": 640, "note": "Lease completed and screen restored."}
 ```
 
-**`desktop_launch` `[0.5]`:** only available when `capabilities.desktop.launch` is `true`: always inside `--virtual-screen`, and on the host only for programs named with `serve --allow-launch <name>` (matched against `argv[0]`). `argv` is executed directly, never through a shell. Otherwise: `Launch blocked:`.
+**`desktop_launch` `[0.5]`:** only available when `capabilities.desktop.launch` is `true`: on a server with `--virtual-screen` that isn't `--read-only`. Never on the host. `argv` is executed directly, never through a shell. Otherwise: `Launch blocked:`.
 
 **Task status `[0.4.1]`:** `desktop_status { "note"?, "done"?, "stay"? }` tells the user what the agent is doing. It sends no input and works in read-only mode.
 - `note` is flattened to one line of at most 80 characters and stays on the badge until the next note, `done`, or the session's disconnect. One of `note` and `done: true` is required.
@@ -318,12 +318,15 @@ Events are best-effort: a slow client whose send buffer is full loses events rat
 
 ## 6. Virtual Screen `[0.5]`
 
-`serve --virtual-screen` (or `linux-desktop-mcp screen start`) runs an unprivileged headless wlroots compositor as `WAYLAND_DISPLAY=wayland-saathi`. Sessions on that daemon see `capabilities.desktop.virtualScreen: true` and:
+`serve --virtual-screen[=WxH]` runs a headless `sway` with its own runtime directory (`$XDG_RUNTIME_DIR/ldm-screen-<pid>`), D-Bus session and accessibility bus, for as long as the server lives. Sessions on that daemon see `capabilities.desktop.virtualScreen: true`, `backend: "virtual-screen"` and:
 - all input goes through `zwlr_virtual_pointer_v1` / `zwp_virtual_keyboard_v1` on that display (never `/dev/uinput`), so the host pointer, focus and clipboard are untouched;
 - screenshots, OCR and zoom capture the virtual display only;
 - `desktop_launch` is enabled, starting programs on the virtual display;
 - the host shows an indicator while the virtual screen is being controlled (ROADMAP safety invariant 3);
-- `screen view` exposes the display through a viewer bridge bound to a Unix socket or `127.0.0.1` only, never another interface.
+- `desktop_request_screen` is refused as not needed (except step requests for `--confirm-before` clicks), and so are canvas items tied to a position (`overlay_text`, `overlay_image`, `overlay_draw`, a bubble anchored elsewhere than `"corner"`), which would draw on the host;
+- `linux-desktop-mcp screen view` shows the display in a host window: view only, no socket and no network.
+
+The virtual screen separates displays, not permissions: programs run as the same user with the same files.
 
 ---
 

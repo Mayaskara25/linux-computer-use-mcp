@@ -53,6 +53,11 @@ pub struct WindowEvent {
 #[async_trait]
 pub trait CompositorBackend: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether this is the server's own virtual screen: nobody else uses it, so there is no user to
+    /// interrupt, ask or give focus back to.
+    fn is_virtual_screen(&self) -> bool {
+        false
+    }
     async fn list_windows(&self) -> Result<Vec<WindowInfo>>;
     async fn focus_window(&self, window_id: &str) -> Result<()>;
     async fn capture_screen(&self, region: Option<Rect>) -> Result<RgbImage>;
@@ -209,6 +214,9 @@ fn select_kde_backend_from_probe(probe: Result<()>) -> Box<dyn CompositorBackend
 
 /// Instantiate the appropriate compositor backend for the current session.
 pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
+    if let Some(env) = crate::screen::active() {
+        return Ok(Box::new(wlroots::SwayBackend::for_screen(env)));
+    }
     match detect_compositor() {
         CompositorKind::Hyprland => Ok(Box::new(hyprland::HyprlandBackend::from_env()?)),
         CompositorKind::Sway => Ok(Box::new(wlroots::SwayBackend::new())),

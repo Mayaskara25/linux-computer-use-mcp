@@ -9,6 +9,8 @@ pub mod input;
 pub mod mcp;
 pub mod overlay;
 pub mod profiles;
+pub mod screen;
+pub mod screen_view;
 pub mod session_lock;
 pub mod setup;
 pub mod skill;

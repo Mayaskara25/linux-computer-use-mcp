@@ -38,6 +38,8 @@ enum SocketError {
 #[derive(Debug, Clone)]
 pub struct SwayBackend {
     socket_path: Option<PathBuf>,
+    /// Our own headless screen, not the user's desktop.
+    virtual_screen: bool,
 }
 
 impl Default for SwayBackend {
@@ -51,12 +53,26 @@ impl SwayBackend {
         let socket_path = env::var_os("SWAYSOCK")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        Self { socket_path }
+        Self {
+            socket_path,
+            virtual_screen: false,
+        }
+    }
+
+    /// The backend of our own virtual screen.
+    pub fn for_screen(env: &crate::screen::ScreenEnv) -> Self {
+        Self {
+            socket_path: Some(env.swaysock.clone()),
+            virtual_screen: true,
+        }
     }
 
     #[cfg(test)]
     fn with_socket_path(socket_path: Option<PathBuf>) -> Self {
-        Self { socket_path }
+        Self {
+            socket_path,
+            virtual_screen: false,
+        }
     }
 
     async fn send_i3_ipc(
@@ -126,6 +142,7 @@ impl SwayBackend {
         }
 
         let mut cmd = Command::new("swaymsg");
+        crate::screen::apply_active(&mut cmd);
         cmd.args(["-t", swaymsg_type, "--raw"]).kill_on_drop(true);
         let output = tokio::time::timeout(IPC_TIMEOUT, cmd.output())
             .await
@@ -149,6 +166,7 @@ impl SwayBackend {
         }
 
         let mut cmd = Command::new("swaymsg");
+        crate::screen::apply_active(&mut cmd);
         cmd.args(["-t", "command", "--", command])
             .kill_on_drop(true);
         let output = tokio::time::timeout(IPC_TIMEOUT, cmd.output())
@@ -284,6 +302,18 @@ fn collect_sway_windows(node: &Value, workspace: &str, out: &mut Vec<WindowInfo>
     }
 }
 
+/// The workspace each active output shows.
+fn parse_sway_visible_workspaces(outputs_json: &[u8]) -> Result<Vec<String>> {
+    let outputs: Vec<Value> =
+        serde_json::from_slice(outputs_json).context("Failed to parse swaymsg get_outputs JSON")?;
+    Ok(outputs
+        .iter()
+        .filter(|o| o.get("active").and_then(Value::as_bool).unwrap_or(false))
+        .filter_map(|o| o.get("current_workspace").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect())
+}
+
 fn parse_sway_bounds(outputs_json: &[u8]) -> Result<Rect> {
     let outputs: Vec<Value> =
         serde_json::from_slice(outputs_json).context("Failed to parse swaymsg get_outputs JSON")?;
@@ -326,7 +356,20 @@ fn parse_sway_bounds(outputs_json: &[u8]) -> Result<Rect> {
 #[async_trait]
 impl CompositorBackend for SwayBackend {
     fn name(&self) -> &'static str {
-        "sway"
+        if self.virtual_screen {
+            "virtual-screen"
+        } else {
+            "sway"
+        }
+    }
+
+    fn is_virtual_screen(&self) -> bool {
+        self.virtual_screen
+    }
+
+    async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+        let bytes = self.query_ipc_json(IPC_GET_OUTPUTS, "get_outputs").await?;
+        parse_sway_visible_workspaces(&bytes).map(Some)
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
