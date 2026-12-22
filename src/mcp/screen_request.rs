@@ -6299,16 +6299,29 @@ mod tests {
             .screen_requests
             .decide(&daemon, &gate_id, true)
             .unwrap();
-        let _ = call_tool(
-            &mut s1,
-            "desktop_request_screen",
-            json!({"request_id": gate_id, "wait_ms": 5000}),
-        )
-        .await;
-        let handle = takeback_task.lock().unwrap().take();
-        if let Some(h) = handle {
-            h.await.unwrap();
+        // The clock is paused but the lease also does real I/O (the session-lock check), so one long
+        // simulated wait can run out before the press happened: poll in short steps instead.
+        let mut status = String::new();
+        for _ in 0..200 {
+            let r = result_json(
+                &call_tool(
+                    &mut s1,
+                    "desktop_request_screen",
+                    json!({"request_id": gate_id, "wait_ms": 100}),
+                )
+                .await,
+            );
+            status = r["status"].as_str().unwrap_or_default().to_string();
+            if !matches!(status.as_str(), "pending" | "approved") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let handle = takeback_task.lock().unwrap().take();
+        handle
+            .unwrap_or_else(|| panic!("the press never fired the take back (status {status})"))
+            .await
+            .unwrap();
         // Final state MUST be the user's window (`0xuser`, workspace 1), NOT `0xagent` (workspace 9)!
         let m = mock.lock().unwrap();
         assert_eq!(

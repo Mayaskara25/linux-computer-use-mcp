@@ -1756,7 +1756,64 @@ impl A11yClient {
         let idx = get_index_in_parent(&self.conn, bus, path)
             .await
             .filter(|i| *i >= 0)?;
-        Some(self.select_and_verify(&pbus, ppath.as_str(), idx).await)
+        Some(
+            self.pick_combo_option(
+                (&gbus, gpath.as_str()),
+                (&pbus, ppath.as_str()),
+                idx,
+                (bus, path),
+            )
+            .await,
+        )
+    }
+
+    /// Choose option `idx` of a dropdown's `list`. GTK3 options are menu items: `Selection` only
+    /// highlights them (and reports success), their `click` is what commits the choice, also while
+    /// the dropdown is closed. Everything else goes through `Selection`.
+    async fn pick_combo_option(
+        &self,
+        combo: (&str, &str),
+        list: (&str, &str),
+        idx: i32,
+        option: (&str, &str),
+    ) -> bool {
+        let is_menu = get_role_name(&self.conn, list.0, list.1).await.as_deref() == Some("menu");
+        let click = if is_menu {
+            self.action_index(option.0, option.1, "click").await
+        } else {
+            None
+        };
+        let Some(click) = click else {
+            return self.select_and_verify(list.0, list.1, idx).await;
+        };
+        let want = get_name(&self.conn, option.0, option.1).await;
+        let before = get_name(&self.conn, combo.0, combo.1).await;
+        if !self.do_action_index(option.0, option.1, click).await {
+            return false;
+        }
+        // The dropdown is named after its current choice, unless the app gave it a label.
+        let mut now = before.clone();
+        for _ in 0..10 {
+            now = get_name(&self.conn, combo.0, combo.1).await;
+            if now == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if now != before {
+            return false;
+        }
+        // Unchanged: a label is fine, still showing another option is a failure.
+        for (b, p) in get_children(&self.conn, list.0, list.1)
+            .await
+            .unwrap_or_default()
+        {
+            let b = if b.is_empty() { list.0 } else { b.as_str() };
+            if get_name(&self.conn, b, p.as_str()).await == now {
+                return false;
+            }
+        }
+        true
     }
 
     /// Pick the option named `text` in a non-editable dropdown `(bus, combo)`: exact match
@@ -1820,7 +1877,17 @@ impl A11yClient {
             });
             if let Some(i) = pick {
                 let idx = i32::try_from(i).map_err(|_| "too many options".to_string())?;
-                if self.select_and_verify(&lbus, lpath.as_str(), idx).await {
+                let (obus, opath) = &opts[i];
+                let obus = if obus.is_empty() { &lbus } else { obus };
+                let picked = self
+                    .pick_combo_option(
+                        (bus, combo),
+                        (&lbus, lpath.as_str()),
+                        idx,
+                        (obus, opath.as_str()),
+                    )
+                    .await;
+                if picked {
                     return Ok(names[i].trim().to_string());
                 }
                 return Err(format!(
