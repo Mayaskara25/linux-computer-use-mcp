@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-22
+
 ### Added
 - **Agent skill** (`skills/linux-desktop/SKILL.md`), built into the binary: `linux-desktop-mcp skill` prints it and
   `linux-desktop-mcp skill --install` puts it into the skill folders of your agents.

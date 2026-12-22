@@ -123,6 +123,8 @@ them and are enforced in this binary, never left to clients such as `saathi`:
 - **0.4.1** (2026-12-22): KDE Plasma 6 backend (KWin scripting, ScreenShot2, KGlobalAccel), on-screen task status
   on every desktop (`desktop_status`), screenshots that wait out closing dialogs, typing into dialogs the agent
   just opened.
+- **0.4.2** (2026-12-22): the agent skill (`linux-desktop-mcp skill --install`) and GTK3 dropdowns that are really set
+  in the background.
 - **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
   "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 
