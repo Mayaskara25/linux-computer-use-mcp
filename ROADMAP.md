@@ -120,6 +120,9 @@ them and are enforced in this binary, never left to clients such as `saathi`:
   window, live compositor shortcuts refused), `--confirm-before` for Publish/Save/Post clicks, the companion
   canvas (`overlay_bubble`/`text`/`image`/`draw`/`clear` over `overlay.sock`), events (`desktop/subscribe`),
   `settle: "auto"`, learned app profiles, the background work badge, and hidden-Firefox fixes (YouTube upload).
+- **0.4.1** (2026-12-22): KDE Plasma 6 backend (KWin scripting, ScreenShot2, KGlobalAccel), on-screen task status
+  on every desktop (`desktop_status`), screenshots that wait out closing dialogs, typing into dialogs the agent
+  just opened.
 - **Carried over, now done:** Qt (VLC) and Chromium (Chrome) tested in live round 3 and listed in the README
   "Tested with"; round 3 confirmed the turn savings where nothing went wrong (a form in one batch call).
 
@@ -189,14 +192,13 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
   that open on the wrong workspace. Measurements only, no page text, titles or history; can be turned off.
 
 ### 0.4.x: follow-ups
-- **Done (unreleased): task status on screen** (`desktop_status`), which replaces the note idea below. The
+- **Done in 0.4.1: task status on screen** (`desktop_status`), which replaces the note idea below. The
   border and badge stay between calls, "finished" is shown and notified, and focus returns to the user.
 - ~~**Handover badge shows the agent's latest note:** during a handover the screen shows the agent's workspace,
   so the user can't read the agent's own terminal or chat (found in the 0.4.0 live checks, where instructions
   had to go through `overlay_bubble`). The badge gains one line with the agent's latest short status, set with
   `desktop_request_screen { "request_id", "note" }` (length-capped, plain text), next to the estimate.~~
-- **KDE Plasma backend** (pulled forward from 0.6, see [`docs/PLAN-kde.md`](docs/PLAN-kde.md)), if it is
-  ready before 0.5.
+- **Done in 0.4.1: KDE Plasma backend** (pulled forward from 0.6, see [`docs/PLAN-kde.md`](docs/PLAN-kde.md)).
 
 ### 0.5.0: isolated virtual screen
 Stack plan Milestone 4 (`saathi --screen virtual`).

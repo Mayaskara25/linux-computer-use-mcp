@@ -6,10 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
 ### Added
 - **KDE Plasma 6 (Wayland) backend (`src/backends/kde.rs`, `src/backends/kwin_scripts/`):** native KWin 6 backend using D-Bus scripting with `callDBus` callbacks (unique token multiplexing for concurrent calls, automatic stop/unload cleanup, and `NameOwnerChanged` recovery on KWin restart), 1-based virtual desktop mapping (`"all"` for pinned windows, comma-separated for multi-desktop windows so single-desktop allowlists refuse them), `move_window_to_workspace` without switching view, `focus_window` that unminimizes and switches desktops even under extreme focus-stealing prevention, live `window.opened`/`closed`/`focused` events, `org.kde.KWin.ScreenShot2` silent capture with strict portal fallback (only on authorization/unavailable errors, never masking real capture errors), and live `org.kde.kglobalaccel` shortcut confinement (including inactive `.desktop` launchers, failing closed on read errors).
 - **KDE `doctor` diagnostics & desktop entry:** added `KWin ScreenShot2`, `KGlobalAccel shortcuts`, and `Qt accessibility (KDE)` checks to `linux-desktop-mcp doctor`, plus `packaging/desktop/linux-desktop-mcp.desktop` (installed by `packaging/aur/PKGBUILD`).
-
 - **On-screen task status (`desktop_status`):** the border and a corner badge now stay while the agent
   thinks between calls, instead of vanishing 2 s after each action. The badge shows the agent's own few
   words (`note`), else its last action in plain words (never typed text). `done: true` shows a green
