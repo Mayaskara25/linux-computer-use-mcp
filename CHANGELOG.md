@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - **Qt5 dropdowns**: pressing an option that the app accepts but doesn't commit was reported as a success. It is now an
   error that says what the dropdown still shows.
+- Opening a Qt dropdown on a hidden workspace took the keyboard focus from the user for a moment. The press is now refused,
+  and the reply says to type the option's text instead.
 - A `filter` that matches nothing said that the window has no elements and advised a screenshot.
 - `near` failed when the text it names was itself one of the matches.
 - Pressing a table row that has no action names the button inside it.

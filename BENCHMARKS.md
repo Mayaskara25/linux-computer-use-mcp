@@ -146,4 +146,22 @@ Setup: a private nested Hyprland 0.57.2 per run, each server with its own offici
 `COMPUTER_USE_LINUX_HYPRLAND_BACKGROUND=1`, and `--allow-workspace 9 --no-overlay` for ours. Two runs at a time on one
 machine, in alternating order.
 
-The changes made because of these runs are in the changelog. They have not been measured yet.
+### After the fixes (2026-12-23)
+
+The changes made because of these runs are in the changelog. The same 36 runs of our server with them (commit `00267a2`):
+
+| | 0.5.0 | With the fixes |
+| :--- | ---: | ---: |
+| Tasks completed | 25 / 35 | 30 / 36 |
+| Qt5 orders | 1 / 3 | 3 / 3 |
+| Firefox form | 2 / 3 | 3 / 3 |
+| Firefox orders | 2 / 3 | 3 / 3 |
+| GTK4 form, Qt5 form | 0 / 6 | 0 / 6 |
+| Mean input tokens per run | 236k | 243k |
+| Median time | 19.6 s | 25.6 s |
+
+- The fixes were made for the failures seen in these same tasks, so 30 / 36 is not a fair number to hold against
+  `computer-use-linux`, which was not run again. Use the first table for that.
+- The times of the two days can't be compared: the machine was in use during the second round.
+- The two forms still need real input. Sending keys to the hidden window reaches both apps, but they don't report which
+  control has the focus there, so it would mean typing blind. On the virtual screen, real input is available.

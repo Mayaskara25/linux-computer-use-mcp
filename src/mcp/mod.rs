@@ -1695,6 +1695,27 @@ impl SharedDaemon {
         a11y.element_brief(bus, path).await.map(|b| b.checked)
     }
 
+    /// Action names of an AT-SPI element, empty when they can't be read.
+    async fn element_actions(&self, bus: &str, path: &str) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(fake) = self
+            .fake_atspi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return fake
+                .nodes
+                .get(path)
+                .map(|n| n.actions.clone())
+                .unwrap_or_default();
+        }
+        match self.ensure_a11y().await {
+            Ok(a11y) => a11y.list_actions(bus, path).await,
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// The current name of an AT-SPI element, `None` when it can't be read.
     async fn element_name(&self, bus: &str, path: &str) -> Option<String> {
         #[cfg(test)]
@@ -4428,6 +4449,30 @@ impl ClientSession {
         false
     }
 
+    /// Whether pressing `el` opens a Qt dropdown in a window on a hidden workspace. Its popup takes
+    /// the keyboard focus from the user, and the choice can't be committed there anyway.
+    async fn opens_hidden_qt_dropdown(&self, el: &UiElement) -> bool {
+        if el.role != "combo box" || self.in_screen_lease {
+            return false;
+        }
+        let (Ok(windows), Ok(Some(visible))) = tokio::join!(
+            self.daemon.backend.list_windows(),
+            self.daemon.backend.visible_workspaces()
+        ) else {
+            return false;
+        };
+        let hidden = windows.iter().any(|w| {
+            Some(w.id.as_str()) == self.window_key.as_deref() && !visible.contains(&w.workspace)
+        });
+        hidden
+            && self
+                .daemon
+                .element_actions(&el.bus, &el.path)
+                .await
+                .iter()
+                .any(|a| a.trim() == "ShowMenu")
+    }
+
     /// After a background press on a dropdown's option: the other option the dropdown still shows,
     /// if the press did not commit (Qt5 reports success and only highlights the item). `None` when
     /// it took, or when the dropdown isn't named after its choice, so nothing can be told.
@@ -7079,6 +7124,12 @@ impl ClientSession {
         if let (true, Some(id)) = (mode != InputMode::Real, el_id) {
             let el = self.element_for(id)?;
             self.check_target_window(prefetched).await?;
+            if self.opens_hidden_qt_dropdown(&el).await {
+                bail!(
+                    "`{}` was not opened: this is a Qt dropdown on a hidden workspace, and its list would take the keyboard focus from the user. No input was sent. Choose an option with desktop_type (its text, into the dropdown); if that is refused, it needs real input: do every other step first, then ask with desktop_request_screen",
+                    el.name
+                );
+            }
             if let (true, Some(w)) = (el.offscreen, self.window_key.clone()) {
                 self.offscreen_before = Some((
                     w,
@@ -9998,6 +10049,73 @@ mod tests {
             "{out}"
         );
         assert!(srv.session.offscreen_before.is_none());
+    }
+
+    #[tokio::test]
+    async fn qt_dropdowns_are_not_opened_on_a_hidden_workspace() {
+        struct Shown(&'static str);
+        #[async_trait]
+        impl CompositorBackend for Shown {
+            fn name(&self) -> &'static str {
+                "shown"
+            }
+            async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+                Ok(vec![
+                    win("0x1", "qt-app", "9", false),
+                    win("0x2", "user", "1", true),
+                ])
+            }
+            async fn focus_window(&self, _id: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
+                Ok(RgbImage::new(16, 16))
+            }
+            async fn desktop_bounds(&self) -> Result<Rect> {
+                Ok(Rect::new(0, 0, 1920, 1080))
+            }
+            async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+                Ok(Some(vec![self.0.to_string()]))
+            }
+        }
+        // (visible workspace, the dropdown's actions, opened)
+        for (visible, actions, opened) in [
+            ("1", vec!["ShowMenu", "Press"], false),
+            ("9", vec!["ShowMenu", "Press"], true),
+            ("1", vec!["press"], true), // GTK3 keeps to itself
+        ] {
+            let dir = temp_state_dir("qt-dropdown");
+            let daemon = SharedDaemon::with_state_dir(Box::new(Shown(visible)), false, dir.clone());
+            let mut fake = FakeAtspi::default();
+            fake.nodes.insert(
+                "/c".into(),
+                FakeAtspiNode {
+                    actions: actions.iter().map(|a| a.to_string()).collect(),
+                    action_succeeds: true,
+                    ..Default::default()
+                },
+            );
+            daemon.set_fake_atspi(fake);
+            let mut sess = ClientSession::new(Arc::clone(&daemon), "t");
+            let mut combo = mk("combo box", "Choose…", "/c");
+            combo.id = "e1".into();
+            combo.bus = ":1.5".into();
+            sess.elements = ElementMap::from_elements(vec![combo]);
+            sess.window_key = Some("0x1".into());
+            let res = sess
+                .tool_press(
+                    &json!({"element_id": "e1"}),
+                    None,
+                    &mut InputState::default(),
+                )
+                .await;
+            assert_eq!(res.is_ok(), opened, "{visible} {actions:?}: {res:?}");
+            assert_eq!(!daemon.fake_atspi_log().is_empty(), opened);
+            if let Err(e) = res {
+                assert!(format!("{e:#}").contains("desktop_type"), "{e:#}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]
