@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
 ### Changed
 - A snapshot `filter` with a `name` also searches what is scrolled out of view, the full text of cut-off names, and field
   values. Matches print up to 200 characters.
