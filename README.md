@@ -4,8 +4,9 @@
 
 **Native Linux & Wayland desktop control for AI agents** — a Rust MCP server using live **AT-SPI2** accessibility trees and **`/dev/uinput`** virtual input.
 
-<!-- DEMO: Drag-and-drop your 20–30s .mp4 into any GitHub issue comment, copy the https://github.com/user-attachments/assets/... URL, and paste it below. -->
-> 🎬 **Demo video coming next** — native Hyprland control, live safety border, handover card, and instant panic-stop.
+https://github.com/user-attachments/assets/9b01da72-b3f6-431b-b3b1-7199ed2c98c8
+
+*You type on the left; on the right, Claude fills in a sign-up form in Firefox on a screen of its own (`serve --virtual-screen`). Your keyboard and mouse stay yours.*
 
 ## Highlights
 
