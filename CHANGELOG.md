@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The prebuilt binary of 0.5.1 needed glibc 2.43 and didn't start on Debian 13 or Ubuntu 24.04. Releases are now built on
+  Ubuntu 22.04 (glibc 2.35), and CI checks it. `cargo install` was not affected.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed

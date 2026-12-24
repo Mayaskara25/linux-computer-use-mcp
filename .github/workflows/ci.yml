@@ -31,13 +31,23 @@ jobs:
   build-release:
     needs: check-and-test
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    # An old release on purpose: the binary needs at least the glibc it was built with.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-22.04
       - name: Build release binary (x86_64-unknown-linux-gnu)
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Check that the binary runs on older systems (glibc 2.35)
+        run: |
+          bin=target/x86_64-unknown-linux-gnu/release/linux-desktop-mcp
+          "$bin" --version
+          newest=$(objdump -T "$bin" | grep -v ' w ' | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)
+          echo "needs $newest"
+          test "$(printf '%s\n' "$newest" GLIBC_2.35 | sort -V | tail -1)" = GLIBC_2.35
       - name: Package tarball
         run: |
           tar -C target/x86_64-unknown-linux-gnu/release -czf linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz linux-desktop-mcp
