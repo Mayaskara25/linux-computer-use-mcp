@@ -8,8 +8,8 @@ user didn't allow, so reports are very welcome.
 
 | Version | Supported |
 |---|---|
-| 0.2.x (latest) | ✅ security fixes |
-| < 0.2 | ❌ please upgrade |
+| 0.5.x (latest) | ✅ security fixes |
+| < 0.5 | ❌ please upgrade |
 
 Fixes ship as a new patch release on crates.io and GitHub, and in the PKGBUILD.
 
