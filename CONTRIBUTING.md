@@ -5,10 +5,11 @@ Adding a new Linux compositor or window manager takes **~60 lines of Rust** — 
 ## Add a Compositor Adapter in 3 Steps
 
 1. **Copy an existing backend:** Start from `src/backends/wlroots.rs` (Sway) or `src/backends/hyprland.rs` (direct UNIX socket IPC).
-2. **Implement the 4-method `CompositorBackend` trait** in `src/backends/mod.rs`:
+2. **Implement the `CompositorBackend` trait** from `src/backends/mod.rs`. Required (the other methods have defaults):
+   - `name(&self) -> &'static str`
    - `list_windows(&self) -> Result<Vec<WindowInfo>>`
    - `focus_window(&self, window_id: &str) -> Result<()>`
-   - `capture_screen(&self, region: Option<Rect>) -> Result<RgbaImage>`
+   - `capture_screen(&self, region: Option<Rect>) -> Result<RgbImage>`
    - `desktop_bounds(&self) -> Result<Rect>` *(preserve `(min_x, min_y)` for multi-monitor layouts)*
 3. **Register detection & test:** Wire your compositor into `detect_compositor()` / `detect_backend()` in `src/backends/mod.rs`, add unit tests for JSON/output parsing, and run:
    ```bash
@@ -18,9 +19,13 @@ Adding a new Linux compositor or window manager takes **~60 lines of Rust** — 
    ./target/release/linux-desktop-mcp bench --runs 5
    ```
 
-## Good First Issues (Wanted Adapters)
-- **Niri / River (`backends/niri.rs`):** Window enumeration + focus via `niri msg -j windows` / `niri msg action focus-window` + `grim`.
-- **KDE KWin window control (`backends/kwin.rs`):** Extend `PortalBackend` with `kdotool` or KWin D-Bus scripting for `list_windows` and `focus_window`.
-- **GNOME Shell window control:** Optional Window Calls D-Bus extension integration for `list_windows` / `focus_window`.
-- **Native Wayland Screencopy:** Direct `zwlr_screencopy_manager_v1` capture into a reused `shm` buffer (cuts 1080p capture from ~58 ms to ~5–10 ms).
-- **NixOS Flake & Home Manager module:** Package `linux-desktop-mcp` with optional udev rule + `input` group module.
+## Good First Issues
+
+- **Test on Sway or X11:** both backends are written but need reports from real desktops. No Rust needed.
+- **Niri (`src/backends/niri.rs`):** window list and focus through `niri msg`, screenshots with `grim`.
+
+Bigger pieces where help is wanted:
+
+- **GNOME Shell window control:** `list_windows` / `focus_window` through a Shell extension; screenshots already work.
+- **Native Wayland screencopy:** capture with `zwlr_screencopy_manager_v1` into a reused `shm` buffer instead of `grim`.
+- **NixOS flake and Home Manager module:** package the binary with an optional `uaccess` udev rule.
