@@ -34,8 +34,15 @@ curl -fLO https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/
   tar -xzf linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin
 ```
 
-Make sure `~/.local/bin` is in your `PATH`. Or build it yourself with `cargo install --locked linux-desktop-mcp`; there is
-also an [Arch PKGBUILD](docs/SETUP.md).
+Make sure `~/.local/bin` is in your `PATH`.
+
+Or build it from crates.io:
+
+```bash
+cargo install --locked linux-desktop-mcp
+```
+
+There is also an [Arch PKGBUILD](docs/SETUP.md).
 
 Give your desktop session `/dev/uinput` access (one-time) and verify:
 
