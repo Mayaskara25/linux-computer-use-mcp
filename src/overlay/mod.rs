@@ -98,6 +98,9 @@ pub fn is_disabled() -> bool {
 
 /// An unfinished task stays on screen this long after its last call: agents think for minutes.
 const THINKING_MAX_MS: u64 = 5 * 60 * 1000;
+/// The same for an agent that has only looked: often it was a single question, and it forgot to say
+/// that it is done.
+const LOOKED_MAX_MS: u64 = 30 * 1000;
 /// From here on the badge says how long the agent has been quiet.
 const QUIET_AFTER_MS: u64 = 45 * 1000;
 /// An older note gives way to the last action: it probably describes a step long done.
@@ -123,7 +126,12 @@ pub fn status_phase(status: &LiveStatus, now_ms: u64) -> Option<StatusPhase> {
         return (age < DONE_SHOW_MS).then_some(StatusPhase::Done);
     }
     let quiet_ms = now_ms.saturating_sub(status.last_activity_ms);
-    (quiet_ms < THINKING_MAX_MS).then_some(StatusPhase::Thinking { quiet_ms })
+    let max_ms = if status.status.looked_only {
+        LOOKED_MAX_MS
+    } else {
+        THINKING_MAX_MS
+    };
+    (quiet_ms < max_ms).then_some(StatusPhase::Thinking { quiet_ms })
 }
 
 /// The agent's own words, else its last action.
@@ -4120,6 +4128,21 @@ mod tests {
         assert!(b.text.contains("quiet for ~1 min"), "{}", b.text);
         assert!(badge_spec_for(&a, 1_000 + THINKING_MAX_MS).is_none());
         assert_eq!(color_for(&a, 1_000 + THINKING_MAX_MS), None);
+        // An agent that only looked lets go of the screen much sooner.
+        let looked = with_status(
+            State::Idle,
+            1_000,
+            crate::activity::AgentStatus {
+                looked_only: true,
+                ..st.clone()
+            },
+        );
+        assert_eq!(
+            color_for(&looked, 1_000 + LOOKED_MAX_MS - 1),
+            Some(OBSERVING_RGB)
+        );
+        assert_eq!(color_for(&looked, 1_000 + LOOKED_MAX_MS), None);
+        assert!(badge_spec_for(&looked, 1_000 + LOOKED_MAX_MS).is_none());
         // A note from long ago no longer speaks for the current step.
         let old = with_status(State::Controlling, 900_000, st.clone());
         assert!(

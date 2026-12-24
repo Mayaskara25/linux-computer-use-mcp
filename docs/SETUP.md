@@ -6,11 +6,17 @@
 ```bash
 cargo install --locked linux-desktop-mcp
 ```
+If it stops with "No space left on device" or "Disk quota exceeded", `/tmp` is too small for the build. Build on another disk:
+`CARGO_TARGET_DIR=~/.cache/ldm-build cargo install --locked linux-desktop-mcp`.
 
 **Prebuilt binary (`x86_64`):**
 ```bash
-curl -L https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz | tar -xz
-install -Dm755 linux-desktop-mcp ~/.local/bin/linux-desktop-mcp
+mkdir -p ~/.local/bin
+curl -fLO https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz &&
+  tar -xzf linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin
+
+# optional: check the download
+curl -fLO https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz.sha256 && sha256sum -c linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz.sha256
 ```
 
 **Arch Linux (local `PKGBUILD`; AUR coming once sign-ups reopen):**

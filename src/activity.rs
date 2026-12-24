@@ -151,6 +151,9 @@ pub struct AgentStatus {
     /// The agent said the task is finished.
     #[serde(default)]
     pub done: bool,
+    /// So far the agent has only looked at a visible window: nothing pressed, typed or focused.
+    #[serde(default)]
+    pub looked_only: bool,
     /// Wall-clock ms of the last change to `note` or `done`.
     #[serde(default)]
     pub updated_ms: u64,
@@ -1233,9 +1236,11 @@ impl ActivityTracker {
         } else {
             AgentStatus {
                 updated_ms: now_ms(),
+                looked_only: true,
                 ..AgentStatus::default()
             }
         };
+        next.looked_only &= kind == Activity::Observing;
         next.action = sanitize_note(words);
         next.background = kind == Activity::Background || self.own_screen();
         d.status_session = session;
@@ -1258,7 +1263,10 @@ impl ActivityTracker {
             let now = now_ms();
             let mut next = match &d.status {
                 Some(s) if d.status_session == session && !s.done => s.clone(),
-                _ => AgentStatus::default(),
+                _ => AgentStatus {
+                    looked_only: true,
+                    ..AgentStatus::default()
+                },
             };
             next.note = sanitize_note(note);
             next.done = done;
@@ -1771,6 +1779,7 @@ mod tests {
         assert!(status().is_none());
         t.track_action(7, "Looking at the screen", Activity::Observing);
         assert_eq!(status().unwrap().action, "Looking at the screen");
+        assert!(status().unwrap().looked_only);
         // Notes survive the next actions.
         t.set_status(7, "Cropping the photo", false);
         t.track_action(7, "Clicking", Activity::Controlling);
@@ -1779,6 +1788,11 @@ mod tests {
             (s.note.as_str(), s.action.as_str()),
             ("Cropping the photo", "Clicking")
         );
+        // Once it has acted, looking again does not make it an onlooker.
+        assert!(!s.looked_only);
+        t.track_action(7, "Looking at the screen", Activity::Observing);
+        assert!(!status().unwrap().looked_only);
+        t.track_action(7, "Clicking", Activity::Controlling);
         // Another session leaving does not clear it; finishing shows at once, without linger.
         t.clear_status(8);
         assert!(status().is_some());

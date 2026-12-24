@@ -27,7 +27,7 @@ Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. Without `
 | thinking | Blue border + blue badge (*"Agent thinking · Cropping the photo"*) | Between two calls of a task on your screen: the agent isn't done yet. After 45 s the badge says how long it has been quiet |
 | finished | Green badge (*"Agent finished · Saved out.png"*) + desktop notification | The agent called `desktop_status` with `done: true`: the screen is yours |
 | `stopped` | Red `#EF4444` border | Panic-stop is active (even while idle) |
-| `idle` | None | No task, or no call for 5 minutes, or the agent's client disconnected |
+| `idle` | None | No task, or no call for 5 minutes (30 s if the agent has only looked at the screen), or the agent's client disconnected |
 
 The badge text comes from the agent (`desktop_status { "note": "…" }`, one line, 80 characters), else from its last action ("Clicking", "Typing"); typed text and element names never appear. On KWin 6.6+ the border and badges are left out of screenshots and recordings. On Hyprland the agent's own screenshots show the window underneath instead of the badge (`grim` 1.5+).
 

@@ -26,11 +26,16 @@ https://github.com/user-attachments/assets/9b01da72-b3f6-431b-b3b1-7199ed2c98c8
 
 ## Quick Start
 
-Install from crates.io (or grab a [prebuilt binary / Arch PKGBUILD](docs/SETUP.md)):
+Download the ready-made binary (x86_64, no compiler needed):
 
 ```bash
-cargo install --locked linux-desktop-mcp
+mkdir -p ~/.local/bin
+curl -fLO https://github.com/Mayaskara25/linux-computer-use-mcp/releases/latest/download/linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz &&
+  tar -xzf linux-desktop-mcp-x86_64-unknown-linux-gnu.tar.gz -C ~/.local/bin
 ```
+
+Make sure `~/.local/bin` is in your `PATH`. Or build it yourself with `cargo install --locked linux-desktop-mcp`; there is
+also an [Arch PKGBUILD](docs/SETUP.md).
 
 Give your desktop session `/dev/uinput` access (one-time) and verify:
 

@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- The border and badge go away 30 s after the last call, instead of 5 minutes, when the agent has only looked at a window
+  and forgot to say that it is done. After a click, typing or a focus change the 5 minutes stay.
+
 ## [0.5.2] - 2026-12-24
 
 ### Fixed
