@@ -1,6 +1,6 @@
 # linux-desktop-mcp
 
-[![crates.io](https://img.shields.io/crates/v/linux-desktop-mcp.svg)](https://crates.io/crates/linux-desktop-mcp) [![CI](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![crates.io](https://img.shields.io/crates/v/linux-desktop-mcp.svg)](https://crates.io/crates/linux-desktop-mcp) [![CI](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Mayaskara25/linux-computer-use-mcp/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![linux-desktop-mcp MCP server](https://glama.ai/mcp/servers/Mayaskara25/linux-computer-use-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Mayaskara25/linux-computer-use-mcp)
 
 **Native Linux & Wayland desktop control for AI agents** — a Rust MCP server using live **AT-SPI2** accessibility trees and **`/dev/uinput`** virtual input.
 
