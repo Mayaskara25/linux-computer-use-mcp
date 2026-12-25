@@ -18,6 +18,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - **Screen lock on GNOME**: the lock could not be read for apps the desktop starts outside the login session, and input
   was allowed as if unlocked.
+- **Allow/Deny notification** (GNOME, X11): GNOME hid the buttons until the notification was expanded. It now opens with
+  them and stays until answered. Closing it asks again after a minute instead of at once, and a withdrawn request no
+  longer leaves its notification behind.
 - **Qt apps on GNOME** showed no elements, because GTK registers a second, empty accessibility app for them, and clicks
   landed one titlebar too high.
 
