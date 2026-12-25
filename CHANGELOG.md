@@ -6,10 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+GNOME works like the other desktops now, except for the canvas. Tested on GNOME 51 with one unscaled screen; reports from
+GNOME 45-50, scaled screens and more than one monitor are welcome.
+
 ### Added
 - **GNOME (Wayland)**: list, focus and move windows, pointer position, window events, the workspace guard and GNOME's
   own shortcuts during a handover, through a small Shell extension. `linux-desktop-mcp setup` installs it and `doctor`
-  checks it. Screenshots still use the portal, now cropped correctly on scaled screens. No canvas yet.
+  checks it. Screenshots still use the portal, and the crop now accounts for screen scaling. No canvas yet.
 - **Border and Stop button on GNOME**: the extension draws the border and shows the status in the top bar, with Stop,
   Resume and Take back buttons. `Super+Shift+Backspace` is the panic stop, also where the top bar is hidden.
 
