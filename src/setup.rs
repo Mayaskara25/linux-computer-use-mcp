@@ -141,12 +141,15 @@ pub fn kde_desktop_entry(exe: &Path) -> String {
 
 /// Where the per-user desktop entry goes.
 fn kde_desktop_entry_path(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
-    let base = match (xdg_data_home.filter(|p| p.is_absolute()), home) {
+    Ok(user_data_dir(xdg_data_home, home)?.join("applications/linux-desktop-mcp.desktop"))
+}
+
+fn user_data_dir(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+    Ok(match (xdg_data_home.filter(|p| p.is_absolute()), home) {
         (Some(x), _) => x.to_path_buf(),
         (None, Some(h)) if h.is_absolute() => h.join(".local/share"),
         _ => bail!("neither XDG_DATA_HOME nor HOME is set to an absolute path"),
-    };
-    Ok(base.join("applications/linux-desktop-mcp.desktop"))
+    })
 }
 
 /// Plasma only: write the desktop entry (never over an existing one) and say how to bind the
@@ -164,6 +167,88 @@ fn setup_kde(exe: &Path, entry: &Path, out: &mut dyn FnMut(&str)) -> Result<()> 
     out(
         "Bind the safety keys in System Settings > Keyboard > Shortcuts > Add New > Command or Script: \
          `linux-desktop-mcp stop` (panic stop, e.g. Meta+Shift+Esc) and `linux-desktop-mcp takeback` (e.g. Meta+Shift+H).",
+    );
+    Ok(())
+}
+
+const EXTENSION_FILES: [(&str, &str); 2] = [
+    (
+        "metadata.json",
+        include_str!("../extension/gnome/metadata.json"),
+    ),
+    (
+        "extension.js",
+        include_str!("../extension/gnome/extension.js"),
+    ),
+];
+
+/// Write the GNOME Shell extension below `data_home`. Returns whether anything changed.
+fn write_gnome_extension(data_home: &Path) -> Result<bool> {
+    let dir = data_home
+        .join("gnome-shell/extensions")
+        .join(crate::backends::gnome::EXTENSION_UUID);
+    let mut changed = false;
+    for (name, content) in EXTENSION_FILES {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == content) {
+            continue;
+        }
+        write_unit(&path, content)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// `gsettings` string list with `uuid` added, or `None` when it is already there. Refuses text it
+/// doesn't recognize, so the user's list is never replaced by a broken one.
+fn with_extension(list: &str, uuid: &str) -> Result<Option<String>> {
+    let list = list.trim();
+    if list == "@as []" || list == "[]" {
+        return Ok(Some(format!("['{uuid}']")));
+    }
+    let Some(inner) = list.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else {
+        bail!("unexpected value of enabled-extensions: {list}");
+    };
+    if inner.contains(&format!("'{uuid}'")) {
+        return Ok(None);
+    }
+    Ok(Some(format!("[{inner}, '{uuid}']")))
+}
+
+fn gsettings(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("gsettings")
+        .args(args)
+        .output()
+        .context("failed to run `gsettings`")?;
+    if !out.status.success() {
+        bail!(
+            "gsettings {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// GNOME only: install the Shell extension for this user and turn it on.
+fn setup_gnome(data_home: &Path) -> Result<()> {
+    let uuid = crate::backends::gnome::EXTENSION_UUID;
+    let changed = write_gnome_extension(data_home)?;
+    let enabled = gsettings(&["get", "org.gnome.shell", "enabled-extensions"])?;
+    let added = with_extension(&enabled, uuid)?;
+    if let Some(list) = &added {
+        gsettings(&["set", "org.gnome.shell", "enabled-extensions", list])?;
+    }
+    if changed || added.is_some() {
+        println!(
+            "Installed the GNOME Shell extension {uuid}. Log out and back in: GNOME loads it only at login."
+        );
+    } else {
+        println!("The GNOME Shell extension {uuid} is already installed.");
+    }
+    println!(
+        "Super+Shift+Backspace is the panic stop once an agent has started working. For a key that hands the screen back, add \
+         `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts."
     );
     Ok(())
 }
@@ -250,6 +335,15 @@ pub fn run_setup(opts: SetupOptions) -> Result<bool> {
             println!("[WARN] KDE desktop entry: {err:#}");
         }
     }
+    if !opts.print && detect_compositor() == CompositorKind::Gnome {
+        let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let done = user_data_dir(var("XDG_DATA_HOME").as_deref(), var("HOME").as_deref())
+            .and_then(|dir| setup_gnome(&dir));
+        // Screenshots and background input work without it: the daemon is worth installing regardless.
+        if let Err(err) = done {
+            println!("[WARN] GNOME Shell extension: {err:#}");
+        }
+    }
     run_setup_with(opts, &exe, &unit_path, &real_systemctl, &mut |l| {
         println!("{l}");
     })
@@ -275,6 +369,28 @@ mod tests {
         // Odd paths are quoted/escaped, never split into extra words or specifiers.
         let u = unit_file(Path::new("/opt/my apps/100%/ldm\"x"), &[]);
         assert!(u.contains("ExecStart=\"/opt/my apps/100%%/ldm\\\"x\" serve --socket"));
+    }
+
+    #[test]
+    fn gnome_extension_is_written_once_and_the_enabled_list_only_grows() {
+        let dir = tmp("gnome");
+        assert!(write_gnome_extension(&dir).unwrap());
+        assert!(!write_gnome_extension(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = crate::backends::gnome::EXTENSION_UUID;
+        assert!(EXTENSION_FILES[0].1.contains(uuid));
+        assert!(EXTENSION_FILES[1].1.contains(&format!(
+            "API_VERSION = {};",
+            crate::backends::gnome::EXTENSION_API
+        )));
+        let one = with_extension("@as []\n", uuid).unwrap().unwrap();
+        assert_eq!(one, format!("['{uuid}']"));
+        assert_eq!(with_extension(&one, uuid).unwrap(), None);
+        assert_eq!(
+            with_extension("['a@b', 'c@d']", uuid).unwrap().unwrap(),
+            format!("['a@b', 'c@d', '{uuid}']")
+        );
+        assert!(with_extension("garbage", uuid).is_err());
     }
 
     #[test]

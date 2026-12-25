@@ -125,6 +125,26 @@ Pass `--image-out /tmp/shot.jpg` to `call` to save returned screenshots to a fil
 - **Qt accessibility:** set `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` in your Plasma environment for Qt5/Qt6 apps if trees appear empty.
 - **Shortcuts:** during a handover, active shortcuts from all KGlobalAccel components (including inactive `.desktop` launchers like Konsole's `Ctrl+Alt+T`) are enforced on top of the static safety denylist, failing closed if KGlobalAccel cannot be queried.
 
+## GNOME (Wayland)
+
+GNOME lets no outside program list or focus windows, so this needs a small Shell extension (`extension/gnome`, no network, no settings):
+
+```bash
+linux-desktop-mcp setup     # installs and enables the extension for your user, and the daemon
+# log out and back in: GNOME loads new extensions only at login
+linux-desktop-mcp doctor    # "GNOME Shell extension: ... active"
+```
+
+- **Workspaces** are numbered from 1 (`--allow-workspace 2`). Windows on all workspaces report `"all"` and are refused by the guard. With GNOME's default "workspaces on primary display only", that includes every window on a second screen.
+- **Screenshots** go through the desktop portal. GNOME asks once for permission.
+- **Border and status:** the extension draws the border and shows what the agent does in the top bar, with a Stop button. `Super+Shift+Backspace` is the panic stop once an agent has started working. After an update, run `setup` again and log out and in.
+- **No canvas yet** (`overlay_*`). Requests to use the screen come as a notification with Allow and Deny (needs `notify-send`).
+- **Take back:** add `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
+- **Without the extension** you still get screenshots and background input on apps found through accessibility, but no window list or focus.
+- **When the extension stops** (screen locked, or turned off), window calls fail instead of reporting an empty desktop.
+- **Access:** any program in your session can call the extension, as with other window-control extensions. Flatpak apps can't, unless they were given access to `org.gnome.Shell`.
+- **Versions:** the extension declares GNOME 45-51; only 51 is tested.
+
 ## Tested Apps (Hyprland)
 
 - **GTK3 / GTK4** (`nautilus`, `gnome-text-editor`, GTK file dialogs): full AT-SPI2 tree

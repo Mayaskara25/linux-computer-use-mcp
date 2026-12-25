@@ -8,14 +8,14 @@ All `linux-desktop-mcp` server processes (MCP stdio servers and `serve --socket`
 - **Password fields:** AT-SPI2 snapshots omit password values, and `desktop_get_text` refuses password fields.
 - **Read-only mode:** pass `--read-only` to allow inspection/snapshots while blocking all mutating input and focus tools.
 - **Workspace confinement:** pass `--allow-workspace <name>` (repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) to refuse input and focus outside allowed workspaces.
-- **Lock-screen guard:** mutating input and focus tools are automatically refused while the session is locked (`systemd-logind` `LockedHint`, `hyprlock`, `swaylock`, `gtklock`, or `waylock`). Read-only tools stay available.
+- **Lock-screen guard:** mutating input and focus tools are automatically refused while the session is locked (`systemd-logind` `LockedHint`, which GNOME and Plasma set, `hyprlock`, `swaylock`, `gtklock`, or `waylock`). Read-only tools stay available.
 - **Strict timeouts:** AT-SPI2 and clipboard calls have strict timeouts so stalled apps cannot hang the server.
 
 ## Screen-in-Use Border (`wlr-layer-shell`)
 
 The first observe/control call auto-starts `linux-desktop-mcp overlay`, a click-through 5 px frame across every output (empty input region so it never eats clicks). It is single-instance (`flock`), handles output hot-plug and scaling, and exits 60 s after the last server stops.
 
-Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. Without `wlr-layer-shell` (GNOME) or on X11, it falls back to `notify-send` notifications.
+Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. GNOME has no `wlr-layer-shell`: there our Shell extension draws the border and puts the status in the top bar, with **Stop** and **Resume** buttons (**Take back** during a handover). `Super+Shift+Backspace` stops agents from anywhere, also in a fullscreen window, which hides the top bar. It works once an agent has started working. On X11, or on GNOME without the extension, status comes as `notify-send` notifications.
 
 | State | Visual Indicator | When |
 | :--- | :--- | :--- |

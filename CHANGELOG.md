@@ -6,9 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **GNOME (Wayland)**: list, focus and move windows, pointer position, window events, the workspace guard and GNOME's
+  own shortcuts during a handover, through a small Shell extension. `linux-desktop-mcp setup` installs it and `doctor`
+  checks it. Screenshots still use the portal, now cropped correctly on scaled screens. No canvas yet.
+- **Border and Stop button on GNOME**: the extension draws the border and shows the status in the top bar, with Stop,
+  Resume and Take back buttons. `Super+Shift+Backspace` is the panic stop, also where the top bar is hidden.
+
 ### Changed
 - The border and badge go away 30 s after the last call, instead of 5 minutes, when the agent has only looked at a window
   and forgot to say that it is done. After a click, typing or a focus change the 5 minutes stay.
+
+### Fixed
+- **Screen lock on GNOME**: the lock could not be read for apps the desktop starts outside the login session, and input
+  was allowed as if unlocked.
+- **Allow/Deny notification** (GNOME, X11): GNOME hid the buttons until the notification was expanded. It now opens with
+  them and stays until answered. Closing it asks again after a minute instead of at once, and a withdrawn request no
+  longer leaves its notification behind.
+- **Qt apps on GNOME** showed no elements, because GTK registers a second, empty accessibility app for them, and clicks
+  landed one titlebar too high.
 
 ## [0.5.2] - 2026-12-24
 

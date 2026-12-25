@@ -5,12 +5,13 @@
 //! animation while an agent is observing (blue), controlling (orange), asking for screen access
 //! (pulsing amber + interactive Allow/Deny card), running a screen lease (solid orange +
 //! countdown badge), working in the background (teal corner badge, no border), or while the
-//! panic stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
-//! unavailable (GNOME, X11).
+//! panic stop is engaged (red). Without layer-shell, GNOME shows the same through our Shell
+//! extension (`shell_indicator`); elsewhere (X11) it falls back to `notify-send` notifications.
 
 pub mod placement;
 pub mod protocol;
 pub mod render;
+mod shell_indicator;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -970,7 +971,11 @@ const PICKER_TIMEOUT_MS: u64 = activity::PICKER_OFFER_TTL_MS;
 enum PromptNotifyEvent {
     NotifId(String),
     Decision(String),
+    Closed,
 }
+
+/// How long a request stays quiet after the user closed its notification without an answer.
+const REPROMPT_AFTER: Duration = Duration::from_secs(60);
 
 struct ActivePromptNotify {
     prompt: PendingPrompt,
@@ -983,11 +988,14 @@ struct ActivePromptNotify {
 
 /// Secondary notification-action prompt (`notify-send --wait -A allow=Allow -A deny=Deny`) for
 /// setups without `wlr-layer-shell`. Silently skips when actions are unsupported or `notify-send`
-/// is missing. Refreshes `-h int:value:<percent>` once per second for time-bound requests.
+/// is missing. Always critical: GNOME shows the buttons of other notifications only after the user
+/// expands them, and hides those after 4 s. Refreshes `-h int:value:<percent>` once per second for time-bound requests.
 struct PromptNotifier {
     dir: PathBuf,
     missing: bool,
     active: Option<ActivePromptNotify>,
+    /// Request whose notification the user closed without an answer, and when.
+    dismissed: Option<(String, Instant)>,
 }
 
 impl PromptNotifier {
@@ -996,6 +1004,7 @@ impl PromptNotifier {
             dir,
             missing: false,
             active: None,
+            dismissed: None,
         }
     }
 
@@ -1012,10 +1021,10 @@ impl PromptNotifier {
 
     fn clear_active(&mut self) {
         if let Some(mut act) = self.active.take() {
-            let _ = act.child.kill();
-            let _ = act.child.wait();
+            close_notify_send(&mut act.child);
             for mut c in act.update_children {
-                let _ = c.try_wait();
+                let _ = c.kill();
+                let _ = c.wait();
             }
         }
     }
@@ -1035,6 +1044,12 @@ impl PromptNotifier {
             .is_some_and(|a| a.prompt.request_id == prompt.request_id);
         if !same {
             self.clear_active();
+            // Closing it is no answer, so ask again, but not at once.
+            if self.dismissed.as_ref().is_some_and(|(id, at)| {
+                *id == prompt.request_id && now.duration_since(*at) < REPROMPT_AFTER
+            }) {
+                return;
+            }
             let summary = if prompt.kind == PromptKind::Handover {
                 "Screen handover requested"
             } else if prompt.deadline_ms.is_some() {
@@ -1044,9 +1059,9 @@ impl PromptNotifier {
             };
             let body = Self::format_body(prompt);
             let mut cmd = Command::new("notify-send");
-            cmd.args(["-a", "linux-desktop-mcp", "--wait"]);
+            cmd.args(["-a", "linux-desktop-mcp", "--wait", "-u", "critical"]);
             if prompt.deadline_ms.is_some() {
-                cmd.args(["--print-id", "-u", "critical", "-h", "int:value:100"]);
+                cmd.args(["--print-id", "-h", "int:value:100"]);
             }
             if prompt.kind == PromptKind::Handover {
                 cmd.args(["-A", "handover=Hand over", "-A", "deny=Deny"]);
@@ -1092,6 +1107,7 @@ impl PromptNotifier {
                                     _ => {}
                                 }
                             }
+                            let _ = tx.send(PromptNotifyEvent::Closed);
                         });
                     }
                     self.active = Some(ActivePromptNotify {
@@ -1124,10 +1140,9 @@ impl PromptNotifier {
                         decision =
                             Some((act.prompt.daemon_pid, act.prompt.request_id.clone(), allow));
                     }
+                    // Comes after any decision, unlike the exit of the process.
+                    PromptNotifyEvent::Closed => finished = true,
                 }
-            }
-            if matches!(act.child.try_wait(), Ok(Some(_))) {
-                finished = true;
             }
             if !finished
                 && decision.is_none()
@@ -1136,8 +1151,12 @@ impl PromptNotifier {
                     deadline_progress(&act.prompt, activity::now_ms()),
                 )
                 && now.duration_since(act.last_refresh) >= Duration::from_secs(1)
-                && act.update_children.len() < 4
             {
+                // An update with buttons waits for an answer too: the next one takes its place.
+                for mut c in act.update_children.drain(..) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
                 act.last_refresh = now;
                 let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
                 let summary = format!("Screen access requested ({secs} s left)");
@@ -1171,8 +1190,9 @@ impl PromptNotifier {
         if let Some((pid, req_id, dec)) = decision {
             let _ = crate::mcp::screen_request::send_prompt_action(&self.dir, pid, &req_id, &dec);
             self.clear_active();
-        } else if finished {
-            self.active = None;
+        } else if finished && let Some(act) = &self.active {
+            self.dismissed = Some((act.prompt.request_id.clone(), now));
+            self.clear_active();
         }
     }
 
@@ -1187,7 +1207,28 @@ impl Drop for PromptNotifier {
     }
 }
 
-/// Notification-only mode (GNOME, X11): tracks `(stopped, state)` transitions with 10 s idle
+/// Ask a waiting `notify-send` to withdraw its notification (it does on SIGINT; a killed one leaves
+/// it on screen with dead buttons), and kill it if it doesn't end.
+fn close_notify_send(child: &mut Child) {
+    use rustix::process::{Pid, Signal, kill_process};
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process(pid, Signal::INT);
+        for _ in 0..25 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Mode without layer-shell (GNOME, X11). On GNOME the Shell extension shows the border and the
+/// status; without it, notifications do: tracks `(stopped, state)` transitions with 10 s idle
 /// release debounce, periodic dead-PID pruning, `notify-send` action prompts for screen requests,
 /// and `inotify` event-driven sleeping.
 fn notify_loop(dir: PathBuf) -> Result<()> {
@@ -1198,10 +1239,14 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
     let mut done_notifier = DoneNotifier::default();
     let mut prompt_notifier = PromptNotifier::new(dir.clone());
     let mut last_prune = Instant::now();
+    let mut last_done = None;
+    let shell = (crate::backends::detect_compositor() == crate::backends::CompositorKind::Gnome)
+        .then(|| shell_indicator::ShellIndicator::start(dir.clone()))
+        .flatten();
 
     loop {
         notifier.reap();
-        let Some(agg) = watch.poll() else {
+        let Some(mut agg) = watch.poll() else {
             return Ok(());
         };
         let now = Instant::now();
@@ -1214,10 +1259,21 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             .flatten();
         prompt_notifier.update(active_prompt, now);
 
+        let mut indicator_ages = false;
+        if let Some(shell) = &shell {
+            keep_finished(&mut last_done, &mut agg);
+            let indicator = shell_indicator::Indicator::for_aggregate(&agg, activity::now_ms());
+            indicator_ages = indicator.is_visible();
+            shell.show(indicator);
+        }
+        let shell_shows = shell.as_ref().is_some_and(|s| s.is_active());
+
         if let Some(msg) = done_notifier.update(&agg, activity::now_ms()) {
             notifier.send(&msg);
         }
-        if let Some(msg) = tracker.update(&agg, now) {
+        if let Some(msg) = tracker.update(&agg, now)
+            && !shell_shows
+        {
             notifier.send(msg);
         }
 
@@ -1230,6 +1286,12 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             }
         } else {
             FALLBACK_POLL_INTERVAL
+        };
+        // Countdowns and "quiet for" change without a state change.
+        let wait = if indicator_ages {
+            wait.min(STATUS_TICK_INTERVAL)
+        } else {
+            wait
         };
 
         if let Some(inot_fd) = watcher.fd.as_ref() {

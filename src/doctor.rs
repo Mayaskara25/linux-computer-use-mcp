@@ -49,7 +49,7 @@ pub async fn run_doctor() -> bool {
 
     let (compositor, overlay_support, session_res, lock_state) = tokio::join!(
         check_compositor(&kind),
-        check_overlay_support(),
+        check_overlay_support(&kind),
         session_fut,
         check_lock_state()
     );
@@ -89,6 +89,9 @@ pub async fn run_doctor() -> bool {
     checks.extend(tool_checks_for_compositor(&kind));
     if kind == CompositorKind::Kde {
         checks.extend(check_kde_features(&session_res).await);
+    }
+    if kind == CompositorKind::Gnome {
+        checks.push(check_gnome_extension().await);
     }
     checks.push(check_tool(
         "OCR engine (tesseract, optional)",
@@ -199,7 +202,21 @@ fn tool_checks_for_compositor(kind: &CompositorKind) -> Vec<CheckResult> {
     }
 }
 
-async fn check_overlay_support() -> CheckResult {
+async fn check_overlay_support(kind: &CompositorKind) -> CheckResult {
+    if *kind == CompositorKind::Gnome
+        && let Ok(Some(2..)) = crate::backends::gnome::GnomeBackend::new()
+            .extension_version()
+            .await
+    {
+        return CheckResult {
+            name: "Overlay support",
+            status: CheckStatus::Ok,
+            detail:
+                "the GNOME Shell extension draws the border, status and Stop button (no canvas)"
+                    .to_string(),
+            fix: None,
+        };
+    }
     let name = "Overlay support (wlr-layer-shell)";
     if !env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         return CheckResult {
@@ -407,7 +424,7 @@ fn compositor_fix_hint(kind: &CompositorKind) -> String {
                 .to_string()
         }
         CompositorKind::Gnome => {
-            "Ensure `xdg-desktop-portal` (and the GNOME portal backend) is running on the session D-Bus."
+            "Run `linux-desktop-mcp setup` to install the Shell extension, then log out and back in. Screenshots need `xdg-desktop-portal-gnome`."
                 .to_string()
         }
         CompositorKind::Kde => {
@@ -457,13 +474,22 @@ async fn check_compositor(kind: &CompositorKind) -> CheckResult {
                             ),
                             fix: Some(compositor_fix_hint(kind)),
                         },
-                        CompositorKind::Gnome => CheckResult {
+                        CompositorKind::Gnome if backend.supports_window_events() => CheckResult {
                             name: "Compositor",
                             status: CheckStatus::Ok,
                             detail: format!(
-                                "{kind} — backend active ({w}x{h}; window enumeration via AT-SPI2)"
+                                "{kind} — Shell extension active ({w}x{h}, {} mapped window(s))",
+                                windows.len()
                             ),
                             fix: None,
+                        },
+                        CompositorKind::Gnome => CheckResult {
+                            name: "Compositor",
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "{kind} — screenshots and background input only ({w}x{h}; no window list/focus without the Shell extension)"
+                            ),
+                            fix: Some(compositor_fix_hint(kind)),
                         },
                         _ => CheckResult {
                             name: "Compositor",
@@ -750,6 +776,30 @@ async fn query_a11y_root_child_count(conn: &zbus::Connection) -> Option<i32> {
     .ok()?;
     let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
     i32::try_from(val).ok()
+}
+
+async fn check_gnome_extension() -> CheckResult {
+    use crate::backends::gnome::{EXTENSION_API, EXTENSION_UUID, GnomeBackend};
+    let (status, detail) = match GnomeBackend::new().extension_version().await {
+        Ok(Some(EXTENSION_API)) => (CheckStatus::Ok, format!("{EXTENSION_UUID} active")),
+        Ok(Some(v)) => (
+            CheckStatus::Warn,
+            format!(
+                "{EXTENSION_UUID} running has API version {v}, this binary expects {EXTENSION_API}"
+            ),
+        ),
+        Ok(None) => (CheckStatus::Warn, format!("{EXTENSION_UUID} is not active")),
+        Err(err) => (CheckStatus::Warn, format!("{err:#}")),
+    };
+    CheckResult {
+        name: "GNOME Shell extension",
+        status,
+        detail,
+        fix: (status != CheckStatus::Ok).then(|| {
+            "Run `linux-desktop-mcp setup`, then log out and back in (GNOME loads new extensions only at login)."
+                .to_string()
+        }),
+    }
 }
 
 async fn check_kde_features(session_res: &Result<zbus::Connection, String>) -> Vec<CheckResult> {
