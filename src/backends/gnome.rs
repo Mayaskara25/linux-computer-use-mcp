@@ -28,11 +28,11 @@ use crate::types::{Rect, WindowInfo};
 
 pub const EXTENSION_UUID: &str = "linux-desktop-mcp@mayaskara25.github.io";
 /// `API_VERSION` in `extension.js`.
-pub const EXTENSION_API: u32 = 1;
+pub const EXTENSION_API: u32 = 2;
 
-const SHELL_BUS: &str = "org.gnome.Shell";
-const EXT_PATH: &str = "/io/github/linux_desktop_mcp/Shell";
-const EXT_IFACE: &str = "io.github.linux_desktop_mcp.Shell";
+pub(crate) const SHELL_BUS: &str = "org.gnome.Shell";
+pub(crate) const EXT_PATH: &str = "/io/github/linux_desktop_mcp/Shell";
+pub(crate) const EXT_IFACE: &str = "io.github.linux_desktop_mcp.Shell";
 /// Longer than the extension's own wait for the overview to close.
 const CALL_TIMEOUT: Duration = Duration::from_secs(4);
 

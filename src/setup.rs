@@ -247,8 +247,8 @@ fn setup_gnome(data_home: &Path) -> Result<()> {
         println!("The GNOME Shell extension {uuid} is already installed.");
     }
     println!(
-        "Bind the safety keys in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts: \
-         `linux-desktop-mcp stop` (panic stop, e.g. Super+Shift+Esc) and `linux-desktop-mcp takeback` (e.g. Super+Shift+H)."
+        "Super+Shift+Backspace is the panic stop once an agent has started working. For a key that hands the screen back, add \
+         `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts."
     );
     Ok(())
 }

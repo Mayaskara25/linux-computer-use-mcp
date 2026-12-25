@@ -3,15 +3,19 @@
 // Exported on the Shell's own bus connection, so the server calls `org.gnome.Shell` and no other
 // program can pose as this extension. Not active on the lock screen ("user" session mode only).
 
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Pango from 'gi://Pango';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const API_VERSION = 1;
+const API_VERSION = 2;
 const OBJECT_PATH = '/io/github/linux_desktop_mcp/Shell';
 const IFACE = `
 <node>
@@ -23,6 +27,8 @@ const IFACE = `
     <method name="GetWorkspaces"><arg type="as" direction="out"/></method>
     <method name="GetPointer"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
     <method name="GetKeybindings"><arg type="a(sas)" direction="out"/></method>
+    <method name="SetIndicator"><arg type="s" direction="in"/></method>
+    <signal name="IndicatorAction"><arg type="s"/></signal>
     <signal name="WindowEvent"><arg type="s"/><arg type="s"/></signal>
   </interface>
 </node>`;
@@ -30,6 +36,12 @@ const IFACE = `
 const ERROR = 'io.github.linux_desktop_mcp.Error';
 const FOCUS_POLL_MS = 20;
 const FOCUS_TIMEOUT_MS = 1500;
+
+const BORDER_PX = 5;
+const FADE_MS = 110;
+// GNOME itself uses <Super><Shift>Escape.
+const STOP_KEY = '<Super><Shift>BackSpace';
+const BUTTON_LABELS = {stop: 'Stop', resume: 'Resume', takeback: 'Take back'};
 
 const WINDOW_TYPES = [
     Meta.WindowType.NORMAL,
@@ -79,11 +91,144 @@ function describe(w) {
     };
 }
 
+// What the agent is doing: a click-through border around every monitor, and a label with buttons in
+// the top bar, where it covers no window. The overlay process decides what to show.
+class Indicator {
+    constructor(onAction) {
+        this._onAction = onAction;
+        this._edges = [];
+        this._border = null;
+        this._pulse = false;
+        this._badgeKey = '';
+        this._accel = global.display.grab_accelerator(STOP_KEY, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
+        if (this._accel !== Meta.KeyBindingAction.NONE) {
+            this._accelName = Meta.external_binding_name_for_action(this._accel);
+            Main.wm.allowKeybinding(this._accelName, Shell.ActionMode.ALL);
+        }
+        global.display.connectObject('accelerator-activated', (_d, action) => {
+            if (action === this._accel)
+                this._onAction('stop');
+        }, this);
+        Main.layoutManager.connectObject('monitors-changed', () => {
+            const [color, pulse] = [this._border, this._pulse];
+            this._clearBorder();
+            this._setBorder(color, pulse);
+        }, this);
+    }
+
+    destroy() {
+        global.display.disconnectObject(this);
+        Main.layoutManager.disconnectObject(this);
+        if (this._accel !== Meta.KeyBindingAction.NONE) {
+            Main.wm.allowKeybinding(this._accelName, Shell.ActionMode.NONE);
+            global.display.ungrab_accelerator(this._accel);
+        }
+        this._clearBorder();
+        this._button?.destroy();
+        this._button = null;
+    }
+
+    update({border, pulse, badge, buttons}) {
+        this._setBorder(/^#[0-9a-f]{6}$/i.test(border ?? '') ? border : null, Boolean(pulse));
+        this._setBadge(badge, (buttons ?? []).filter(b => b in BUTTON_LABELS));
+    }
+
+    _clearBorder() {
+        for (const edge of this._edges) {
+            edge.remove_all_transitions();
+            Main.layoutManager.removeChrome(edge);
+            edge.destroy();
+        }
+        this._edges = [];
+        this._border = null;
+        this._pulse = false;
+    }
+
+    _setBorder(color, pulse) {
+        if (color === this._border && pulse === this._pulse)
+            return;
+        if (!color) {
+            this._clearBorder();
+            return;
+        }
+        const fresh = this._edges.length === 0;
+        if (fresh) {
+            const size = BORDER_PX * St.ThemeContext.get_for_stage(global.stage).scale_factor;
+            for (const m of Main.layoutManager.monitors) {
+                for (const [x, y, width, height] of [
+                    [m.x, m.y, m.width, size],
+                    [m.x, m.y + m.height - size, m.width, size],
+                    [m.x, m.y + size, size, m.height - 2 * size],
+                    [m.x + m.width - size, m.y + size, size, m.height - 2 * size],
+                ]) {
+                    const edge = new St.Widget({x, y, width, height, reactive: false});
+                    // Also above fullscreen windows; clicks go through.
+                    Main.layoutManager.addTopChrome(edge);
+                    this._edges.push(edge);
+                }
+            }
+        }
+        for (const edge of this._edges) {
+            edge.style = `background-color: ${color};`;
+            edge.remove_all_transitions();
+            if (pulse && St.Settings.get().enable_animations) {
+                edge.opacity = 255;
+                edge.ease({opacity: 90, duration: 700, autoReverse: true, repeatCount: -1,
+                    mode: Clutter.AnimationMode.EASE_IN_OUT_SINE});
+            } else if (fresh) {
+                edge.opacity = 0;
+                edge.ease({opacity: 255, duration: FADE_MS, mode: Clutter.AnimationMode.EASE_OUT_CUBIC});
+            } else {
+                edge.opacity = 255;
+            }
+        }
+        this._border = color;
+        this._pulse = pulse;
+    }
+
+    _setBadge(badge, buttons) {
+        // Keep the buttons while only the text changes, so a click in progress isn't lost.
+        const color = /^#[0-9a-f]{6}$/i.test(badge?.color ?? '') ? badge.color : '#1D4ED8';
+        const key = badge ? JSON.stringify([color, buttons]) : '';
+        if (key !== this._badgeKey) {
+            this._button?.destroy();
+            this._button = null;
+            this._badgeKey = key;
+        }
+        if (!badge)
+            return;
+        if (!this._button) {
+            this._button = new PanelMenu.Button(0, 'linux-desktop-mcp', true);
+            const box = new St.BoxLayout({y_align: Clutter.ActorAlign.CENTER,
+                style: `background-color: ${color}; color: white; border-radius: 12px; padding: 1px 4px 1px 10px;`});
+            this._label = new St.Label({y_align: Clutter.ActorAlign.CENTER,
+                style: 'max-width: 420px; padding-right: 6px; font-weight: bold;'});
+            this._label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+            box.add_child(this._label);
+            for (const action of buttons) {
+                const b = new St.Button({label: BUTTON_LABELS[action], can_focus: true, track_hover: true,
+                    y_align: Clutter.ActorAlign.CENTER,
+                    style: `background-color: white; color: ${color}; border-radius: 9px; padding: 0 10px; margin: 0 2px; font-weight: bold;`});
+                b.connect('clicked', () => this._onAction(action));
+                box.add_child(b);
+            }
+            this._button.add_child(box);
+            Main.panel.addToStatusArea('linux-desktop-mcp', this._button, 1, 'left');
+        }
+        const text = String(badge.text ?? '');
+        if (this._label.text !== text)
+            this._label.text = text;
+    }
+}
+
 export default class LinuxDesktopMcpExtension extends Extension {
     enable() {
         this._opening = new Map();
         this._windows = new Map();
         this._waiting = new Map();
+        this._indicator = null;
+        this._indicatorOwner = null;
+        this._indicatorWatch = 0;
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -112,6 +257,7 @@ export default class LinuxDesktopMcpExtension extends Extension {
         this._opening = null;
         this._windows = null;
         this._waiting = null;
+        this._dropIndicator();
         this._dbus.unexport();
         this._dbus = null;
     }
@@ -224,6 +370,36 @@ export default class LinuxDesktopMcpExtension extends Extension {
         } catch (e) {
             invocation.return_dbus_error(ERROR, e.message);
         }
+    }
+
+    // The first caller owns the indicator until it leaves the bus, so no other program can hide it.
+    SetIndicatorAsync([json], invocation) {
+        try {
+            const sender = invocation.get_sender();
+            if (this._indicatorOwner && this._indicatorOwner !== sender)
+                throw new Error('Another process shows the indicator');
+            const spec = JSON.parse(json);
+            if (!this._indicatorOwner) {
+                this._indicatorOwner = sender;
+                this._indicatorWatch = Gio.bus_watch_name_on_connection(Gio.DBus.session, sender,
+                    Gio.BusNameWatcherFlags.NONE, null, () => this._dropIndicator());
+                this._indicator = new Indicator(action => this._dbus?.emit_signal(
+                    'IndicatorAction', new GLib.Variant('(s)', [action])));
+            }
+            this._indicator.update(spec);
+            invocation.return_value(null);
+        } catch (e) {
+            invocation.return_dbus_error(ERROR, e.message);
+        }
+    }
+
+    _dropIndicator() {
+        if (this._indicatorWatch)
+            Gio.bus_unwatch_name(this._indicatorWatch);
+        this._indicatorWatch = 0;
+        this._indicatorOwner = null;
+        this._indicator?.destroy();
+        this._indicator = null;
     }
 
     GetWorkspaces() {

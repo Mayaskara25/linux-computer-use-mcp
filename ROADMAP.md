@@ -38,7 +38,7 @@ Two independent layers must work for a desktop to be "supported":
 | List windows + geometry | ✅ | ✅ | ✅ KWin 6 scripting over D-Bus | ✅ bundled GNOME Shell extension | ✅ |
 | Focus window | ✅ | ✅ | ✅ KWin 6 scripting (switches desktop) | ✅ extension (switches workspace) | ✅ |
 | Screenshots | ✅ grim | ✅ grim | ✅ KWin ScreenShot2 (portal fallback) | ✅ portal (asks once) | ✅ |
-| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ⏳ extension | ⏳ |
+| Screen-in-use border | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ✅ extension | ⏳ |
 | Workspace guard | ✅ | ⏳ | ✅ virtual desktops (`"1"`, `"2"`, …; `"all"` refused) | ✅ workspaces (same rules) | ⏳ |
 | Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ✅ KWin 6 scripting | ✅ extension | ✅ xdotool |
 | Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI | ✅ AT-SPI | ✅ AT-SPI |
@@ -212,7 +212,7 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
 - KDE backend via KWin scripting: windows, geometry, focus, cursor position, virtual-desktop guard; verify the
   border and canvas on layer-shell.
 - GNOME Shell extension: windows, geometry, focus, cursor position and the workspace guard are built and tested on
-  GNOME 51. Left: border, badge, approval cards and the canvas renderer for `overlay.sock`.
+  GNOME 51. It also draws the border, status and Stop button. Left: approval cards and the canvas renderer for `overlay.sock`.
 - `doctor` checks per desktop (extension installed? Qt a11y on? portal permission?).
 - Live test rounds on a Plasma session and a GNOME session, using the same suite.
 - KDE is the cheaper half (no extension, layer-shell already works); if it's ready early, ship it in a 0.3.x

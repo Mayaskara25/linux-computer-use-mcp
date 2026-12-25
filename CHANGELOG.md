@@ -9,7 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - **GNOME (Wayland)**: list, focus and move windows, pointer position, window events, the workspace guard and GNOME's
   own shortcuts during a handover, through a small Shell extension. `linux-desktop-mcp setup` installs it and `doctor`
-  checks it. Screenshots still use the portal, now cropped correctly on scaled screens. No border or canvas yet.
+  checks it. Screenshots still use the portal, now cropped correctly on scaled screens. No canvas yet.
+- **Border and Stop button on GNOME**: the extension draws the border and shows the status in the top bar, with Stop,
+  Resume and Take back buttons. `Super+Shift+Backspace` is the panic stop, also where the top bar is hidden.
 
 ### Changed
 - The border and badge go away 30 s after the last call, instead of 5 minutes, when the agent has only looked at a window

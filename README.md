@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/9b01da72-b3f6-431b-b3b1-7199ed2c98c8
 - **Tested & ready:** Hyprland (Wayland) — tested with Claude Code and Antigravity (Gemini) on GTK3/4, Firefox, Qt, Chromium, ONLYOFFICE, and Logisim.
 - **Verified on one native session (Plasma 6.8, one 1080p screen, 100–150% scaling):** KDE Plasma 6 (Wayland, KWin scripting + ScreenShot2 + KGlobalAccel).
 - **Implemented, needs native testing:** Sway / wlroots, and X11 / Xvfb.
-- **Verified on one native session (GNOME 51, one 1080p screen):** GNOME (Wayland), with a small Shell extension that `linux-desktop-mcp setup` installs ([details](docs/SETUP.md#gnome-wayland)). The on-screen border and Stop button are not there yet; status comes as notifications.
+- **Verified on one native session (GNOME 51, one 1080p screen):** GNOME (Wayland), with a small Shell extension that `linux-desktop-mcp setup` installs ([details](docs/SETUP.md#gnome-wayland)). The extension also draws the border and puts the status and a Stop button in the top bar; there is no canvas (`overlay_*`).
 - **Coming soon:** AUR package, once AUR sign-ups reopen.
 
 ## Quick Start

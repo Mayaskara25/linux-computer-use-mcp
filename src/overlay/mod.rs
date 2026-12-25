@@ -5,12 +5,13 @@
 //! animation while an agent is observing (blue), controlling (orange), asking for screen access
 //! (pulsing amber + interactive Allow/Deny card), running a screen lease (solid orange +
 //! countdown badge), working in the background (teal corner badge, no border), or while the
-//! panic stop is engaged (red). Falls back to `notify-send` notifications where layer-shell is
-//! unavailable (GNOME, X11).
+//! panic stop is engaged (red). Without layer-shell, GNOME shows the same through our Shell
+//! extension (`shell_indicator`); elsewhere (X11) it falls back to `notify-send` notifications.
 
 pub mod placement;
 pub mod protocol;
 pub mod render;
+mod shell_indicator;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -1226,7 +1227,8 @@ fn close_notify_send(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Notification-only mode (GNOME, X11): tracks `(stopped, state)` transitions with 10 s idle
+/// Mode without layer-shell (GNOME, X11). On GNOME the Shell extension shows the border and the
+/// status; without it, notifications do: tracks `(stopped, state)` transitions with 10 s idle
 /// release debounce, periodic dead-PID pruning, `notify-send` action prompts for screen requests,
 /// and `inotify` event-driven sleeping.
 fn notify_loop(dir: PathBuf) -> Result<()> {
@@ -1237,10 +1239,14 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
     let mut done_notifier = DoneNotifier::default();
     let mut prompt_notifier = PromptNotifier::new(dir.clone());
     let mut last_prune = Instant::now();
+    let mut last_done = None;
+    let shell = (crate::backends::detect_compositor() == crate::backends::CompositorKind::Gnome)
+        .then(|| shell_indicator::ShellIndicator::start(dir.clone()))
+        .flatten();
 
     loop {
         notifier.reap();
-        let Some(agg) = watch.poll() else {
+        let Some(mut agg) = watch.poll() else {
             return Ok(());
         };
         let now = Instant::now();
@@ -1253,10 +1259,21 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             .flatten();
         prompt_notifier.update(active_prompt, now);
 
+        let mut indicator_ages = false;
+        if let Some(shell) = &shell {
+            keep_finished(&mut last_done, &mut agg);
+            let indicator = shell_indicator::Indicator::for_aggregate(&agg, activity::now_ms());
+            indicator_ages = indicator.is_visible();
+            shell.show(indicator);
+        }
+        let shell_shows = shell.as_ref().is_some_and(|s| s.is_active());
+
         if let Some(msg) = done_notifier.update(&agg, activity::now_ms()) {
             notifier.send(&msg);
         }
-        if let Some(msg) = tracker.update(&agg, now) {
+        if let Some(msg) = tracker.update(&agg, now)
+            && !shell_shows
+        {
             notifier.send(msg);
         }
 
@@ -1269,6 +1286,12 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             }
         } else {
             FALLBACK_POLL_INTERVAL
+        };
+        // Countdowns and "quiet for" change without a state change.
+        let wait = if indicator_ages {
+            wait.min(STATUS_TICK_INTERVAL)
+        } else {
+            wait
         };
 
         if let Some(inot_fd) = watcher.fd.as_ref() {

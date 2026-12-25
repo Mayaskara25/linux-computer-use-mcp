@@ -137,8 +137,9 @@ linux-desktop-mcp doctor    # "GNOME Shell extension: ... active"
 
 - **Workspaces** are numbered from 1 (`--allow-workspace 2`). Windows on all workspaces report `"all"` and are refused by the guard. With GNOME's default "workspaces on primary display only", that includes every window on a second screen.
 - **Screenshots** go through the desktop portal. GNOME asks once for permission.
-- **No border, badge or canvas yet:** GNOME has no layer-shell. Status comes as notifications, and requests to use the screen as a notification with Allow and Deny (needs `notify-send`).
-- **Panic stop and take back:** add `linux-desktop-mcp stop` (e.g. Super+Shift+Esc) and `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
+- **Border and status:** the extension draws the border and shows what the agent does in the top bar, with a Stop button. `Super+Shift+Backspace` is the panic stop once an agent has started working. After an update, run `setup` again and log out and in.
+- **No canvas yet** (`overlay_*`). Requests to use the screen come as a notification with Allow and Deny (needs `notify-send`).
+- **Take back:** add `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
 - **Without the extension** you still get screenshots and background input on apps found through accessibility, but no window list or focus.
 - **When the extension stops** (screen locked, or turned off), window calls fail instead of reporting an empty desktop.
 - **Access:** any program in your session can call the extension, as with other window-control extensions. Flatpak apps can't, unless they were given access to `org.gnome.Shell`.

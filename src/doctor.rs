@@ -49,7 +49,7 @@ pub async fn run_doctor() -> bool {
 
     let (compositor, overlay_support, session_res, lock_state) = tokio::join!(
         check_compositor(&kind),
-        check_overlay_support(),
+        check_overlay_support(&kind),
         session_fut,
         check_lock_state()
     );
@@ -202,7 +202,21 @@ fn tool_checks_for_compositor(kind: &CompositorKind) -> Vec<CheckResult> {
     }
 }
 
-async fn check_overlay_support() -> CheckResult {
+async fn check_overlay_support(kind: &CompositorKind) -> CheckResult {
+    if *kind == CompositorKind::Gnome
+        && let Ok(Some(2..)) = crate::backends::gnome::GnomeBackend::new()
+            .extension_version()
+            .await
+    {
+        return CheckResult {
+            name: "Overlay support",
+            status: CheckStatus::Ok,
+            detail:
+                "the GNOME Shell extension draws the border, status and Stop button (no canvas)"
+                    .to_string(),
+            fix: None,
+        };
+    }
     let name = "Overlay support (wlr-layer-shell)";
     if !env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         return CheckResult {
@@ -770,7 +784,9 @@ async fn check_gnome_extension() -> CheckResult {
         Ok(Some(EXTENSION_API)) => (CheckStatus::Ok, format!("{EXTENSION_UUID} active")),
         Ok(Some(v)) => (
             CheckStatus::Warn,
-            format!("{EXTENSION_UUID} has API version {v}, this binary expects {EXTENSION_API}"),
+            format!(
+                "{EXTENSION_UUID} running has API version {v}, this binary expects {EXTENSION_API}"
+            ),
         ),
         Ok(None) => (CheckStatus::Warn, format!("{EXTENSION_UUID} is not active")),
         Err(err) => (CheckStatus::Warn, format!("{err:#}")),
