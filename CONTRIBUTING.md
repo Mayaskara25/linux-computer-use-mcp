@@ -26,6 +26,6 @@ Adding a new Linux compositor or window manager takes **~60 lines of Rust** — 
 
 Bigger pieces where help is wanted:
 
-- **GNOME Shell window control:** `list_windows` / `focus_window` through a Shell extension; screenshots already work.
+- **GNOME border and badge:** GNOME has no layer-shell, so the Shell extension (`extension/gnome`) has to draw them. Reports from GNOME 45-50 are welcome too: only 51 is tested.
 - **Native Wayland screencopy:** capture with `zwlr_screencopy_manager_v1` into a reused `shm` buffer instead of `grim`.
 - **NixOS flake and Home Manager module:** package the binary with an optional `uaccess` udev rule.

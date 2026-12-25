@@ -1,0 +1,8 @@
+{
+  "uuid": "linux-desktop-mcp@mayaskara25.github.io",
+  "name": "linux-desktop-mcp",
+  "description": "Lets the linux-desktop-mcp server list, focus and move windows, and read the pointer position and the keyboard shortcuts. No network, no settings.",
+  "url": "https://github.com/Mayaskara25/linux-computer-use-mcp",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "version-name": "1"
+}

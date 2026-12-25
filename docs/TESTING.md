@@ -308,7 +308,7 @@ Report these anyway when you hit them, but don't count them as new bugs:
 - The border overlay appears in full-screen screenshots (window screenshots avoid it).
 - `window_id:"all"` coordinates are unreliable on Wayland.
 - Typing assumes a US keyboard layout; use `use_clipboard:true` on other layouts.
-- Sway and X11 need testing on real desktops. On GNOME, window list and focus are not implemented.
+- Sway and X11 need testing on real desktops. On GNOME there is no border, badge or canvas.
 - **GTK popups swallow the first outside click (toolkit behaviour, B9).** While a popup holds
   the pointer grab (the filename completion list under a GTK file chooser's Name entry, an open
   menu, a combo popup), the first click anywhere else only dismisses the popup. Pressing *Save*

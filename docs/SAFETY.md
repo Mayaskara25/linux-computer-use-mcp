@@ -8,7 +8,7 @@ All `linux-desktop-mcp` server processes (MCP stdio servers and `serve --socket`
 - **Password fields:** AT-SPI2 snapshots omit password values, and `desktop_get_text` refuses password fields.
 - **Read-only mode:** pass `--read-only` to allow inspection/snapshots while blocking all mutating input and focus tools.
 - **Workspace confinement:** pass `--allow-workspace <name>` (repeatable, or `LINUX_DESKTOP_MCP_ALLOW_WORKSPACES=9,10`) to refuse input and focus outside allowed workspaces.
-- **Lock-screen guard:** mutating input and focus tools are automatically refused while the session is locked (`systemd-logind` `LockedHint`, `hyprlock`, `swaylock`, `gtklock`, or `waylock`). Read-only tools stay available.
+- **Lock-screen guard:** mutating input and focus tools are automatically refused while the session is locked (`systemd-logind` `LockedHint`, which GNOME and Plasma set, `hyprlock`, `swaylock`, `gtklock`, or `waylock`). Read-only tools stay available.
 - **Strict timeouts:** AT-SPI2 and clipboard calls have strict timeouts so stalled apps cannot hang the server.
 
 ## Screen-in-Use Border (`wlr-layer-shell`)

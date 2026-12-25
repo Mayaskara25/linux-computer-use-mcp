@@ -2,7 +2,8 @@
 //!
 //! Detection order:
 //! 1. `org.freedesktop.login1` on the system bus: resolve the session from `$XDG_SESSION_ID`
-//!    (falling back to `GetSessionByPID(own pid)`), then read `LockedHint`.
+//!    (falling back to `GetSessionByPID(own pid)`, then to the user's graphical session: GNOME
+//!    and Plasma start apps outside any session), then read `LockedHint`.
 //! 2. Known Wayland screen lockers (`hyprlock`, `swaylock`, `gtklock`, `waylock`) running for
 //!    the current UID, via a `/proc/<pid>/comm` scan (exact executable name, skipping zombies).
 //!    Checked both as a fallback when logind is unavailable and when logind reports `LockedHint =
@@ -28,6 +29,8 @@ pub const LOCKED_MESSAGE: &str =
 pub const LOCK_CACHE_TTL: Duration = Duration::from_millis(750);
 
 const LOGIND_TIMEOUT: Duration = Duration::from_millis(500);
+/// logind's alias for the caller's session or, without one, the user's graphical session.
+const GRAPHICAL_SESSION_PATH: &str = "/org/freedesktop/login1/session/auto";
 const KNOWN_LOCKERS: &[&str] = &["hyprlock", "swaylock", "gtklock", "waylock"];
 
 static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -177,9 +180,11 @@ impl SystemLockProbe {
             ),
         )
         .await
-        .ok()?
         .ok()?;
-        reply.body().deserialize::<OwnedObjectPath>().ok()
+        match reply {
+            Ok(reply) => reply.body().deserialize::<OwnedObjectPath>().ok(),
+            Err(_) => OwnedObjectPath::try_from(GRAPHICAL_SESSION_PATH).ok(),
+        }
     }
 
     /// Probe the current session lock state along with a human-readable detail string (for `doctor`).

@@ -820,9 +820,9 @@ impl A11yClient {
         let toolkits = futures_toolkits(&self.conn, &start_nodes).await;
         let mut inset_window = None;
         if let (Some(w), [app], [toolkit]) = (window, start_nodes.as_slice(), toolkits.as_slice())
-            && toolkit_omits_showing(toolkit)
+            && let Some(inset) = frame_inset_fix(toolkit)
         {
-            inset_window = self.undo_frame_insets(app, w, &mut tops).await;
+            inset_window = self.undo_frame_insets(app, w, &mut tops, inset).await;
         }
         if let Some(w) = &inset_window {
             start_nodes[0].origin = Some(w.rect);
@@ -899,12 +899,14 @@ impl A11yClient {
     /// Firefox can go on counting the margin of a drop shadow it no longer draws (sway tiles its
     /// window after it opened): its frame then starts at e.g. 20,20 inside its own window, and so
     /// does every element. Moves the origins in `tops` back by that much, and returns `window`
-    /// with its rect moved if its own frame is affected.
+    /// with its rect moved if its own frame is affected. `inset` finds the new rect; for Qt it
+    /// skips the titlebar that Qt draws itself ([`qt_titlebar_inset`]).
     async fn undo_frame_insets(
         &self,
         app: &NodeRef,
         window: &WindowInfo,
         tops: &mut [TopOrigin],
+        inset: fn(Rect, Rect) -> Option<Rect>,
     ) -> Option<WindowInfo> {
         let frames = get_children(&self.conn, &app.bus_name, app.path.as_str())
             .await
@@ -920,12 +922,12 @@ impl A11yClient {
             let Some(raw) = raw else { continue };
             let key = name.trim().to_ascii_lowercase();
             for (_, rect) in tops.iter_mut().filter(|(t, _)| *t == key) {
-                if let Some(r) = undo_inset(raw, *rect) {
+                if let Some(r) = inset(raw, *rect) {
                     *rect = r;
                 }
             }
             if (only || key == title)
-                && let Some(rect) = undo_inset(raw, window.rect)
+                && let Some(rect) = inset(raw, window.rect)
             {
                 moved = Some(WindowInfo {
                     rect,
@@ -2762,10 +2764,24 @@ impl A11yClient {
             }
             pids.sort_by_key(|(slot, _, _, _)| *slot);
 
-            if let Some((_, bus, path, _)) = pids
-                .into_iter()
-                .find(|(_, _, _, pid)| *pid == Some(target_pid))
-            {
+            pids.retain(|(_, _, _, pid)| *pid == Some(target_pid));
+            // On GNOME, Qt loads its GTK platform theme, and GTK registers a second app without
+            // any windows for the same process: take the one that has some.
+            let mut chosen = 0;
+            if pids.len() > 1 {
+                for (i, (_, bus, path, _)) in pids.iter().enumerate() {
+                    let children = tokio::time::timeout(
+                        APP_NAME_TIMEOUT,
+                        get_children(&self.conn, bus, path.as_str()),
+                    )
+                    .await;
+                    if matches!(children, Ok(Ok(c)) if !c.is_empty()) {
+                        chosen = i;
+                        break;
+                    }
+                }
+            }
+            if let Some((_, bus, path, _)) = pids.into_iter().nth(chosen) {
                 let name =
                     get_name_timeout(&self.conn, &bus, path.as_str(), APP_NAME_TIMEOUT).await;
                 let label = if name.is_empty() { bus.clone() } else { name };
@@ -4554,6 +4570,39 @@ fn undo_inset(raw: Rect, win: Rect) -> Option<Rect> {
     (shifted && whole).then(|| popup_anchor(raw, win))
 }
 
+/// The content area of a Qt window that draws its own titlebar (GNOME has no server-side ones):
+/// the compositor's rect includes the titlebar and thin borders, but Qt counts positions from the
+/// content below them. `None` when the two agree.
+fn qt_titlebar_inset(raw: Rect, win: Rect) -> Option<Rect> {
+    const MAX_BORDERS: u32 = 32;
+    const MAX_TITLEBAR: u32 = 64;
+    if (raw.x, raw.y) != (0, 0) || !raw.is_non_empty() {
+        return None;
+    }
+    let sides = win.width.checked_sub(raw.width)?;
+    // The bottom border is as thick as the side ones; the rest of the height is the titlebar.
+    let top = win.height.checked_sub(raw.height)?.checked_sub(sides / 2)?;
+    (sides <= MAX_BORDERS && (1..=MAX_TITLEBAR).contains(&top)).then(|| {
+        Rect::new(
+            win.x.saturating_add((sides / 2) as i32),
+            win.y.saturating_add(top as i32),
+            raw.width,
+            raw.height,
+        )
+    })
+}
+
+/// How to correct the window origin for apps of `toolkit`, if they need it.
+fn frame_inset_fix(toolkit: &str) -> Option<fn(Rect, Rect) -> Option<Rect>> {
+    if toolkit_omits_showing(toolkit) {
+        Some(undo_inset)
+    } else if toolkit.eq_ignore_ascii_case("qt") {
+        Some(qt_titlebar_inset)
+    } else {
+        None
+    }
+}
+
 /// Convert window-relative AT-SPI2 extents (`ATSPI_COORD_TYPE_WINDOW`) into logical
 /// screen coordinates using `window_rect`, with saturating arithmetic.
 fn normalize_rect(raw: Rect, window_rect: Option<Rect>) -> Rect {
@@ -5438,6 +5487,28 @@ mod tests {
         assert_eq!(undo_inset(Rect::new(0, 0, 1280, 800), win), None);
         assert_eq!(undo_inset(Rect::new(20, 20, 400, 300), win), None);
         assert_eq!(undo_inset(Rect::new(100, 50, 1280, 800), win), None);
+    }
+
+    #[test]
+    fn qt_origin_starts_below_the_titlebar_qt_draws() {
+        // Measured on GNOME 51 with Qt 5.15.
+        let win = Rect::new(347, 100, 906, 733);
+        let content = Rect::new(0, 0, 900, 700);
+        assert_eq!(
+            qt_titlebar_inset(content, win),
+            Some(Rect::new(350, 130, 900, 700))
+        );
+        // Maximized: a titlebar, but no borders.
+        assert_eq!(
+            qt_titlebar_inset(Rect::new(0, 0, 1600, 840), Rect::new(0, 30, 1600, 870)),
+            Some(Rect::new(0, 60, 1600, 840))
+        );
+        // No titlebar, a hidden window with a stale size, a frame that isn't the window.
+        assert_eq!(qt_titlebar_inset(content, Rect::new(5, 5, 900, 700)), None);
+        assert_eq!(qt_titlebar_inset(content, Rect::new(5, 5, 640, 480)), None);
+        assert_eq!(qt_titlebar_inset(content, Rect::new(5, 5, 1600, 900)), None);
+        assert!(frame_inset_fix("Qt").is_some());
+        assert!(frame_inset_fix("GTK").is_none());
     }
 
     #[test]

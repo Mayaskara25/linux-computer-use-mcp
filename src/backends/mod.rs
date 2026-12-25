@@ -1,3 +1,4 @@
+pub mod gnome;
 pub mod hyprland;
 pub mod kde;
 pub mod portal;
@@ -220,13 +221,13 @@ pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
     match detect_compositor() {
         CompositorKind::Hyprland => Ok(Box::new(hyprland::HyprlandBackend::from_env()?)),
         CompositorKind::Sway => Ok(Box::new(wlroots::SwayBackend::new())),
-        CompositorKind::Gnome => Ok(Box::new(portal::PortalBackend::new("gnome-portal"))),
+        CompositorKind::Gnome => Ok(Box::new(gnome::GnomeBackend::probed())),
         CompositorKind::Kde => Ok(select_kde_backend_from_probe(
             kde::probe_kwin_scripting_blocking(),
         )),
         CompositorKind::X11 => Ok(Box::new(x11::X11Backend::new())),
         other => bail!(
-            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, KDE/KWin, GNOME portal, X11). \
+            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, KDE/KWin, GNOME, X11). \
              See CONTRIBUTING.md to add an adapter in ~60 lines."
         ),
     }
