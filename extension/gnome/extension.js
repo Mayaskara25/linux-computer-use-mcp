@@ -15,7 +15,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const API_VERSION = 2;
+const API_VERSION = 3;
 const OBJECT_PATH = '/io/github/linux_desktop_mcp/Shell';
 const IFACE = `
 <node>
@@ -41,6 +41,16 @@ const BORDER_PX = 5;
 const FADE_MS = 110;
 // GNOME itself uses <Super><Shift>Escape.
 const STOP_KEY = '<Super><Shift>BackSpace';
+const CARD_WIDTH = 420;
+const CARD_MARGIN = 12;
+// The card can open right under the pointer: a click already on its way must not answer it.
+const CARD_ARM_MS = 500;
+// Normal and hovered.
+const CARD_COLORS = {
+    allow: ['#16A34A', '#22C55E'],
+    handover: ['#EA580C', '#F97316'],
+    deny: ['#3F3F46', '#DC2626'],
+};
 const BUTTON_LABELS = {stop: 'Stop', resume: 'Resume', takeback: 'Take back'};
 
 const WINDOW_TYPES = [
@@ -91,6 +101,145 @@ function describe(w) {
     };
 }
 
+function box(orientation, spacing, params = {}) {
+    // Not St.BoxLayout: how it is told to be vertical depends on the GNOME version.
+    const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+    return new St.Widget({layout_manager: new Clutter.BoxLayout({orientation, spacing: spacing * scale}), ...params});
+}
+
+function text(content, style) {
+    const label = new St.Label({text: String(content ?? ''), style, x_expand: true});
+    label.clutter_text.line_wrap = true;
+    label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+    label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+    return label;
+}
+
+// The agent's request to use the screen, with Allow and Deny, in the top right corner of every
+// monitor. It takes no keyboard focus, so nothing the user is typing can answer it.
+class RequestCard {
+    constructor(spec, onAnswer) {
+        this._spec = spec;
+        this._onAnswer = onAnswer;
+        this._cards = [];
+        this._buttons = [];
+        this._countdowns = [];
+        this._armed = false;
+        this._build(true);
+        this._armSource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CARD_ARM_MS, () => {
+            this._armSource = 0;
+            this._armed = true;
+            this._buttons.forEach(b => (b.reactive = true));
+            return GLib.SOURCE_REMOVE;
+        });
+        this._tickSource = !spec.deadline_ms ? 0 : GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            this._tick();
+            return GLib.SOURCE_CONTINUE;
+        });
+        Main.layoutManager.connectObject('monitors-changed', () => this._rebuild(), this);
+        global.display.connectObject('workareas-changed', () => this._rebuild(), this);
+    }
+
+    destroy() {
+        Main.layoutManager.disconnectObject(this);
+        global.display.disconnectObject(this);
+        for (const source of [this._armSource, this._tickSource]) {
+            if (source)
+                GLib.source_remove(source);
+        }
+        this._clear();
+    }
+
+    _clear() {
+        for (const card of this._cards) {
+            card.remove_all_transitions();
+            Main.layoutManager.removeChrome(card);
+            card.destroy();
+        }
+        this._cards = [];
+        this._buttons = [];
+        this._countdowns = [];
+    }
+
+    _rebuild() {
+        this._clear();
+        this._build(false);
+    }
+
+    _build(fresh) {
+        const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
+        for (const m of Main.layoutManager.monitors) {
+            const area = Main.layoutManager.getWorkAreaForMonitor(m.index);
+            const width = Math.min(CARD_WIDTH * scale, area.width);
+            const card = this._card(width, scale);
+            card.set_position(area.x + Math.max(0, area.width - width - CARD_MARGIN * scale),
+                area.y + CARD_MARGIN * scale);
+            Main.layoutManager.addTopChrome(card);
+            this._cards.push(card);
+            if (fresh) {
+                card.opacity = 0;
+                card.ease({opacity: 255, duration: FADE_MS, mode: Clutter.AnimationMode.EASE_OUT_CUBIC});
+            }
+        }
+        this._tick();
+    }
+
+    _card(width, scale) {
+        const {title, window, reason, steps, estimate, deadline_ms: deadline, buttons} = this._spec;
+        const card = box(Clutter.Orientation.VERTICAL, 10, {width, reactive: true,
+            style: 'background-color: #18181B; border: 2px solid #F59E0B; border-radius: 12px; padding: 14px;'});
+        card.add_child(text(title, 'color: #FEF3C7; font-weight: bold;'));
+        card.add_child(text(window, 'color: #A1A1AA; font-size: 0.9em;'));
+        card.add_child(text(reason, 'color: #FAFAFA;'));
+        if (steps?.length) {
+            const list = box(Clutter.Orientation.VERTICAL, 3, {x_expand: true,
+                style: 'background-color: #27272A; border-radius: 6px; padding: 6px 8px;'});
+            for (const step of steps)
+                list.add_child(text(step, 'color: #E4E4E7; font-size: 0.9em;'));
+            card.add_child(list);
+        }
+        if (estimate)
+            card.add_child(text(estimate, 'color: #FDBA74; font-size: 0.9em;'));
+        if (deadline) {
+            const label = text('', 'color: #FBBF24; font-size: 0.9em;');
+            const track = new St.Widget({x_expand: true, height: 8 * scale,
+                style: 'background-color: #3F3F46; border-radius: 4px;'});
+            const bar = new St.Widget({height: 8 * scale,
+                style: 'background-color: #F59E0B; border-radius: 4px;'});
+            track.add_child(bar);
+            card.add_child(label);
+            card.add_child(track);
+            // Padding and border on both sides.
+            this._countdowns.push({label, bar, width: width - 32 * scale});
+        }
+        const row = box(Clutter.Orientation.HORIZONTAL, 8, {x_expand: true});
+        for (const [action, label] of buttons) {
+            // The button that says yes is green; "Let it finish" is orange beside it.
+            const yes = action !== 'deny' && action === buttons[0][0];
+            const [normal, hovered] = CARD_COLORS[yes ? 'allow' : action] ?? CARD_COLORS.deny;
+            const b = new St.Button({label, x_expand: true, can_focus: true, track_hover: true,
+                reactive: this._armed});
+            const paint = () => (b.style = `background-color: ${b.hover ? hovered : normal}; color: white; border-radius: 8px; padding: 8px; font-weight: bold;`);
+            paint();
+            b.connect('notify::hover', paint);
+            b.connect('clicked', () => this._onAnswer(action));
+            this._buttons.push(b);
+            row.add_child(b);
+        }
+        card.add_child(row);
+        return card;
+    }
+
+    _tick() {
+        const {created_ms: created, deadline_ms: deadline} = this._spec;
+        const left = Math.max(0, deadline - Date.now());
+        for (const {label, bar, width} of this._countdowns) {
+            label.text = `Time-bound request: auto-deny in ${Math.ceil(left / 1000)} s`;
+            bar.width = Math.round(width * Math.min(1, left / Math.max(1, deadline - created)));
+        }
+    }
+}
+
 // What the agent is doing: a click-through border around every monitor, and a label with buttons in
 // the top bar, where it covers no window. The overlay process decides what to show.
 class Indicator {
@@ -100,6 +249,9 @@ class Indicator {
         this._border = null;
         this._pulse = false;
         this._badgeKey = '';
+        this._card = null;
+        this._cardKey = '';
+        this._answered = null;
         this._accel = global.display.grab_accelerator(STOP_KEY, Meta.KeyBindingFlags.IGNORE_AUTOREPEAT);
         if (this._accel !== Meta.KeyBindingAction.NONE) {
             this._accelName = Meta.external_binding_name_for_action(this._accel);
@@ -124,13 +276,37 @@ class Indicator {
             global.display.ungrab_accelerator(this._accel);
         }
         this._clearBorder();
+        this._card?.destroy();
+        this._card = null;
         this._button?.destroy();
         this._button = null;
     }
 
-    update({border, pulse, badge, buttons}) {
+    update({border, pulse, badge, buttons, card}) {
         this._setBorder(/^#[0-9a-f]{6}$/i.test(border ?? '') ? border : null, Boolean(pulse));
         this._setBadge(badge, (buttons ?? []).filter(b => b in BUTTON_LABELS));
+        this._setCard(card ?? null);
+    }
+
+    _setCard(spec) {
+        // An answered request can still be sent until the server has the answer.
+        if (spec?.id !== this._answered)
+            this._answered = null;
+        else
+            spec = null;
+        const key = spec ? JSON.stringify(spec) : '';
+        if (key === this._cardKey)
+            return;
+        this._card?.destroy();
+        this._card = null;
+        this._cardKey = key;
+        if (!spec)
+            return;
+        this._card = new RequestCard(spec, action => {
+            this._answered = spec.id;
+            this._setCard(spec);
+            this._onAction(`${action} ${spec.id}`);
+        });
     }
 
     _clearBorder() {

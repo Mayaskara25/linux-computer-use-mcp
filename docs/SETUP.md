@@ -138,7 +138,8 @@ linux-desktop-mcp doctor    # "GNOME Shell extension: ... active"
 - **Workspaces** are numbered from 1 (`--allow-workspace 2`). Windows on all workspaces report `"all"` and are refused by the guard. With GNOME's default "workspaces on primary display only", that includes every window on a second screen.
 - **Screenshots** go through the desktop portal. GNOME asks once for permission.
 - **Border and status:** the extension draws the border and shows what the agent does in the top bar, with a Stop button. `Super+Shift+Backspace` is the panic stop once an agent has started working. After an update, run `setup` again and log out and in.
-- **No canvas yet** (`overlay_*`). Requests to use the screen come as a notification with Allow and Deny (needs `notify-send`).
+- **Requests to use the screen** show a card with Allow and Deny in the top right corner. Without the extension, or with one from 0.6.0, they come as a notification (needs `notify-send`).
+- **No canvas yet** (`overlay_*`).
 - **Take back:** add `linux-desktop-mcp takeback` (e.g. Super+Shift+H) in Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
 - **Without the extension** you still get screenshots and background input on apps found through accessibility, but no window list or focus.
 - **When the extension stops** (screen locked, or turned off), window calls fail instead of reporting an empty desktop.
