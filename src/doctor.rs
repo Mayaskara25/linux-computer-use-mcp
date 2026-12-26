@@ -204,16 +204,17 @@ fn tool_checks_for_compositor(kind: &CompositorKind) -> Vec<CheckResult> {
 
 async fn check_overlay_support(kind: &CompositorKind) -> CheckResult {
     if *kind == CompositorKind::Gnome
-        && let Ok(Some(2..)) = crate::backends::gnome::GnomeBackend::new()
+        && let Ok(Some(api @ 2..)) = crate::backends::gnome::GnomeBackend::new()
             .extension_version()
             .await
     {
+        let card = if api >= 3 { " and Allow/Deny card" } else { "" };
         return CheckResult {
             name: "Overlay support",
             status: CheckStatus::Ok,
-            detail:
-                "the GNOME Shell extension draws the border, status and Stop button (no canvas)"
-                    .to_string(),
+            detail: format!(
+                "the GNOME Shell extension draws the border, status, Stop button{card} (no canvas)"
+            ),
             fix: None,
         };
     }

@@ -365,6 +365,15 @@ pub fn pulse_amber(elapsed_secs: f32) -> [u8; 3] {
     [lerp(0xB4, 0xFB), lerp(0x53, 0xBF), lerp(0x09, 0x24)]
 }
 
+/// The screen request to ask the user about. During an approved step lease and after a Stop none
+/// is; during a handover the agent can still ask for more.
+fn prompt_to_show(agg: &Aggregate) -> Option<&PendingPrompt> {
+    let step_lease = agg.active_lease.as_ref().is_some_and(|l| !l.handover);
+    (!agg.stopped && !step_lease)
+        .then_some(agg.pending_prompt.as_ref())
+        .flatten()
+}
+
 /// Remaining fraction (`0.0..=1.0`) and whole seconds left for a prompt with `deadline_ms`.
 pub fn deadline_progress(prompt: &PendingPrompt, now_wall_ms: u64) -> Option<(f32, u64)> {
     let dl = prompt.deadline_ms?;
@@ -1227,8 +1236,8 @@ fn close_notify_send(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Mode without layer-shell (GNOME, X11). On GNOME the Shell extension shows the border and the
-/// status; without it, notifications do: tracks `(stopped, state)` transitions with 10 s idle
+/// Mode without layer-shell (GNOME, X11). On GNOME the Shell extension shows the border, the
+/// status and the Allow/Deny card; without it, notifications do: tracks `(stopped, state)` transitions with 10 s idle
 /// release debounce, periodic dead-PID pruning, `notify-send` action prompts for screen requests,
 /// and `inotify` event-driven sleeping.
 fn notify_loop(dir: PathBuf) -> Result<()> {
@@ -1254,11 +1263,6 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             activity::prune_dead(&dir);
             last_prune = now;
         }
-        let active_prompt = (!agg.stopped && agg.active_lease.is_none())
-            .then_some(agg.pending_prompt.as_ref())
-            .flatten();
-        prompt_notifier.update(active_prompt, now);
-
         let mut indicator_ages = false;
         if let Some(shell) = &shell {
             keep_finished(&mut last_done, &mut agg);
@@ -1267,6 +1271,8 @@ fn notify_loop(dir: PathBuf) -> Result<()> {
             shell.show(indicator);
         }
         let shell_shows = shell.as_ref().is_some_and(|s| s.is_active());
+        let shell_asks = shell.as_ref().is_some_and(|s| s.shows_cards());
+        prompt_notifier.update(prompt_to_show(&agg).filter(|_| !shell_asks), now);
 
         if let Some(msg) = done_notifier.update(&agg, activity::now_ms()) {
             notifier.send(&msg);
@@ -2203,22 +2209,9 @@ impl Overlay {
         let spec = badge_spec_for(&self.last_agg, now_wall);
         self.update_badge(spec, qh);
 
-        let prompt = if !self.last_agg.stopped
-            && !self
-                .last_agg
-                .active_lease
-                .as_ref()
-                .is_some_and(|l| !l.handover)
-            && self.last_agg.pending_prompt.is_some()
-        {
-            self.last_agg
-                .pending_prompt
-                .as_ref()
-                .filter(|p| self.answered_request_id.as_deref() != Some(p.request_id.as_str()))
-                .cloned()
-        } else {
-            None
-        };
+        let prompt = prompt_to_show(&self.last_agg)
+            .filter(|p| self.answered_request_id.as_deref() != Some(p.request_id.as_str()))
+            .cloned();
         let card_was_showing = self.active_prompt.is_some() || self.active_picker.is_some();
         self.update_prompt(prompt, qh);
 
@@ -4126,6 +4119,41 @@ mod tests {
     fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * w + x) * 4) as usize;
         [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn requests_are_shown_except_after_a_stop_or_during_a_step_lease() {
+        let mut a = agg(State::Asking, false);
+        assert!(prompt_to_show(&a).is_none());
+        a.pending_prompt = Some(PendingPrompt {
+            request_id: "r1".into(),
+            reason: "test".into(),
+            window_label: "app".into(),
+            steps: vec![],
+            created_ms: 0,
+            deadline_ms: None,
+            daemon_pid: 1,
+            kind: PromptKind::Steps,
+            estimate_s: None,
+            offer_handover: false,
+        });
+        assert!(prompt_to_show(&a).is_some());
+        for (handover, shown) in [(false, false), (true, true)] {
+            a.active_lease = Some(ActiveLease {
+                request_id: "r0".into(),
+                window_label: "app".into(),
+                ends_at_ms: 0,
+                handover,
+                daemon_pid: 1,
+                estimate_updated_ms: None,
+                hard_ends_at_ms: None,
+                awaiting_estimate: false,
+            });
+            assert_eq!(prompt_to_show(&a).is_some(), shown);
+        }
+        a.active_lease = None;
+        a.stopped = true;
+        assert!(prompt_to_show(&a).is_none());
     }
 
     #[test]

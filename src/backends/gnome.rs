@@ -28,7 +28,7 @@ use crate::types::{Rect, WindowInfo};
 
 pub const EXTENSION_UUID: &str = "linux-desktop-mcp@mayaskara25.github.io";
 /// `API_VERSION` in `extension.js`.
-pub const EXTENSION_API: u32 = 2;
+pub const EXTENSION_API: u32 = 3;
 
 pub(crate) const SHELL_BUS: &str = "org.gnome.Shell";
 pub(crate) const EXT_PATH: &str = "/io/github/linux_desktop_mcp/Shell";

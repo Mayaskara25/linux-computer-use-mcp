@@ -15,7 +15,7 @@ All `linux-desktop-mcp` server processes (MCP stdio servers and `serve --socket`
 
 The first observe/control call auto-starts `linux-desktop-mcp overlay`, a click-through 5 px frame across every output (empty input region so it never eats clicks). It is single-instance (`flock`), handles output hot-plug and scaling, and exits 60 s after the last server stops.
 
-Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. GNOME has no `wlr-layer-shell`: there our Shell extension draws the border and puts the status in the top bar, with **Stop** and **Resume** buttons (**Take back** during a handover). `Super+Shift+Backspace` stops agents from anywhere, also in a fullscreen window, which hides the top bar. It works once an agent has started working. On X11, or on GNOME without the extension, status comes as `notify-send` notifications.
+Disable with `serve --no-overlay` or `LINUX_DESKTOP_MCP_NO_OVERLAY=1`. GNOME has no `wlr-layer-shell`: there our Shell extension draws the border and the **Allow / Deny** card, and puts the status in the top bar, with **Stop** and **Resume** buttons (**Take back** during a handover). `Super+Shift+Backspace` stops agents from anywhere, also in a fullscreen window, which hides the top bar. It works once an agent has started working. On X11, or on GNOME without the extension, status comes as `notify-send` notifications.
 
 | State | Visual Indicator | When |
 | :--- | :--- | :--- |

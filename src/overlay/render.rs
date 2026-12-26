@@ -208,6 +208,29 @@ fn takeback_label() -> &'static str {
     }
 }
 
+/// Title of the screen-request card.
+pub fn prompt_title(prompt: &PendingPrompt) -> &'static str {
+    if prompt.kind == PromptKind::Handover {
+        "Screen handover requested"
+    } else {
+        "Screen access requested"
+    }
+}
+
+/// Estimate line of the screen-request card (handovers, and step requests with `estimate_s`).
+pub fn prompt_estimate(prompt: &PendingPrompt) -> Option<String> {
+    match prompt.estimate_s {
+        Some(secs) => Some(format!(
+            "Agent estimates {} (updatable; take back anytime)",
+            format_estimate_duration(secs)
+        )),
+        None if prompt.kind == PromptKind::Handover => {
+            Some("Handover mode: agent will state an estimate (take back anytime)".into())
+        }
+        None => None,
+    }
+}
+
 /// Human-friendly duration label for handover estimates (e.g. `~3 min`, `~45 s`).
 pub fn format_estimate_duration(secs: u64) -> String {
     if secs >= 90 {
@@ -622,7 +645,7 @@ impl CanvasRenderer {
             None
         };
 
-        let estimate_y = if prompt.kind == PromptKind::Handover || prompt.estimate_s.is_some() {
+        let estimate_y = if prompt_estimate(prompt).is_some() {
             let ey = y;
             y += 22;
             Some(ey)
@@ -739,14 +762,9 @@ impl CanvasRenderer {
             5.0 * s,
             Color::from_rgba8(border_rgb[0], border_rgb[1], border_rgb[2], 255),
         );
-        let header_title = if prompt.kind == PromptKind::Handover {
-            "Screen handover requested"
-        } else {
-            "Screen access requested"
-        };
         self.draw_text(
             &mut pixmap,
-            header_title,
+            prompt_title(prompt),
             pad + 16.0,
             layout.header_y as f32,
             Some(content_w - 16.0),
@@ -834,14 +852,7 @@ impl CanvasRenderer {
         }
 
         // Estimate text (for handover requests, or step requests carrying estimate_s).
-        if let Some(est_y) = layout.estimate_y {
-            let est_label = match prompt.estimate_s {
-                Some(secs) => format!(
-                    "Agent estimates {} (updatable; take back anytime)",
-                    format_estimate_duration(secs)
-                ),
-                None => "Handover mode: agent will state an estimate (take back anytime)".into(),
-            };
+        if let (Some(est_y), Some(est_label)) = (layout.estimate_y, prompt_estimate(prompt)) {
             self.draw_text(
                 &mut pixmap,
                 &est_label,

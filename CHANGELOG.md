@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Allow/Deny card on GNOME**: a request to use the screen now shows the same card as on the other desktops, in the top
+  right corner of every monitor, instead of a notification. It has the steps, the time left and "Let it finish", takes no
+  keyboard focus, and ignores clicks in its first half second. Run `linux-desktop-mcp setup` and log out and in to get
+  it; until then requests keep coming as a notification.
+
+### Fixed
+- **GNOME, X11**: a request made during a handover was never shown to the user.
+
 ## [0.6.0] - 2026-12-25
 
 GNOME works like the other desktops now, except for the canvas. Tested on GNOME 51 with one unscaled screen; reports from
