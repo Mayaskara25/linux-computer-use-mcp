@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::search::LastRead;
 use super::{ClientSession, parse_observe_mode, pick_window};
 use crate::a11y::DEFAULT_MAX_DEPTH;
 use crate::a11y::element_map::{IdRegistry, NameQuery, UiElement};
@@ -23,6 +24,9 @@ const NAME_POLL_MS: u64 = 100;
 const MAX_CANDIDATES: usize = 8;
 /// Element cap of a name-target / wait walk (it also keeps off-screen page elements).
 pub(super) const WALK_MAX_ELEMENTS: usize = 2000;
+/// Same for a search. Walks go level by level, so a limit cuts off the buttons in the rows of a
+/// long page first; the time limit of a walk still holds.
+pub(super) const SEARCH_MAX_ELEMENTS: usize = 8000;
 
 /// Parsed `target` object.
 #[derive(Debug, Clone)]
@@ -378,6 +382,14 @@ impl ClientSession {
     /// `self.elements` / `self.ids` so ids stay stable for the same bus+path, exactly as a
     /// `desktop_snapshot` would. The matcher then applies modal scoping via [`ElementMap::find`].
     pub(super) async fn fresh_map(&mut self, window_spec: Option<&str>) -> Result<()> {
+        self.fresh_map_up_to(window_spec, WALK_MAX_ELEMENTS).await
+    }
+
+    pub(super) async fn fresh_map_up_to(
+        &mut self,
+        window_spec: Option<&str>,
+        max_elements: usize,
+    ) -> Result<()> {
         let windows = self.daemon.backend.list_windows().await?;
         let target = pick_window(&windows, window_spec)?;
         if window_spec.is_none() && target.is_none() {
@@ -388,6 +400,7 @@ impl ClientSession {
         #[cfg(not(test))]
         let faked: Option<crate::a11y::element_map::ElementMap> = None;
         let mut page_nodes = None;
+        let mut incomplete = None;
         let mut elements = match faked {
             Some(m) => m,
             None => {
@@ -396,7 +409,7 @@ impl ClientSession {
                     .snapshot_window_opts(
                         target.as_ref(),
                         &windows,
-                        WALK_MAX_ELEMENTS,
+                        max_elements,
                         DEFAULT_MAX_DEPTH,
                         true,
                     )
@@ -411,7 +424,7 @@ impl ClientSession {
                             .snapshot_window_opts(
                                 target.as_ref(),
                                 &windows,
-                                WALK_MAX_ELEMENTS,
+                                max_elements,
                                 DEFAULT_MAX_DEPTH,
                                 true,
                             )
@@ -419,6 +432,7 @@ impl ClientSession {
                     }
                 };
                 page_nodes = snap.page_nodes;
+                incomplete = snap.incomplete;
                 snap.elements
             }
         };
@@ -451,6 +465,9 @@ impl ClientSession {
         self.window_key = Some(key);
         self.ids = next_ids;
         self.elements = elements;
+        let mut read = LastRead::new(target.as_ref(), page_nodes, incomplete, None);
+        read.improvable |= incomplete.is_some() && max_elements < SEARCH_MAX_ELEMENTS;
+        self.last_read = Some(read);
         self.last_window_arg = window_spec.map(str::to_string);
         Ok(())
     }

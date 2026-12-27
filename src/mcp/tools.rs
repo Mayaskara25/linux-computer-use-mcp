@@ -71,9 +71,11 @@ pub fn tool_definitions() -> &'static Value {
                     "mode": { "type": "string", "enum": ["auto", "full", "diff"] },
                     "root": { "type": "string", "description": "Only descendants of this element ID." },
                     "filter": { "type": "object", "properties": { "role": { "type": "string" }, "name": { "type": "string" } } },
+                    "query": { "type": "string", "description": "Search the last snapshot." },
+                    "fresh": { "type": "boolean", "description": "query: re-read." },
                     "interactive_only": { "type": "boolean", "description": "Drop text/heading." },
                     "scope": { "type": "string", "enum": ["auto", "window"], "description": "window = no modal scoping." },
-                    "denoise": { "type": "boolean", "description": "Drop noise (default true)." },
+                    "denoise": { "type": "boolean", "description": "Default true." },
                     "max_tokens": { "type": "integer", "description": "List budget (default 1500)." },
                     "max_elements": { "type": "integer" },
                     "coords": { "type": "boolean", "description": "Add @x,y,wxh." },
@@ -279,9 +281,13 @@ pub fn tool_definitions() -> &'static Value {
                             },
                             "required": ["tool"]
                         }
+                    },
+                    "lanes": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Or 2-6 parallel {window_id, actions}, background only."
                     }
-                })),
-                "required": ["actions"]
+                }))
             }
         },
         {
@@ -504,7 +510,7 @@ mod tests {
     /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3),
     /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), `overlay_text`/`overlay_image`/`overlay_draw` (WP5b),
     /// `desktop_status` (0.4.1), and handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`).
-    const BYTES_BUDGET: usize = 17750;
+    const BYTES_BUDGET: usize = 17900;
 
     #[test]
     fn tool_list_is_small_and_complete() {

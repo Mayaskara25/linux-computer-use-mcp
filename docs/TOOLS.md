@@ -10,13 +10,40 @@ Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_pres
 
 | Tool | Behavior | Key Parameters |
 | :--- | :--- | :--- |
-| `desktop_snapshot` | Compact AT-SPI2 element list with stable IDs (`e17 btn Save`, `e18 in "Search" =hello *`, `e19 chk Wrap ✓ !dis`). IDs survive UI changes within a window. | `window_id` (default focused, or `"all"`), `mode` (`auto` / `full` / `diff`), `root`, `filter {role, name}` (`name` also searches values and what is scrolled out of view), `interactive_only`, `denoise` (default `true`), `scope` (`auto` / `window`; open modal dialogs are scoped to by default), `max_tokens` (default `1500`), `max_elements`, `coords` (`@x,y,wxh`, implied by `include_screenshot`), `text_format` (`compact` / `verbose`), `include_screenshot`, `annotate_som` (default `true`), `max_width` (default `1280`, `0` native), `format` (`jpeg` / `png`), `quality` |
+| `desktop_snapshot` | Compact AT-SPI2 element list with stable IDs (`e17 btn Save`, `e18 in "Search" =hello *`, `e19 chk Wrap ✓ !dis`). IDs survive UI changes within a window. | `window_id` (default focused, or `"all"`), `mode` (`auto` / `full` / `diff`), `root`, `filter {role, name}` (`name` also searches values and what is scrolled out of view), `query` (search the last snapshot, see below), `fresh` (with `query`: read the window again), `interactive_only`, `denoise` (default `true`), `scope` (`auto` / `window`; open modal dialogs are scoped to by default), `max_tokens` (default `1500`), `max_elements`, `coords` (`@x,y,wxh`, implied by `include_screenshot`), `text_format` (`compact` / `verbose`), `include_screenshot`, `annotate_som` (default `true`), `max_width` (default `1280`, `0` native), `format` (`jpeg` / `png`), `quality` |
 | `desktop_get_text` | Full name, AT-SPI2 Text-interface content, and Value of an element (snapshot names are truncated at 40 chars). Refuses password fields. | `element_id`, `target`, `max_chars` (default `2000`) |
 | `desktop_zoom` | Full-resolution or `2x`/`3x` nearest-neighbour crop of a screen or screenshot region. Read-only; preserves the stored screenshot `coord_space`. | `x`, `y`, `width`, `height`, `coord_space`, `scale` (`1` / `2` / `3`), `max_width`, `format`, `quality` |
 | `desktop_ocr` | OCR visible text via optional `tesseract` CLI. Defaults to the focused window and returns compact `o1 "File" @x,y wxh` lines in screen coordinates. Read-only; reads whatever is visibly rendered on screen. | `window_id`, `region {x, y, width, height}`, `coord_space`, `min_conf` (default `60`), `max_tokens` (default `1500`) |
 | `desktop_list_windows` | Enumerate open windows (`id`, `class`, `title`, `rect`, `focus`, `pid`). | *(none)* |
 | `desktop_cursor` | Report current cursor position vs. where the agent last placed it (`user_moved` indicates human takeover). | *(none)* |
 | `desktop_review` | Post-task summary: input actions taken, each target's current state, and windows opened/closed. | `all` |
+
+### Searching a snapshot
+
+`desktop_snapshot {"query": "order 118 open"}` searches the snapshot the session already has and returns only the matches,
+under their heading and row:
+
+```text
+Window: [firefox] Orders (0x55d0)
+1 match for "order 118 open" in the snapshot from 12 s ago (640 elements; fresh:true reads the window again)
+
+e4 h March:
+e410 row "Order 118":
+  e412 btn Open
+```
+
+- **What matches:** full names and field values, ignoring case, also the part a list line cuts off. Every word must occur, in
+  any order, as part of a word or whole. Words may be spread over one table row, list item or tree item; then the elements
+  that add a word to the row's name are listed. With `filter.role`, all elements of that role in the matching row are listed
+  (`{"query": "order 118", "filter": {"role": "btn"}}`). `root`, `filter.name` and `interactive_only` narrow it further.
+- **Which window:** without `window_id`, the window of the last snapshot (not the focused one).
+- **When the window is read again:** with `fresh: true`; when there is no snapshot of that window; after the session sent input,
+  waited or asked for the screen without a snapshot since; when the window's title changed; and when nothing matched in a
+  snapshot that was partial. The reply says which. Changes the app or the user made meanwhile are not noticed: check the age.
+  A new read covers up to 8000 elements, scrolled-out ones included.
+- **Limits:** 20 matches in document order, then `… N more`; with your own `max_tokens`, as many as fit. The IDs can be used
+  right away. The next plain snapshot still diffs against the last plain one.
+- Matches behind an open dialog are marked. Password contents are never searched. Not available with `--vision-only`.
 
 ---
 
@@ -40,7 +67,7 @@ Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_pres
 
 | Tool | Behavior | Key Parameters |
 | :--- | :--- | :--- |
-| `desktop_batch` | Execute up to 20 `{tool, args, expect?}` actions in order, then return one observation. Waits `step_delay_ms` (default `60`, `0–2000`) between steps so slow toolkits (GTK dialogs, Electron) settle. | `actions` (required, 1–20 items), `step_delay_ms`, `stop_on_error` (default `true`: stops at first error or unmet `expect` and reports step, last state, completed steps, and current UI) |
+| `desktop_batch` | Execute up to 20 `{tool, args, expect?}` actions in order, then return one observation. Waits `step_delay_ms` (default `60`, `0–2000`) between steps so slow toolkits (GTK dialogs, Electron) settle. | `actions` (required, 1–20 items), `step_delay_ms`, `stop_on_error` (default `true`: stops at first error or unmet `expect` and reports step, last state, completed steps, and current UI). Or `lanes` instead of `actions`: see [Lanes](#lanes-several-windows-at-once) |
 | `desktop_wait_for` | Poll until a `target` or `window` `appears`/`disappears`, is `enabled`/`focused`, or matches a `value`. Read-only; also usable inside `desktop_batch`. | `target` / `window`, `state`, `value`, `timeout_ms` (default `5000`, max `30000`) |
 | `desktop_status` | Tell the user, on screen, what the agent is doing; `done: true` shows "Agent finished", ends the agent's handover and refocuses the window the user was in. Sends no input. | `note` (max 80 chars), `done`, `stay` (with `done`: keep the agent's window in front) |
 | `desktop_wait` | Fixed settle delay for UI transitions. | `ms` (required) |
@@ -86,6 +113,31 @@ Prefer a single `desktop_batch` with name targets and `expect` over multiple age
   ]
 }
 ```
+
+### Lanes: several windows at once
+
+Background work in different apps can run in parallel. Send it in one call, with a lane per window:
+
+```json
+{
+  "lanes": [
+    { "window_id": "0x1", "actions": [{ "tool": "desktop_type", "args": { "target": { "name": "Title" }, "text": "Report" } }] },
+    { "window_id": "0x2", "actions": [{ "tool": "desktop_press", "args": { "target": { "name": "Refresh" } }, "expect": { "target": { "name": "Up to date" } } }] }
+  ]
+}
+```
+
+- 2–6 lanes, up to 20 steps each and 40 in total. Steps: `desktop_press`, `desktop_type`, `desktop_focus` (on an element), `desktop_get_text`, `desktop_wait`, `desktop_wait_for`. No real input.
+- Name targets search the lane's window. `element_id` works only for the window you snapshotted last.
+- A lane that fails doesn't stop the others. Lanes on the same app take turns.
+- The panic stop, or the client disconnecting, ends every lane (and a normal batch) before its next step.
+
+### Firefox on a hidden workspace
+
+A hidden Firefox updates its accessibility tree late, at times by half a minute. Its page is still found after it changes its
+title, unless the window has several tabs and the page was never read under its old title. Writing to the same field again
+before Firefox has noticed the last write is refused, since it would mix the two texts. For longer work in Firefox, keep its
+window visible or use `serve --virtual-screen`.
 
 ---
 

@@ -52,12 +52,20 @@ pub struct UiElement {
     /// The untruncated name when `name` was cut for display: name targets match against it.
     #[serde(skip)]
     pub full_name: Option<String>,
+    /// The longer text of a field whose `value` was cut for display (searches use it).
+    #[serde(skip)]
+    pub full_value: Option<String>,
 }
 
 impl UiElement {
     /// The name name-targets match: untruncated when available.
     pub fn match_name(&self) -> &str {
         self.full_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The value searches match: longer than the displayed one when available.
+    pub fn match_value(&self) -> Option<&str> {
+        self.full_value.as_deref().or(self.value.as_deref())
     }
 }
 
@@ -773,7 +781,7 @@ impl ElementMap {
     }
 
     /// Innermost modal dialog index that has elements, unless `scope_window` disables scoping.
-    fn active_modal(&self, scope_window: bool) -> Option<usize> {
+    pub(super) fn active_modal(&self, scope_window: bool) -> Option<usize> {
         if scope_window {
             return None;
         }
@@ -966,7 +974,7 @@ impl ElementMap {
     /// A menu / menu item of an open dropdown (it hangs under a `menu` or a `combo box`), as
     /// opposed to a menu-bar entry. Popups are separate toplevels some toolkits do not tag as part
     /// of the modal dialog that opened them, yet they are what the user is interacting with.
-    fn is_open_popup_item(&self, i: usize) -> bool {
+    pub(super) fn is_open_popup_item(&self, i: usize) -> bool {
         let popup_role = |r: &str| {
             matches!(
                 r,

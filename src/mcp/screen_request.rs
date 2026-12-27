@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 
 use super::events::{HandoverEvent, HandoverEventState};
 use super::{
-    ClientSession, InputState, SharedDaemon, ShotTransform, USER_MOVED_THRESHOLD_PX,
+    ClientSession, InputAccess, InputState, SharedDaemon, ShotTransform, USER_MOVED_THRESHOLD_PX,
     read_bounded_line_with_partial_timeout, remove_stale_socket, windows_matching,
 };
 use crate::a11y::element_map::ElementMap;
@@ -1069,6 +1069,17 @@ impl ScreenRequestManager {
         }
     }
 
+    /// Whether the user gave the screen away since `before` had focus, so `now` having it is wanted.
+    pub(super) fn handover_took_focus(&self, now: &WindowInfo, before: &WindowInfo) -> bool {
+        let st = self.lock();
+        st.handover_starting
+            || st
+                .active_handover
+                .as_ref()
+                .map(ActiveHandover::info)
+                .is_some_and(|h| h.matches_window(now) && !h.matches_window(before))
+    }
+
     /// True if any request is currently pending user approval (refreshes expired deadlines and
     /// panic stop first).
     pub fn has_pending(&self, daemon: &SharedDaemon) -> bool {
@@ -1858,7 +1869,7 @@ impl ScreenRequestManager {
                 None => {
                     // Wait for any in-flight real input or nested step lease to release
                     // `input_lock` before restoring the user's window, workspace, and pointer.
-                    let mut locked = daemon.input_lock.lock().await;
+                    let mut locked = daemon.input_lock.write().await;
                     guard.restore_now(Some(&mut locked)).await;
                 }
             }
@@ -3014,7 +3025,7 @@ async fn restore_desktop(
                 }
             }
             None => {
-                let mut guard = daemon.input_lock.lock().await;
+                let mut guard = daemon.input_lock.write().await;
                 if guard
                     .move_pointer_for_restore(daemon, px, py)
                     .await
@@ -3076,7 +3087,7 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
     let cancel_flag = Arc::new(AtomicBool::new(false));
 
     // Serialize against all other input on the daemon.
-    let mut input = daemon.input_lock.lock().await;
+    let mut input = daemon.input_lock.write().await;
 
     let nested_in_handover = {
         let mut st = daemon.screen_requests.lock();
@@ -3278,7 +3289,13 @@ async fn run_lease(daemon: Arc<SharedDaemon>, request_id: String) {
             let remaining = lease_cap.saturating_sub(lease_start.elapsed());
             let exec = tokio::time::timeout(
                 remaining,
-                lease_session.exec_tool(&step.tool, &step_args, None, Some(&mut *input), None),
+                lease_session.exec_tool(
+                    &step.tool,
+                    &step_args,
+                    None,
+                    &mut InputAccess::lent(&daemon, &mut input),
+                    None,
+                ),
             )
             .await;
 
@@ -4133,6 +4150,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s2.shown_ids.insert("e1".into());
 
@@ -4299,6 +4317,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s1.shown_ids.insert("e5".into());
         let bad_el = call_tool(
@@ -5040,6 +5059,7 @@ mod tests {
                 modal: None,
                 offscreen: false,
                 full_name: None,
+                full_value: None,
             },
             UiElement {
                 id: "e2".into(),
@@ -5058,6 +5078,7 @@ mod tests {
                 modal: None,
                 offscreen: false,
                 full_name: None,
+                full_value: None,
             },
         ]);
         s1.shown_ids.insert("e1".into());
@@ -5270,6 +5291,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s1.shown_ids.insert("e1".into());
 
@@ -5916,6 +5938,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s1.shown_ids.insert("e_out".into());
 
@@ -6047,6 +6070,7 @@ mod tests {
                     modal: None,
                     offscreen: false,
                     full_name: None,
+                    full_value: None,
                 },
                 UiElement {
                     id: "e2".into(),
@@ -6065,6 +6089,7 @@ mod tests {
                     modal: None,
                     offscreen: false,
                     full_name: None,
+                    full_value: None,
                 },
                 UiElement {
                     id: "e3".into(),
@@ -6083,6 +6108,7 @@ mod tests {
                     modal: None,
                     offscreen: false,
                     full_name: None,
+                    full_value: None,
                 },
             ])
         };
@@ -6203,6 +6229,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s1.shown_ids.insert("e_pub".into());
 
@@ -6435,6 +6462,7 @@ mod tests {
             modal: None,
             offscreen: false,
             full_name: None,
+            full_value: None,
         }]);
         s1.shown_ids.insert("e_pub".into());
 
