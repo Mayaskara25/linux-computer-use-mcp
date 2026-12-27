@@ -1,6 +1,15 @@
 // The `tools/list` schema is one large `json!` literal.
 #![recursion_limit = "256"]
 
+/// `eprintln!` that ignores a log that can't be written (full disk, closed terminal): the one in `std`
+/// panics, which ended the session or the whole server.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod a11y;
 pub mod activity;
 pub mod backends;

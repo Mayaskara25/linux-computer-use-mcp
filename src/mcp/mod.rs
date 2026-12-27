@@ -1,7 +1,12 @@
 pub mod canvas;
 pub mod events;
+mod input_access;
 mod journal;
+mod lanes;
+#[cfg(test)]
+mod parallel_tests;
 pub mod screen_request;
+mod search;
 mod targets;
 pub mod tools;
 
@@ -26,6 +31,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use self::input_access::{AppKey, AppTurns, BackgroundActions, InputAccess};
 use self::targets::Condition;
 use crate::a11y::element_map::{
     DEFAULT_MAX_TOKENS, ElementMap, IdRegistry, Line, SnapMode, UiElement, ViewOpts, is_text_role,
@@ -965,13 +971,28 @@ fn resolve_past_titles(
         }
     };
     fix(&mut out);
-    if let Some(steps) = out.get_mut("actions").and_then(Value::as_array_mut) {
-        for step in steps {
+    let fix_steps = |holder: &mut Value, fix: &mut dyn FnMut(&mut Value)| {
+        for step in holder
+            .get_mut("actions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             match step.get_mut("args") {
                 Some(a) if a.is_object() => fix(a),
                 _ => fix(step),
             }
         }
+    };
+    fix_steps(&mut out, &mut fix);
+    for lane in out
+        .get_mut("lanes")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        fix(lane);
+        fix_steps(lane, &mut fix);
     }
     (!notes.is_empty()).then(|| (out, notes.join(" ")))
 }
@@ -1065,10 +1086,27 @@ fn normalized_view_opts(opts: &ViewOpts) -> ViewOpts {
     norm
 }
 
+/// What the steps of a batch or lane did.
+struct StepRun {
+    report: String,
+    /// Why it stopped early.
+    failure: Option<String>,
+    /// Failed steps it went on after (`stop_on_error: false`).
+    failed: usize,
+    executed: usize,
+    /// Ended by the panic stop.
+    stopped: bool,
+    last_was_bg: bool,
+    auto_watch: Option<a11y_events::SettleWatch>,
+    /// Published until the observation is done.
+    _activity: Option<activity::ActivityGuard>,
+}
+
 /// Element names by `(bus, path)`.
 type NamesByNode = HashMap<(String, String), String>;
 
 /// What the previous snapshot printed, used for diff snapshots.
+#[derive(Clone)]
 struct PrevView {
     window_key: String,
     view_opts: ViewOpts,
@@ -1095,8 +1133,8 @@ fn diff_baseline<'a>(
     (Some(p.lines.as_slice()), false)
 }
 
-/// Serialized input state protected by [`SharedDaemon::input_lock`]: virtual input device,
-/// last agent-placed pointer position, and clipboard paste/restore sequencing.
+/// Input state protected by [`SharedDaemon::input_lock`]: virtual input device, last agent-placed
+/// pointer position, and clipboard paste/restore sequencing. Changing it takes exclusive access.
 #[derive(Default)]
 pub struct InputState {
     uinput: Option<UinputDriver>,
@@ -1337,13 +1375,19 @@ impl InputState {
 }
 
 /// Daemon-wide shared state across concurrent client connections: compositor backend, AT-SPI2
-/// connection, serialized input lock (`uinput` + last pointer pos + clipboard sequencing),
+/// connection, input lock (`uinput` + last pointer pos + clipboard sequencing),
 /// desktop bounds cache, activity publisher, session-lock guard, and workspace allow-list.
 pub struct SharedDaemon {
     pub(super) backend: Box<dyn CompositorBackend>,
     a11y: tokio::sync::Mutex<Option<A11yClient>>,
     a11y_available_override: std::sync::Mutex<Option<bool>>,
-    pub(super) input_lock: tokio::sync::Mutex<InputState>,
+    /// Exclusive for real input, focus changes and leases; shared by background actions (see
+    /// [`input_access`]).
+    pub(super) input_lock: tokio::sync::RwLock<InputState>,
+    app_turns: AppTurns,
+    background_actions: BackgroundActions,
+    /// Held while checking whether a background action's app took focus, and giving it back.
+    focus_back: tokio::sync::Mutex<()>,
     last_agent_pointer: std::sync::Mutex<Option<(i32, i32)>>,
     bounds_cache: tokio::sync::Mutex<Option<(Rect, Instant)>>,
     pub(super) activity: ActivityTracker,
@@ -1452,7 +1496,10 @@ impl SharedDaemon {
             backend,
             a11y: tokio::sync::Mutex::new(None),
             a11y_available_override: std::sync::Mutex::new(None),
-            input_lock: tokio::sync::Mutex::new(InputState::default()),
+            input_lock: tokio::sync::RwLock::new(InputState::default()),
+            app_turns: AppTurns::default(),
+            background_actions: BackgroundActions::default(),
+            focus_back: tokio::sync::Mutex::new(()),
             last_agent_pointer: std::sync::Mutex::new(None),
             bounds_cache: tokio::sync::Mutex::new(None),
             activity: ActivityTracker::new(state_dir, read_only, false, false),
@@ -2133,6 +2180,8 @@ pub struct ClientSession {
     session_id: u64,
     client_name: String,
     pub(super) elements: ElementMap,
+    /// When and how completely `elements` was read.
+    last_read: Option<search::LastRead>,
     pub(super) ids: IdRegistry,
     pub(super) window_key: Option<String>,
     /// Window class of `window_key` (for learned app profile lookups without re-listing windows).
@@ -2173,6 +2222,8 @@ pub struct ClientSession {
     escalation: Option<activity::ActivityGuard>,
     /// True only for the ephemeral session executing an approved `desktop_request_screen` lease.
     in_screen_lease: bool,
+    /// Set only for the short-lived session of one `desktop_batch` lane.
+    lane: Option<lanes::Lane>,
     /// Short human summary of this session's most recent action (for the `handover` picker card).
     last_action_summary: String,
     /// When each open window was first listed in this session.
@@ -2191,11 +2242,13 @@ pub struct ClientSession {
     agent_windows: Vec<AgentWindow>,
     /// Outbound notification queue for `desktop/subscribe` events (`None` for ephemeral lease sessions).
     event_channel: Option<Arc<events::SessionEventChannel>>,
+    /// The connection of a socket client, to notice between two steps that it is gone.
+    client: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 impl Drop for ClientSession {
     fn drop(&mut self) {
-        if !self.in_screen_lease {
+        if !self.in_screen_lease && self.lane.is_none() {
             self.daemon
                 .canvas
                 .clear_session_on_disconnect(self.session_id);
@@ -2223,6 +2276,7 @@ impl ClientSession {
                 cleaned
             },
             elements: ElementMap::default(),
+            last_read: None,
             ids: IdRegistry::default(),
             window_key: None,
             window_class: None,
@@ -2242,6 +2296,7 @@ impl ClientSession {
             past_titles: HashMap::new(),
             escalation: None,
             in_screen_lease: false,
+            lane: None,
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
@@ -2251,38 +2306,39 @@ impl ClientSession {
             user_window: None,
             agent_windows: Vec::new(),
             event_channel,
+            client: None,
         }
     }
 
-    /// Build a short-lived session seeded from a requesting session to execute an approved lease.
-    pub(super) fn for_screen_lease(
-        daemon: Arc<SharedDaemon>,
-        seed: &screen_request::SessionSeed,
-    ) -> Self {
+    /// A short-lived session acting for session `session_id`.
+    fn ephemeral(daemon: Arc<SharedDaemon>, session_id: u64, client_name: &str) -> Self {
         Self {
             daemon,
-            session_id: seed.session_id,
-            client_name: seed.client_name.clone(),
-            elements: seed.elements.clone(),
+            session_id,
+            client_name: client_name.to_string(),
+            elements: ElementMap::default(),
+            last_read: None,
             ids: IdRegistry::default(),
-            window_key: Some(seed.window_id.clone()),
-            window_class: Some(seed.window_class.clone()),
+            window_key: None,
+            window_class: None,
             prev_view: None,
-            last_window_arg: Some(seed.window_id.clone()),
+            last_window_arg: None,
             hidden_text: None,
             offscreen_before: None,
-            last_shot: seed.last_shot,
+            last_shot: None,
             last_frame_hash: None,
             recent_paste_settled: false,
             recent_action_settled_ms: 0,
             recent_action_event_settled: false,
-            key_window: Some(seed.window_id.clone()),
-            shown_ids: seed.shown_ids.clone(),
+            key_window: None,
+            shown_ids: HashSet::new(),
             label_cache: None,
             journal: journal::Journal::default(),
             past_titles: HashMap::new(),
             escalation: None,
+            // Until the caller says otherwise: dropping it must not end the real session.
             in_screen_lease: true,
+            lane: None,
             last_action_summary: String::new(),
             first_seen: HashMap::new(),
             last_input_start: None,
@@ -2292,7 +2348,24 @@ impl ClientSession {
             user_window: None,
             agent_windows: Vec::new(),
             event_channel: None,
+            client: None,
         }
+    }
+
+    /// Build a short-lived session seeded from a requesting session to execute an approved lease.
+    pub(super) fn for_screen_lease(
+        daemon: Arc<SharedDaemon>,
+        seed: &screen_request::SessionSeed,
+    ) -> Self {
+        let mut s = Self::ephemeral(daemon, seed.session_id, &seed.client_name);
+        s.elements = seed.elements.clone();
+        s.window_key = Some(seed.window_id.clone());
+        s.window_class = Some(seed.window_class.clone());
+        s.last_window_arg = Some(seed.window_id.clone());
+        s.last_shot = seed.last_shot;
+        s.key_window = Some(seed.window_id.clone());
+        s.shown_ids = seed.shown_ids.clone();
+        s
     }
 
     pub fn session_id(&self) -> u64 {
@@ -2303,7 +2376,26 @@ impl ClientSession {
         &self.client_name
     }
 
+    /// Whether the client has closed its connection for good. One that only ended its requests
+    /// (`printf ... | nc -N -U`) still waits for the reply.
+    fn client_gone(&self) -> bool {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        self.client.as_ref().is_some_and(|fd| {
+            let mut fds = [PollFd::new(fd, PollFlags::empty())];
+            let now = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            poll(&mut fds, Some(&now)).is_ok()
+                && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+        })
+    }
+
     async fn serve_unix_stream(&mut self, stream: UnixStream) {
+        self.client = std::os::fd::AsFd::as_fd(&stream)
+            .try_clone_to_owned()
+            .ok()
+            .map(Arc::new);
         let (reader, writer) = stream.into_split();
         let mut reader = BufReader::new(reader);
         let mut line_buf = Vec::with_capacity(4096);
@@ -2350,6 +2442,7 @@ impl ClientSession {
             }
         }
 
+        self.client = None;
         drop(resp_tx);
         if let Some(ch) = ev_ch {
             ch.close();
@@ -2406,6 +2499,7 @@ impl ClientSession {
             }
         }
 
+        self.client = None;
         drop(resp_tx);
         if let Some(ch) = ev_ch {
             ch.close();
@@ -2642,7 +2736,9 @@ impl ClientSession {
         if real_input {
             self.input_at = Some(started);
         }
-        let mut result = self.dispatch_tool_inner(name, &args).await;
+        let mut result = self
+            .dispatch_tool_inner(name, &args, windows.as_deref())
+            .await;
         self.escalation = None;
         if real_input {
             self.input_at = Some(tokio::time::Instant::now());
@@ -2751,7 +2847,10 @@ impl ClientSession {
                     .get("actions")
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len);
-                format!("batch ({n} steps)")
+                match args.get("lanes").and_then(Value::as_array) {
+                    Some(lanes) => format!("batch ({} lanes)", lanes.len()),
+                    None => format!("batch ({n} steps)"),
+                }
             }
             _ => journal::describe_ask(name, args, None),
         };
@@ -3002,7 +3101,98 @@ impl ClientSession {
         Ok(())
     }
 
-    async fn dispatch_tool_inner(&mut self, name: &str, args: &Value) -> Result<Vec<Value>> {
+    /// The window a background call acts on, as far as it can be told before the call runs.
+    fn background_window<'w>(
+        &self,
+        args: &Value,
+        windows: &'w [WindowInfo],
+    ) -> Option<&'w WindowInfo> {
+        let find = |spec: &str| {
+            let id = pick_window(windows, Some(spec)).ok().flatten()?.id;
+            windows.iter().find(|w| w.id == id)
+        };
+        let of_snapshot = || find(self.window_key.as_deref()?);
+        let given = |v: Option<&'_ Value>| {
+            v.and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if args.get("element_id").is_some_and(|v| !v.is_null()) {
+            return of_snapshot();
+        }
+        // The order in which `resolve_args_targets` looks for the target.
+        let target = args.get("target").filter(|v| !v.is_null())?;
+        given(target.get("window"))
+            .or_else(|| {
+                given(args.get("window_id").or_else(|| args.get("window"))).filter(|w| w != "all")
+            })
+            .map_or_else(
+                || of_snapshot().or_else(|| windows.iter().find(|w| w.focused)),
+                |spec| find(&spec),
+            )
+    }
+
+    /// Wait until `name(args)` may run: background calls take turns with others on the same app,
+    /// everything else runs alone. A background call whose window is unknown runs alone too.
+    async fn acquire_input<'d>(
+        &self,
+        daemon: &'d SharedDaemon,
+        name: &str,
+        args: &Value,
+        windows: Option<&[WindowInfo]>,
+    ) -> InputAccess<'d> {
+        let window = windows
+            .filter(|_| is_background_call(name, args))
+            .and_then(|ws| self.background_window(args, ws));
+        match window {
+            Some(w) => InputAccess::background(daemon, w).await,
+            None => InputAccess::exclusive(daemon).await,
+        }
+    }
+
+    /// A call that started as a background action needs the input to itself. Others may have run
+    /// while it waited, so its guards are checked again; the pending-request and handover guards
+    /// follow in [`Self::focus_for_real_input`], before any real input.
+    async fn switch_to_exclusive(&self, name: &str, input: &mut InputAccess<'_>) -> Result<()> {
+        if !input.is_shared() {
+            return Ok(());
+        }
+        if self.lane.is_some() {
+            bail!("lanes are background only. No input was sent");
+        }
+        input.make_exclusive().await;
+        self.daemon.require_writable(name).await?;
+        self.check_target_window(None).await
+    }
+
+    /// A name target can turn out to be in another window than expected (the user moved on while
+    /// the call waited): without that app's turn, run alone instead.
+    async fn cover_resolved_window(&self, name: &str, input: &mut InputAccess<'_>) -> Result<()> {
+        let Some(key) = self.window_key.as_deref() else {
+            return Ok(());
+        };
+        if !input.is_shared() || input.has_turn_of_window(key) {
+            return Ok(());
+        }
+        let windows = self.daemon.backend.list_windows().await.unwrap_or_default();
+        if windows
+            .iter()
+            .any(|w| w.id == key && input.has_turn_of_app(&AppKey::of(w)))
+        {
+            return Ok(());
+        }
+        if self.lane.is_some() {
+            bail!("the target is in another app than the lane's window. No input was sent");
+        }
+        self.switch_to_exclusive(name, input).await
+    }
+
+    async fn dispatch_tool_inner(
+        &mut self,
+        name: &str,
+        args: &Value,
+        windows: Option<&[WindowInfo]>,
+    ) -> Result<Vec<Value>> {
         if self.daemon.vision_only() {
             let steps: Vec<&Value> = match args.get("actions").and_then(Value::as_array) {
                 Some(a) if name == "desktop_batch" => a.iter().collect(),
@@ -3027,12 +3217,14 @@ impl ClientSession {
             }
         }
         let daemon = Arc::clone(&self.daemon);
-        // Serialize all mutating tools and entire batches on the single daemon-wide `input_lock`.
-        // Read-only tools never acquire `input_lock` and run concurrently across sessions.
-        let mut input_guard = if is_mutating_tool(name) || name == "desktop_batch" {
-            Some(daemon.input_lock.lock().await)
+        // Background actions share `input_lock` and take turns per app; all other mutating tools and
+        // entire batches hold it alone. Read-only tools never acquire it, and lanes take it for
+        // each step.
+        let has_lanes = name == "desktop_batch" && lanes::requested(args);
+        let mut input = if (is_mutating_tool(name) || name == "desktop_batch") && !has_lanes {
+            self.acquire_input(&daemon, name, args, windows).await
         } else {
-            None
+            InputAccess::none(&daemon)
         };
 
         // Pre-flight mutating gates BEFORE publishing `Controlling` activity so blocked calls
@@ -3042,7 +3234,7 @@ impl ClientSession {
             self.daemon.require_writable(name).await?;
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
-                self.check_handover_for_real_input(name, args, None, input_guard.as_deref_mut())
+                self.check_handover_for_real_input(name, args, None, input.state_opt())
                     .await?;
             }
         }
@@ -3083,7 +3275,8 @@ impl ClientSession {
         let batch_controlling = name == "desktop_batch"
             && activity::classify_tool(name, args) == Some(activity::Activity::Controlling);
         let _activity_guard = match activity::classify_tool(name, args) {
-            Some(kind) if !batch_controlling => {
+            // Each lane publishes its own.
+            Some(kind) if !batch_controlling && !has_lanes => {
                 let kind = if self.daemon.activity.publishing() {
                     self.overlay_activity(name, args, kind, prefetched_windows.as_deref())
                         .await
@@ -3101,7 +3294,7 @@ impl ClientSession {
             _ => None,
         };
 
-        self.dispatch_inner(name, args, prefetched_windows, input_guard.as_deref_mut())
+        self.dispatch_inner(name, args, prefetched_windows, &mut input)
             .await
     }
 
@@ -3337,13 +3530,10 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        mut input: Option<&mut InputState>,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         if name == "desktop_batch" {
-            let input_state = input
-                .as_deref_mut()
-                .expect("input_lock acquired for desktop_batch");
-            return self.tool_batch(args, input_state).await;
+            return self.tool_batch(args, input).await;
         }
         self.recent_paste_settled = false;
         self.recent_action_settled_ms = 0;
@@ -3457,7 +3647,7 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        mut input: Option<&mut InputState>,
+        input: &mut InputAccess<'_>,
         batch_activity: Option<&mut Option<activity::ActivityGuard>>,
     ) -> Result<Vec<Value>> {
         if is_mutating_tool(name) {
@@ -3468,14 +3658,14 @@ impl ClientSession {
                     name,
                     args,
                     prefetched_windows.as_deref(),
-                    input.as_deref_mut(),
+                    input.state_opt(),
                 )
                 .await?;
             }
             // Steps of an approved screen lease were shown to the user and allowed: not gated.
             // During a handover `in_screen_lease` stays false so `--confirm-before` STILL applies!
             if !self.in_screen_lease {
-                self.check_confirm_gate(name, args, input.as_deref_mut())
+                self.check_confirm_gate(name, args, input.state_opt())
                     .await?;
             }
             self.check_shown_id(args)?;
@@ -3520,11 +3710,14 @@ impl ClientSession {
             // reveal their element name and window after resolution.
             if is_mutating_tool(name) && !self.in_screen_lease {
                 if !is_background_call(name, &resolved) {
-                    self.check_handover_for_real_input(name, &resolved, None, input.as_deref_mut())
+                    self.check_handover_for_real_input(name, &resolved, None, input.state_opt())
                         .await?;
                 }
-                self.check_confirm_gate(name, &resolved, input.as_deref_mut())
+                self.check_confirm_gate(name, &resolved, input.state_opt())
                     .await?;
+            }
+            if is_mutating_tool(name) {
+                self.cover_resolved_window(name, input).await?;
             }
             // Name targets walked fresh: window lists fetched earlier may be stale.
             let mut content = self.exec_resolved(name, &resolved, None, input).await?;
@@ -3540,8 +3733,9 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        input: Option<&mut InputState>,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
+        let started = tokio::time::Instant::now();
         let journal_ctx = if is_mutating_tool(name) {
             Some(self.journal_begin(name, args).await)
         } else {
@@ -3550,9 +3744,10 @@ impl ClientSession {
         let result = self
             .exec_resolved_journaled(name, args, prefetched_windows, input)
             .await;
+        self.outdate_last_read(name);
         let mut result = result;
         if let Some(ctx) = journal_ctx {
-            self.journal_end(ctx, &result);
+            self.journal_end(started, ctx, &result);
             if let Ok(content) = result.as_mut()
                 && self.journal.take_hint()
             {
@@ -3588,7 +3783,23 @@ impl ClientSession {
             .await
             .ok()
             .map(|ws| ws.iter().map(journal::Win::from_info).collect());
+        self.journal_baseline();
+        journal::Entry {
+            seq: 0,
+            tool: name.to_string(),
+            ask: journal::describe_ask(name, args, target.as_ref()),
+            target,
+            outcome: Ok(String::new()),
+            before,
+            windows,
+            details: Vec::new(),
+        }
+    }
+
+    /// Remember what the session window holds before the first action of a review period.
+    fn journal_baseline(&mut self) {
         if self.journal.baseline.is_none()
+            && self.lane.is_none()
             && let Some(key) = self.window_key.clone().filter(|k| k != "all")
             && !self.elements.is_empty()
         {
@@ -3603,19 +3814,14 @@ impl ClientSession {
                     .collect(),
             });
         }
-        journal::Entry {
-            seq: 0,
-            tool: name.to_string(),
-            ask: journal::describe_ask(name, args, target.as_ref()),
-            target,
-            outcome: Ok(String::new()),
-            before,
-            windows,
-            details: Vec::new(),
-        }
     }
 
-    fn journal_end(&mut self, mut entry: journal::Entry, result: &Result<Vec<Value>>) {
+    fn journal_end(
+        &mut self,
+        started: tokio::time::Instant,
+        mut entry: journal::Entry,
+        result: &Result<Vec<Value>>,
+    ) {
         entry.outcome = match result {
             Ok(content) => Ok(content
                 .first()
@@ -3626,6 +3832,11 @@ impl ClientSession {
                 .to_string()),
             Err(e) => Err(format!("{e:#}")),
         };
+        // A lane's actions go to the journal of the session that sent them, in order.
+        if let Some(lane) = &mut self.lane {
+            lane.actions.push((started, entry));
+            return;
+        }
         entry.seq = self.journal.next_seq();
         self.journal.push(entry);
     }
@@ -3752,7 +3963,7 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        input: Option<&mut InputState>,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         let background = is_background_call(name, args);
         // Apps whose window is in the background may open popups/dialogs as new windows on the
@@ -3761,7 +3972,7 @@ impl ClientSession {
             .then(|| self.window_key.clone())
             .flatten()
             .filter(|k| k != "all");
-        let windows_before = match (&bg_window, prefetched_windows.as_ref()) {
+        let mut windows_before = match (&bg_window, prefetched_windows.as_ref()) {
             (Some(_), Some(ws)) => Some(ws.clone()),
             (Some(_), None) => self.daemon.backend.list_windows().await.ok(),
             (None, _) => None,
@@ -3774,6 +3985,12 @@ impl ClientSession {
         let learned_wrong_ws_popups = profile_key
             .as_deref()
             .is_some_and(|k| self.daemon.profiles.popups_wrong_workspace(k));
+
+        let daemon = Arc::clone(&self.daemon);
+        let running = match (&bg_window, windows_before.as_mut()) {
+            (Some(key), Some(before)) => Some(daemon.background_actions.begin(key, before)),
+            _ => None,
+        };
 
         // 0.3 background settle: always subscribe to the target app's AT-SPI events from before
         // the action (unless explicit `action_settle_ms` was passed). Even when the app has been
@@ -3794,7 +4011,8 @@ impl ClientSession {
                 .map(|el| el.bus.clone())
                 .filter(|b| !b.is_empty());
             #[cfg(test)]
-            let skip_real_watch = fake_bg_rx.is_some();
+            let skip_real_watch =
+                fake_bg_rx.is_some() || self.daemon.fake_atspi.lock().unwrap().is_some();
             #[cfg(not(test))]
             let skip_real_watch = false;
             if !skip_real_watch
@@ -3807,8 +4025,11 @@ impl ClientSession {
         let mut result = self
             .exec_resolved_inner(name, args, prefetched_windows, input)
             .await;
+        if let Some(ws) = input.windows_at_switch.take() {
+            windows_before = Some(ws);
+        }
         if background && let Ok(content) = result.as_mut() {
-            // Still inside the input lock: no other session's input can race the app.
+            // Still this app's turn, and no real input: nothing else can race the app.
             let max_wait = if learned_silent {
                 Duration::from_millis(profiles::SHORT_SILENT_SETTLE_MS)
             } else {
@@ -3870,9 +4091,15 @@ impl ClientSession {
                 }
                 // A background action must not take the user's screen: an app that grabbed
                 // focus (Qt opens combo popups as new windows, which the compositor focuses,
-                // switching workspace) gives it back to the window the user had.
+                // switching workspace) gives it back to the window the user had. Shared access is
+                // enough: it keeps real input out, and waiting for the other background actions
+                // would leave the user typing into the wrong window.
+                let _checking = daemon.focus_back.lock().await;
                 if let Ok(after) = self.daemon.backend.list_windows().await
                     && let Some(prev) = focus_to_restore(&key, &before, &after)
+                    && let Some(now) = after.iter().find(|w| w.focused)
+                    && !running.as_ref().is_some_and(|r| r.is_anothers(now))
+                    && !self.daemon.screen_requests.handover_took_focus(now, prev)
                     && self.daemon.backend.focus_window(&prev.id).await.is_ok()
                 {
                     append_text(
@@ -3883,6 +4110,7 @@ impl ClientSession {
                         ),
                     );
                 }
+                drop(running);
             }
         }
         result
@@ -3920,7 +4148,7 @@ impl ClientSession {
         name: &str,
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
-        input: Option<&mut InputState>,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         if name != "desktop_batch"
             && self.daemon.on_virtual_screen()
@@ -3951,42 +4179,39 @@ impl ClientSession {
             "overlay_draw" => self.tool_overlay_draw(args).await,
             "overlay_clear" => self.tool_overlay_clear(args).await,
             "desktop_focus" => {
-                let input = input.expect("input_lock acquired for desktop_focus");
                 self.tool_focus(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_press" => {
-                let input = input.expect("input_lock acquired for desktop_press");
                 self.tool_press(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_double_click" => {
-                let input = input.expect("input_lock acquired for desktop_double_click");
+                let input = input.state()?;
                 self.tool_double_click(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_long_press" => {
-                let input = input.expect("input_lock acquired for desktop_long_press");
+                let input = input.state()?;
                 self.tool_long_press(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_drag" => {
-                let input = input.expect("input_lock acquired for desktop_drag");
+                let input = input.state()?;
                 self.tool_drag(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_scroll" => {
-                let input = input.expect("input_lock acquired for desktop_scroll");
+                let input = input.state()?;
                 self.tool_scroll(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_type" => {
-                let input = input.expect("input_lock acquired for desktop_type");
                 self.tool_type(args, prefetched_windows.as_deref(), input)
                     .await
             }
             "desktop_hotkey" => {
-                let input = input.expect("input_lock acquired for desktop_hotkey");
+                let input = input.state()?;
                 self.tool_hotkey(args, input).await
             }
             "desktop_batch" => bail!("desktop_batch cannot be nested"),
@@ -4088,6 +4313,10 @@ impl ClientSession {
             }
             // Not the filter: it was for finding something, and would hide what the action changed.
         }
+        // The first view of a lane's window has nothing to compare with: keep it short.
+        if self.lane.is_some() && mode != "full" && self.prev_view.is_none() {
+            args["max_tokens"] = json!(lanes::FIRST_VIEW_TOKENS);
+        }
         let win_arg = self
             .last_window_arg
             .as_deref()
@@ -4126,7 +4355,14 @@ impl ClientSession {
         Ok(text)
     }
 
-    async fn tool_batch(&mut self, args: &Value, input: &mut InputState) -> Result<Vec<Value>> {
+    async fn tool_batch(
+        &mut self,
+        args: &Value,
+        input: &mut InputAccess<'_>,
+    ) -> Result<Vec<Value>> {
+        if lanes::requested(args) {
+            return self.tool_lanes(args).await;
+        }
         let actions = args
             .get("actions")
             .and_then(Value::as_array)
@@ -4134,8 +4370,31 @@ impl ClientSession {
         if actions.is_empty() || actions.len() > MAX_BATCH_ACTIONS {
             bail!("`actions` must contain 1-{MAX_BATCH_ACTIONS} entries");
         }
+        parse_observe_mode(args)?;
+        parse_settle_mode(args)?;
+        let mut run = self.run_steps(actions, args, Some(input)).await?;
+        self.observe_steps(&mut run, args).await?;
+        let report = run.report;
+        match (run.failure, run.failed) {
+            (Some(msg), _) => bail!("{msg}\n{report}"),
+            (None, 0) => Ok(vec![json!({ "type": "text", "text": report })]),
+            (None, n) => {
+                bail!("batch finished with {n} failed action(s) (stop_on_error=false)\n{report}")
+            }
+        }
+    }
+
+    /// Run the steps of a batch in order. `input` is the batch's access; without it (a lane) every
+    /// step takes its own.
+    async fn run_steps(
+        &mut self,
+        actions: &[Value],
+        args: &Value,
+        mut input: Option<&mut InputAccess<'_>>,
+    ) -> Result<StepRun> {
         let mode = parse_observe_mode(args)?.to_string();
         let settle_mode = parse_settle_mode(args)?;
+        let what = if self.lane.is_some() { "lane" } else { "batch" };
         let step_delay = step_delay_ms(args);
         let stop_on_error = args
             .get("stop_on_error")
@@ -4148,6 +4407,7 @@ impl ClientSession {
         let mut executed = 0usize;
         let mut prev_was_wait = false;
         let mut last_was_bg = false;
+        let mut stopped = false;
         let mut batch_activity: Option<activity::ActivityGuard> = None;
         let mut last_auto_watch: Option<a11y_events::SettleWatch> = None;
         self.recent_action_settled_ms = 0;
@@ -4158,6 +4418,27 @@ impl ClientSession {
             if i > 0 && step_delay > 0 && !prev_was_wait && is_mutating_tool(tool) {
                 tokio::time::sleep(Duration::from_millis(step_delay)).await;
             }
+            if self.client_gone() {
+                failure = Some(format!(
+                    "{what} stopped at action {} (`{tool}`): the client disconnected ({i} earlier actions ran)",
+                    i + 1
+                ));
+                stopped = true;
+                break;
+            }
+            // Also before a step the stop does not refuse itself (a wait), and whatever
+            // `stop_on_error` says: a stopped lane does nothing more.
+            if self.lane.is_some() {
+                if let Err(e) = self.daemon.activity.check_stop() {
+                    failure = Some(format!(
+                        "lane stopped at action {} (`{tool}`): {e:#} ({i} earlier actions ran)",
+                        i + 1
+                    ));
+                    stopped = true;
+                    break;
+                }
+                self.back_to_lane_window();
+            }
             // Everything that can fail is a step error: `Err(msg)` stops the batch (or is
             // recorded and skipped past when `stop_on_error` is false).
             let step: std::result::Result<(), String> = async {
@@ -4166,7 +4447,7 @@ impl ClientSession {
                     Some(v @ Value::Object(_)) => v,
                     Some(_) => {
                         return Err(format!(
-                            "batch stopped at action {} (`{tool}`): `args` must be a JSON object ({i} earlier actions ran)",
+                            "{what} stopped at action {} (`{tool}`): `args` must be a JSON object ({i} earlier actions ran)",
                             i + 1
                         ));
                     }
@@ -4177,7 +4458,7 @@ impl ClientSession {
                     Some(v) => Some(
                         Condition::parse(v, EXPECT_DEFAULT_TIMEOUT_MS).map_err(|e| {
                             format!(
-                                "batch stopped at action {} (`{tool}`): invalid `expect`: {e:#} ({i} earlier actions ran)",
+                                "{what} stopped at action {} (`{tool}`): invalid `expect`: {e:#} ({i} earlier actions ran)",
                                 i + 1
                             )
                         })?,
@@ -4200,7 +4481,9 @@ impl ClientSession {
                 // For a `pointer:false` step, default an unqualified `expect.target` to the
                 // background window we act on rather than jumping to the focused window.
                 let expect = expect.map(|c| {
-                    if step_is_bg {
+                    if let Some(lane) = &self.lane {
+                        c.with_default_window(Some(&lane.window))
+                    } else if step_is_bg {
                         c.with_default_window(self.window_key.as_deref().filter(|k| *k != "all"))
                     } else {
                         c
@@ -4212,12 +4495,16 @@ impl ClientSession {
                     Some(c) if c.is_element_disappears() => self.check_condition(c).await.0,
                     _ => false,
                 };
-                let content = self
-                    .exec_tool(tool, a, None, Some(&mut *input), Some(&mut batch_activity))
-                    .await
-                    .map_err(|err| {
+                let result = match input.as_deref_mut() {
+                    Some(input) => {
+                        self.exec_tool(tool, a, None, input, Some(&mut batch_activity))
+                            .await
+                    }
+                    None => self.exec_lane_step(tool, a, &mut batch_activity).await,
+                };
+                let content = result.map_err(|err| {
                         format!(
-                            "batch stopped at action {} (`{tool}`): {err:#} ({i} earlier actions ran)",
+                            "{what} stopped at action {} (`{tool}`): {err:#} ({i} earlier actions ran)",
                             i + 1
                         )
                     })?;
@@ -4246,7 +4533,7 @@ impl ClientSession {
                 if absent_before {
                     report.push_str(" [expect FAILED]\n");
                     return Err(format!(
-                        "batch stopped at action {} (`{tool}`): expect failed: {} was already true before the action (the target matched nothing; for a dialog or window use expect:{{window:{{title:...}}}}) ({i} earlier actions ran, this one ran too)",
+                        "{what} stopped at action {} (`{tool}`): expect failed: {} was already true before the action (the target matched nothing; for a dialog or window use expect:{{window:{{title:...}}}}) ({i} earlier actions ran, this one ran too)",
                         i + 1,
                         c.describe()
                     ));
@@ -4258,7 +4545,7 @@ impl ClientSession {
                 } else {
                     report.push_str(" [expect FAILED]\n");
                     Err(format!(
-                        "batch stopped at action {} (`{tool}`): expect failed: {} not met within {}ms; last state: {} ({i} earlier actions ran, this one ran too)",
+                        "{what} stopped at action {} (`{tool}`): expect failed: {} not met within {}ms; last state: {} ({i} earlier actions ran, this one ran too)",
                         i + 1,
                         c.describe(),
                         out.elapsed_ms,
@@ -4268,6 +4555,7 @@ impl ClientSession {
             }
             .await;
             if let Err(msg) = step {
+                let msg = self.without_foreign_ids(&msg);
                 if stop_on_error {
                     failure = Some(msg);
                     break;
@@ -4276,12 +4564,28 @@ impl ClientSession {
                 let _ = writeln!(report, "{}. {tool}: ERROR {msg}", i + 1);
             }
         }
-        if mode != "none" && executed > 0 {
+        Ok(StepRun {
+            report,
+            failure,
+            failed,
+            executed,
+            stopped,
+            last_was_bg,
+            auto_watch: last_auto_watch,
+            _activity: batch_activity,
+        })
+    }
+
+    /// Append the observation that follows the steps of a batch or lane.
+    async fn observe_steps(&mut self, run: &mut StepRun, args: &Value) -> Result<()> {
+        let mode = parse_observe_mode(args)?;
+        let settle_mode = parse_settle_mode(args)?;
+        if mode != "none" && run.executed > 0 && !run.stopped {
             match settle_mode {
                 SettleMode::Auto => {
                     let (settled_ms, sleep_ms) = if self.recent_action_event_settled {
                         (self.recent_action_settled_ms, 0)
-                    } else if let Some(mut w) = last_auto_watch {
+                    } else if let Some(mut w) = run.auto_watch.take() {
                         let cap = auto_settle_cap_ms(args);
                         let out = w
                             .settle_quiet(
@@ -4295,29 +4599,23 @@ impl ClientSession {
                         let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
                         (wait_ms, wait_ms)
                     };
-                    let extra = match self.observe(&mode, sleep_ms, last_was_bg).await {
+                    let extra = match self.observe(mode, sleep_ms, run.last_was_bg).await {
                         Ok(text) => format!("settled_ms={settled_ms}\n{text}"),
                         Err(err) => format!("settled_ms={settled_ms}\nobserve failed: {err:#}"),
                     };
-                    let _ = write!(report, "{extra}");
+                    let _ = write!(run.report, "{extra}");
                 }
                 SettleMode::Fixed => {
                     let wait_ms = settle_ms(args).saturating_sub(self.recent_action_settled_ms);
-                    let extra = match self.observe(&mode, wait_ms, last_was_bg).await {
+                    let extra = match self.observe(mode, wait_ms, run.last_was_bg).await {
                         Ok(text) => text,
                         Err(err) => format!("observe failed: {err:#}"),
                     };
-                    let _ = write!(report, "{extra}");
+                    let _ = write!(run.report, "{extra}");
                 }
             }
         }
-        match (failure, failed) {
-            (Some(msg), _) => bail!("{msg}\n{report}"),
-            (None, 0) => Ok(vec![json!({ "type": "text", "text": report })]),
-            (None, n) => {
-                bail!("batch finished with {n} failed action(s) (stop_on_error=false)\n{report}")
-            }
-        }
+        Ok(())
     }
 
     /// `--confirm-before`: refuse a click whose target is labelled with a gated word (Publish,
@@ -4719,7 +5017,7 @@ impl ClientSession {
             Some(inp) => inp.move_pointer_for_restore(&self.daemon, px, ty).await,
             None => match tokio::time::timeout(
                 Duration::from_millis(500),
-                self.daemon.input_lock.lock(),
+                self.daemon.input_lock.write(),
             )
             .await
             {
@@ -4824,11 +5122,13 @@ impl ClientSession {
     async fn focus_for_real_input(
         &mut self,
         why: Option<&str>,
-        input: &mut InputState,
+        input: &mut InputAccess<'_>,
     ) -> Result<String> {
+        let was_shared = input.is_shared();
+        self.switch_to_exclusive("auto", input).await?;
         if !self.in_screen_lease {
             self.daemon.check_no_pending_screen_request()?;
-            self.check_handover_for_real_input("auto", &Value::Null, None, Some(input))
+            self.check_handover_for_real_input("auto", &Value::Null, None, input.state_opt())
                 .await?;
         }
         let Some(key) = self.window_key.clone().filter(|k| k != "all") else {
@@ -4838,6 +5138,9 @@ impl ClientSession {
             format!(" (background input was refused: {w})")
         });
         let windows = self.daemon.backend.list_windows().await?;
+        if was_shared {
+            input.windows_at_switch = Some(windows.clone());
+        }
         if !self.in_screen_lease
             && let Some(ho) = self.daemon.screen_requests.active_handover()
             && ho.session_id == self.session_id
@@ -5932,7 +6235,7 @@ impl ClientSession {
         &mut self,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
-        input: &mut InputState,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         if let Some(id) = args.get("element_id").and_then(Value::as_str) {
             if args.get("window_id").is_some_and(|v| !v.is_null()) {
@@ -5964,6 +6267,8 @@ impl ClientSession {
                     }
                 }
             }
+            // Windows listed before a wait for exclusive access are stale.
+            let prefetched = prefetched.filter(|_| !input.switched());
             if el.offscreen {
                 bail!("{}", offscreen_no_click(&el.name));
             }
@@ -5972,9 +6277,10 @@ impl ClientSession {
             self.check_handover_point(x, y, prefetched).await?;
             self.daemon.check_point_workspace(x, y, prefetched).await?;
             input
+                .state()?
                 .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
                 .await?;
-            input.record_pointer(&self.daemon, x, y);
+            input.state()?.record_pointer(&self.daemon, x, y);
             self.remember_focus_after_click().await;
             return Ok(vec![json!({
                 "type": "text",
@@ -6061,6 +6367,9 @@ impl ClientSession {
         args: &Value,
         prefetched_windows: Option<Vec<WindowInfo>>,
     ) -> Result<Vec<Value>> {
+        if let Some(query) = search::query_of(args)? {
+            return self.tool_search(args, query, prefetched_windows).await;
+        }
         let window_arg = args.get("window_id").and_then(Value::as_str);
         let vision = self.daemon.vision_only();
         if let Some(at) = self.input_at
@@ -6220,6 +6529,7 @@ impl ClientSession {
                 page_nodes: None,
                 offscreen_page_nodes: 0,
                 page_build_ms: None,
+                incomplete: None,
             };
             (snap, img)
         } else {
@@ -6340,6 +6650,12 @@ impl ClientSession {
         self.window_class = target_window.as_ref().map(|w| w.class.clone());
         self.ids = next_ids;
         self.elements = elements;
+        self.last_read = Some(search::LastRead::new(
+            target_window.as_ref(),
+            snap.page_nodes,
+            snap.incomplete,
+            (!deep).then_some(snap.offscreen_page_nodes),
+        ));
         self.last_window_arg = match window_arg {
             Some("all") => None,
             other => other.map(str::to_string),
@@ -6548,7 +6864,13 @@ impl ClientSession {
         if omitted > 0 {
             let _ = writeln!(
                 body,
-                "… {omitted} more (raise max_tokens, or use root/filter)"
+                "… {omitted} more (find one with `query`, or raise max_tokens, or use root/filter)"
+            );
+        }
+        if let Some(limit) = snap.incomplete {
+            let _ = writeln!(
+                body,
+                "(the window may hold more: reading stopped at {limit}; `query` with fresh:true reads further)"
             );
         }
 
@@ -7095,7 +7417,7 @@ impl ClientSession {
         &mut self,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
-        input: &mut InputState,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         let button = parse_button(args)?;
         let explicit_action: Option<String> = match args.get("action") {
@@ -7274,6 +7596,8 @@ impl ClientSession {
             auto = Some(auto_note(&refusal, &focused));
         }
 
+        // Windows listed before a wait for exclusive access are stale.
+        let prefetched = prefetched.filter(|_| !input.switched());
         if let Some(id) = el_id {
             let el = self.element_for(id)?;
             // PROTOCOL §3.1: enforce workspace guard on the element's owning window too, so an
@@ -7289,7 +7613,7 @@ impl ClientSession {
                     && let Some(popup) = a11y.combo_popup_info(&bus, &path).await
                 {
                     return self
-                        .select_combo_item(&popup, &name, &bus, &path, input)
+                        .select_combo_item(&popup, &name, &bus, &path, input.state()?)
                         .await;
                 }
             }
@@ -7374,9 +7698,10 @@ impl ClientSession {
             }
 
             input
+                .state()?
                 .press(&self.daemon, self.in_screen_lease, x, y, button)
                 .await?;
-            input.record_pointer(&self.daemon, x, y);
+            input.state()?.record_pointer(&self.daemon, x, y);
             self.remember_focus_after_click().await;
             return Ok(vec![json!({
                 "type": "text",
@@ -7388,9 +7713,10 @@ impl ClientSession {
         self.check_handover_point(x, y, prefetched).await?;
         self.daemon.check_point_workspace(x, y, prefetched).await?;
         input
+            .state()?
             .press(&self.daemon, self.in_screen_lease, x, y, button)
             .await?;
-        input.record_pointer(&self.daemon, x, y);
+        input.state()?.record_pointer(&self.daemon, x, y);
         self.remember_focus_after_click().await;
         Ok(vec![json!({
             "type": "text",
@@ -7658,7 +7984,7 @@ impl ClientSession {
         &mut self,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
-        input: &mut InputState,
+        input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         let text = args
             .get("text")
@@ -7842,6 +8168,7 @@ impl ClientSession {
                                     let _ = self.daemon.try_grab_focus(&el.bus, &el.path).await;
                                 }
                                 input
+                                    .state()?
                                     .hotkey(
                                         &self.daemon,
                                         self.in_screen_lease,
@@ -7877,6 +8204,8 @@ impl ClientSession {
             let focused = self
                 .focus_for_real_input(bg_refusal.as_deref(), input)
                 .await?;
+            // Windows listed before a wait for exclusive access are stale.
+            let prefetched = prefetched.filter(|_| !input.switched());
             if !focused.is_empty() {
                 auto_suffix = match why {
                     Some(_) => auto_suffix.replacen(')', &format!("; {focused})"), 1),
@@ -7894,9 +8223,10 @@ impl ClientSession {
                 self.check_handover_point(x, y, prefetched).await?;
                 self.daemon.check_point_workspace(x, y, prefetched).await?;
                 input
+                    .state()?
                     .press(&self.daemon, self.in_screen_lease, x, y, MouseButton::Left)
                     .await?;
-                input.record_pointer(&self.daemon, x, y);
+                input.state()?.record_pointer(&self.daemon, x, y);
                 self.remember_focus_after_click().await;
             }
         } else {
@@ -7904,6 +8234,7 @@ impl ClientSession {
         }
         if replace {
             input
+                .state()?
                 .hotkey(
                     &self.daemon,
                     self.in_screen_lease,
@@ -7944,6 +8275,7 @@ impl ClientSession {
             clipboard::copy_text(text).await?;
             tokio::time::sleep(Duration::from_millis(20)).await;
             let paste_res = input
+                .state()?
                 .hotkey(&self.daemon, self.in_screen_lease, &keys)
                 .await;
             if let Some(prev) = previous {
@@ -7963,6 +8295,7 @@ impl ClientSession {
             })]
         } else {
             input
+                .state()?
                 .type_ascii(&self.daemon, self.in_screen_lease, text, 2)
                 .await?;
             vec![json!({
@@ -7972,6 +8305,7 @@ impl ClientSession {
         };
         if submit {
             input
+                .state()?
                 .hotkey(&self.daemon, self.in_screen_lease, &["enter".to_string()])
                 .await?;
             content.push(json!({ "type": "text", "text": "Pressed Return (submit)" }));
@@ -10106,7 +10440,7 @@ mod tests {
                 .tool_press(
                     &json!({"element_id": "e1"}),
                     None,
-                    &mut InputState::default(),
+                    &mut InputAccess::lent(&daemon, &mut InputState::default()),
                 )
                 .await;
             assert_eq!(res.is_ok(), opened, "{visible} {actions:?}: {res:?}");
@@ -10152,10 +10486,15 @@ mod tests {
                 },
             );
             srv.daemon.set_fake_atspi(fake);
+            let daemon = Arc::clone(&srv.daemon);
             let mut input = InputState::default();
             let res = srv
                 .session
-                .tool_press(&json!({"element_id": "e3"}), None, &mut input)
+                .tool_press(
+                    &json!({"element_id": "e3"}),
+                    None,
+                    &mut InputAccess::lent(&daemon, &mut input),
+                )
                 .await;
             match res {
                 Ok(v) => assert!(ok, "{}", block_text(&v)),
@@ -11580,7 +11919,7 @@ mod tests {
             "{:?}",
             daemon.fake_atspi_log()
         );
-        assert!(daemon.input_lock.lock().await.uinput.is_none());
+        assert!(daemon.input_lock.read().await.uinput.is_none());
         let pw = call_session(
             &mut sess,
             "desktop_type",
@@ -11629,7 +11968,7 @@ mod tests {
                 "set_text:/entry:cd"
             ]
         );
-        assert!(daemon.input_lock.lock().await.uinput.is_none());
+        assert!(daemon.input_lock.read().await.uinput.is_none());
         // Background input shows as controlling.
         assert_eq!(
             activity::classify_tool("desktop_press", &json!({ "pointer": false })),

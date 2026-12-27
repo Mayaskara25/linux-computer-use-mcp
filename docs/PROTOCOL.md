@@ -35,7 +35,11 @@ This document specifies the local JSON-RPC 2.0 wire contract served by `linux-de
   - `last_shot` (`ShotTransform` mapping `coord_space: "screenshot"` pixels to logical screen coordinates),
   - the canvas items it created and its event subscriptions (`[0.4]`).
   Element IDs are only valid in the session that issued them.
-- **Concurrency:** Read-only tools (`desktop_list_windows`, `desktop_snapshot`, `desktop_get_text`, `desktop_zoom`, `desktop_ocr`, `desktop_wait_for`, `desktop_cursor`) execute concurrently across sessions. Mutating tools (`desktop_focus`, `desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_batch`, `desktop_launch`) serialize on a single daemon-wide `input_lock`, **including `pointer: false` calls** (§3.1). A `desktop_batch` holds the lock for the whole batch.
+- **Concurrency:** Read-only tools (`desktop_list_windows`, `desktop_snapshot`, `desktop_get_text`, `desktop_zoom`, `desktop_ocr`, `desktop_wait_for`, `desktop_cursor`) execute concurrently across sessions. Mutating tools (`desktop_focus`, `desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_batch`, `desktop_launch`) take a daemon-wide `input_lock`:
+  - **Real input** (uinput, window focus, clipboard, launches, screen leases, handover restore) and a `desktop_batch` with `actions` hold it alone, a batch for its whole duration.
+  - **Background actions** (`pointer: false`, §3.1) share it: actions on different apps run at the same time, across sessions, and actions on the same app (same process; same window if the process is unknown) take turns. If the target window can't be told in advance, the call runs alone.
+  - The lock is fair: once real input waits, no new background action starts.
+  - A call without `pointer` starts as a background action. Before it falls back to real input it gives up its shared access, waits to be alone, and checks panic stop, session lock, `--read-only`, workspace, pending screen request and handover again.
 - **Limits:** at most **32** concurrent sessions; further connections receive one error line (`Too many sessions`) and are closed.
 - **Keepalive:** There is no idle disconnect between requests, so persistent clients (`saathi serve`) may hold a warm connection indefinitely. Once the first byte of a line has arrived, the rest of the line must arrive within **10 s** or the connection is closed. `{"jsonrpc":"2.0","id":1,"method":"ping"}` → `{"jsonrpc":"2.0","id":1,"result":{}}` is accepted at any time (`[0.2.1 live]`).
 
@@ -147,7 +151,7 @@ All tools are invoked via `"method": "tools/call"` with `"params": { "name": "<t
 | Tool | Purpose | Status |
 |---|---|---|
 | `desktop_list_windows` | List open windows (`id`, `class`, `title`, `workspace`, `rect`, `focused`, `pid`). | `[0.2.1 live]` |
-| `desktop_snapshot` | Walk AT-SPI2 tree (assigning stable `eNN` IDs; returns `full` or `diff`), with optional Set-of-Mark JPEG/PNG screenshot. | `[0.2.1 live]` |
+| `desktop_snapshot` | Walk AT-SPI2 tree (assigning stable `eNN` IDs; returns `full` or `diff`), with optional Set-of-Mark JPEG/PNG screenshot. With `query`, search the last read instead (§4.1.1). | `[0.2.1 live]` |
 | `desktop_get_text` | Read full accessible name, text, and value of an `element_id` or `target` (never password field contents). | `[0.2.1 live]` |
 | `desktop_zoom` | Crop & upscale a screen/screenshot region while preserving `last_shot` coordinate mapping. | `[0.2.1 live]` |
 | `desktop_ocr` | Run Tesseract OCR over the screen, window, or region returning word/line boxes. | `[0.2.1 live]` |
@@ -169,6 +173,17 @@ Before the agent has moved the pointer, `last_agent_x` / `last_agent_y` are `nul
 ```
 `supported: false` (with the other fields `null`) where the backend has no cursor query. `user_moved` is `true` when the current position differs from the last agent-placed position by more than a few pixels; it is `false` when the agent hasn't moved the pointer yet.
 
+#### 4.1.1 Snapshot search (unreleased)
+`desktop_snapshot` with a non-blank `query` (string) searches the session's `elements` and returns one text block, never a
+screenshot. `window_id` defaults to the session's snapshot window. The window is walked again (up to 8000 elements, including
+scrolled-out ones) only if `fresh: true`, if `elements` belong to another window or are empty, if a mutating tool,
+`desktop_wait` or `desktop_request_screen` ran since the last walk, if the window title changed, or if nothing matched
+in a partial walk that a fuller one can improve on (a plain snapshot, a page still loading). The text states the age of the read or why it was repeated, the element count, and whether the read was partial.
+`prev_view` is kept, unless the window changed or IDs started over. Listed IDs count as shown. `root`, `filter`,
+`interactive_only`, `coords`, `text_format` and `max_tokens` apply; `mode`, `scope`, `denoise`, `max_elements` and the
+screenshot options don't. An unknown `root` fails with `Unknown element:`, a `--vision-only` daemon with `vision-only mode`.
+Name targets and searches share `elements`, so a search after a name target covers that walk.
+
 ### 4.2 Input & Action Tools
 Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"diff"`) and `"settle_ms": 0..5000` (default `150`).
 
@@ -184,7 +199,7 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 | `desktop_scroll` | `dx`, `dy`, optional `element_id` \| `target` \| `(x, y)`. | `[0.2.1 live]` |
 | `desktop_type` | `text`, `use_clipboard?`, `restore_clipboard?`, `paste_keys?`; `[0.3]` adds `element_id`/`target`, `replace?: bool`, `pointer?: bool`. | `[0.2.1 live]` + additions in `[0.3]` |
 | `desktop_hotkey` | `keys: ["ctrl", "s"]`. | `[0.2.1 live]` |
-| `desktop_batch` | Up to 20 ordered `{ tool, args, expect? }` steps with `step_delay_ms` and single trailing observation. | `[0.2.1 live]` |
+| `desktop_batch` | Up to 20 ordered `{ tool, args, expect? }` steps with `step_delay_ms` and single trailing observation; or `lanes`, background steps on several windows at once (below). | `[0.2.1 live]` |
 | `desktop_request_screen` | Ask user for a short screen lease (`steps`) or interactive handover (`mode: "handover"`, `estimate_s`) on an allowed window; poll/cancel, update `estimate_s`, or end (`done: true`) via `request_id`. | `[0.4]` |
 | `desktop_launch` | `argv: ["firefox", "--new-window"]`, `wait_ms?` (default 10000). Listed only when `capabilities.desktop.launch` is `true`. | `[0.5]` |
 
@@ -201,7 +216,16 @@ Every mutating tool accepts `"observe": "none" | "diff" | "full"` (default `"dif
 
 **`desktop_press` action selection `[0.3]`:** with `action` given, the AT-SPI action whose name matches it (case-insensitive) is run, else the call fails listing the available names. Without `action`, the first of `click`, `press`, `activate`, `jump`, `open`, `toggle`, `check`, `uncheck` is run; list items with no action but a parent implementing `Selection` use `SelectChild`. If none applies: with `pointer: true` the element is clicked with the pointer (auto: see Input modes); with `pointer: false` the call fails with `pointer:false refused:` and no input is sent. With `pointer: true`, elements with a menu role (`menu`, `menu item`, `menu bar item`) whose only usable action is "Show Menu" (Qt) use that action. Not with `pointer: false`: XWayland apps open the popup on the visible workspace, i.e. over the user's work; pass `action: "Show Menu"` explicitly to accept that.
 
-**`pointer: false` timing and name targets `[0.3]`:** apps apply AT-SPI actions asynchronously and drop actions that arrive while they are busy, while `DoAction` always reports success. So after a successful `pointer: false` press, focus or type the daemon, still holding `input_lock`, listens to the target app's AT-SPI events (subscribed just before the action) and returns once the app has reacted and then been quiet for 80 ms, at most 1500 ms. If the app sent no events at all, the result gains a line starting `(settle: the app sent no accessibility events` (also shown in batch reports): the action may have been ignored, or the app may not report it (Firefox on a hidden workspace, Qt menus), so the note asks to check the effect before retrying. After the settle, new windows of the target window's process that appeared on another workspace (popups and dialogs that XWayland and Qt place on the visible workspace) are moved to the target's workspace, noted as `(moved N window(s) …)`. With an explicit `action_settle_ms` (0..5000), or when events can't be subscribed, it waits that fixed time instead (default 400; gnome-calculator's `=` needed 300 ms). Post-action `observe` subtracts `action_settle_ms` from its own `settle_ms` so the waits do not stack. A name `target` without `window` searches the session's snapshot window for `pointer: false` calls (and for `expect` after a `pointer: false` batch step), and the focused window otherwise (or the pinned `window_id` of the session's last snapshot for read-only `desktop_get_text` / `desktop_wait_for`). Verify effects with `expect` where it matters. Hidden windows: Firefox does not lay out content that appears while its window is on a hidden workspace (e.g. text a script adds after Submit), so such text has no position and is not listed until the window is shown; field values and states do update.
+**`pointer: false` timing and name targets `[0.3]`:** apps apply AT-SPI actions asynchronously and drop actions that arrive while they are busy, while `DoAction` always reports success. So after a successful `pointer: false` press, focus or type the daemon, still holding the app's turn and its share of `input_lock`, listens to the target app's AT-SPI events (subscribed just before the action) and returns once the app has reacted and then been quiet for 80 ms, at most 1500 ms. If the app sent no events at all, the result gains a line starting `(settle: the app sent no accessibility events` (also shown in batch reports): the action may have been ignored, or the app may not report it (Firefox on a hidden workspace, Qt menus), so the note asks to check the effect before retrying. After the settle, new windows of the target window's process that appeared on another workspace (popups and dialogs that XWayland and Qt place on the visible workspace) are moved to the target's workspace, noted as `(moved N window(s) …)`. With an explicit `action_settle_ms` (0..5000), or when events can't be subscribed, it waits that fixed time instead (default 400; gnome-calculator's `=` needed 300 ms). Post-action `observe` subtracts `action_settle_ms` from its own `settle_ms` so the waits do not stack. A name `target` without `window` searches the session's snapshot window for `pointer: false` calls (and for `expect` after a `pointer: false` batch step), and the focused window otherwise (or the pinned `window_id` of the session's last snapshot for read-only `desktop_get_text` / `desktop_wait_for`). Verify effects with `expect` where it matters. Hidden windows: Firefox does not lay out content that appears while its window is on a hidden workspace (e.g. text a script adds after Submit), so such text has no position and is not listed until the window is shown; field values and states do update.
+
+If the app took the focus from the user's window during a background action, the focus is given back at once, while other background actions may still be running (real input can't be). Each action only undoes focus changes and moves windows of its own target's app.
+
+**`desktop_batch` lanes:** instead of `actions`, `lanes` is an array of 2–6 `{ "window_id", "actions" }`, each with 1–20 steps and at most 40 in total. Lanes run at the same time; lanes on the same app take turns step by step.
+- Background only: `desktop_press`, `desktop_type`, `desktop_focus` (each with an `element_id` or `target`), `desktop_get_text`, `desktop_wait` and `desktop_wait_for`. `pointer` counts as `false`; `true`, coordinates and other tools are refused. All lanes are checked before anything runs.
+- `target` and `expect` search the lane's window unless they name one. `element_id` works only for the window of the session's latest snapshot.
+- `stop_on_error` applies inside a lane; a failed lane doesn't stop the others. The panic stop ends every lane before its next step.
+- The reply has one block per lane, `lane N [window id] class: ok` or `FAILED`, with its steps and observation, and is an error (`isError`) if any lane failed. Element IDs are shown only for the window of the session's latest snapshot.
+- The lanes' actions are listed in `desktop_review` in the order they started. A window change listed after one of them may come from another lane.
 
 **`desktop_type` with a target `[0.3]`:** `element_id`/`target` focuses the element first. With `pointer: false` the text is written through `EditableText` (`SetTextContents` when `replace: true`, else `InsertText` at the caret): no keystrokes, no clipboard use. Elements with role `password text` are refused for `pointer: false` writes, since the result can't be verified without reading the field.
 

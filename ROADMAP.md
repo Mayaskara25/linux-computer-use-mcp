@@ -43,6 +43,7 @@ Two independent layers must work for a desktop to be "supported":
 | Cursor query (`desktop_cursor`) | ✅ hyprctl | ⚠️ `supported:false` (no cursor query in sway IPC) | ✅ KWin 6 scripting | ✅ extension | ✅ xdotool |
 | Background input (`pointer:false`) | ✅ AT-SPI | ✅ AT-SPI (not live-tested) | ✅ AT-SPI | ✅ AT-SPI | ✅ AT-SPI |
 | Companion canvas (`overlay_*`) | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ⏳ extension | ⏳ |
+| Allow/Deny card | ✅ layer-shell | ✅ layer-shell | ✅ layer-shell | ✅ extension | ⚠️ notification |
 | Virtual screen (`--virtual-screen`) | ✅ | ⏳ untested | ⏳ untested (headless sway, any host) | ⏳ untested (headless sway, any host) | ⏳ untested |
 
 ✅ done · ⚠️ works with limits · ⏳ planned
@@ -80,7 +81,8 @@ Notes:
 them and are enforced in this binary, never left to clients such as `saathi`:
 
 1. **Background input is input.** `pointer:false` actions (AT-SPI `DoAction`, `GrabFocus`, `EditableText`,
-   `Selection`) are mutating tools: they take the `input_lock`, and are refused by the panic stop, the
+   `Selection`) are mutating tools: they take the `input_lock` (shared, one at a time per app; real
+   input takes it alone), and are refused by the panic stop, the
    session-lock guard and `--read-only`, exactly like uinput input.
 2. **The workspace guard checks the target, not just the focus.** For `pointer:false` actions the window that
    owns the target element must be on an allowed workspace; the focused window is irrelevant. Otherwise
@@ -212,7 +214,7 @@ Stack plan Milestone 3 (`saathi` Milestone 3 pairs with it).
 - KDE backend via KWin scripting: windows, geometry, focus, cursor position, virtual-desktop guard; verify the
   border and canvas on layer-shell.
 - GNOME Shell extension: windows, geometry, focus, cursor position and the workspace guard are built and tested on
-  GNOME 51. It also draws the border, status and Stop button. Left: approval cards and the canvas renderer for `overlay.sock`.
+  GNOME 51. It also draws the border, status, Stop button and (after 0.6.0) the Allow/Deny card. Left: the canvas renderer for `overlay.sock`.
 - `doctor` checks per desktop (extension installed? Qt a11y on? portal permission?).
 - Live test rounds on a Plasma session and a GNOME session, using the same suite.
 - KDE is the cheaper half (no extension, layer-shell already works); if it's ready early, ship it in a 0.3.x
@@ -235,7 +237,60 @@ Install the server for that user (`cargo install` or the package), add the agent
 directory, and copy the `mcp-test` fixtures and checkers there. Only one desktop can be tested at a time
 (log out to switch).
 
-### 0.7.0: vision fallback and scale
+### Next: more than one action at a time, and a fast loop (planned 2026-12-26)
+
+An agent isn't limited to one mouse and one keyboard; the server's single `input_lock` and the desktop's single seat are.
+Each stage ends with a **checkpoint**: everything built in it is tested together, in a private session and then on a real
+desktop, before the next stage starts.
+
+**Stage 1: parallel background actions and snapshot search**
+- [x] *Lock per app.* Background actions in different apps run at the same time; in the same app they still take turns. Real
+  input stays exclusive: it waits for running background actions and holds off new ones. All guards stay as they are.
+- [x] *Lanes in `desktop_batch`.* One call carries several lists of background actions, one per window, which run side by
+  side with one report. Without this, one agent gains nothing: its calls are handled one after another.
+- [x] *Snapshot search.* Search the last snapshot by text, role and subtree without reading the app again, and return only
+  the matches with enough context to tell them apart.
+- **Checkpoint 1:** two agents and one agent with lanes fill in forms in several apps at once, nothing is lost or typed into
+  the wrong window, Stop halts every lane, and time and tokens are measured against 0.6.0.
+  *Private GNOME session, 2026-12-26: passed* with GTK3, GTK4, Qt and Firefox (2.1 s with lanes, 7.1 s one after another and
+  with 0.6.0; the replies are about as long). *Real GNOME desktop, 2026-12-27: passed* with GTK3, GTK4 and Qt while the
+  user typed in another window. Not tested on Hyprland, nor a handover while lanes run.
+- Found on the way: Firefox on a hidden GNOME workspace reports changes up to half a minute late and sometimes ignores a
+  second write to a field without an error. Pages that change their title are found again and mixed-up writes are refused,
+  but a reliable way to write there is still open (stage 2, *Form fill*, reads fields back).
+
+**Stage 2: background typing where accessibility can't**
+- [ ] *Terminals:* tmux, kitty and WezTerm through their own control channels, only when the user has set them up.
+- [ ] *Browser tabs:* Chromium and Electron through DevTools on 127.0.0.1, only on a port the user opened and named. This is
+  the one exception to "zero network": loopback only, off by default.
+- [ ] *Form fill:* write several fields of one window in one step, each one read back.
+- [ ] *Longer batches* (100 steps), and moving and resizing windows.
+- **Checkpoint 2:** the benchmark tasks with a terminal and a browser on a hidden workspace; the 0.6.0 suite again.
+
+**Stage 3: `saathi` in this repository**
+- [ ] One Cargo workspace, one install, two programs. `saathi` keeps the API keys, the network and the agent loop; this
+  binary keeps the screen and the input, and all safety rules. They talk over the existing socket.
+- [ ] *Whole tasks in one call:* Claude Code, Codex and others hand a task to `saathi`'s fast loop through MCP, and can
+  correct or stop it while it runs.
+- [ ] *Act while the model is still answering:* each action runs as soon as its line arrives, on lanes where possible.
+- **Checkpoint 3:** time to first action and time per step, against the same tasks driven directly over MCP.
+
+**Stage 4: voice**
+- [ ] Push to talk, then acting on what has been said so far. Try [Softfall](https://github.com/avifenesh/softfall) first and
+  decide what is worth building.
+- [ ] A live mode with a realtime model, if one with screen input is offered through an API.
+
+**When there is time, in any order**
+- [ ] Desktops: niri (issue #3), COSMIC, i3, labwc. Live tests on Sway (issue #1) and X11 (issue #2), scaled screens and
+  several monitors on GNOME, GNOME 45-50.
+- [ ] Canvas (`overlay_*`) on GNOME; an agent cursor on screen that shows where background actions happen.
+- [ ] A second real pointer and keyboard where the desktop allows it (Sway, X11). Many apps ignore a second seat, so the
+  virtual screen stays the answer for real input next to the user. Several virtual screens at once: test it.
+- [ ] npm package.
+
+Not planned: remote access over HTTP and running scripts inside the server. Both go against the safety model.
+
+### Vision and scale
 - ~~Automatic fallback: an empty or useless tree returns a marked screenshot~~ — done in 0.5.0.
 - ~~OCR text layer (tesseract, optional dependency)~~ — done in 0.2.1 (`desktop_ocr`).
 - ~~Zoom tool: a full-resolution crop of a region~~ — done in 0.2.1 (`desktop_zoom`).

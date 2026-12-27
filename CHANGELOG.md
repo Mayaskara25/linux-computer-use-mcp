@@ -11,8 +11,22 @@ All notable changes to this project are documented here. The format follows
   right corner of every monitor, instead of a notification. It has the steps, the time left and "Let it finish", takes no
   keyboard focus, and ignores clicks in its first half second. Run `linux-desktop-mcp setup` and log out and in to get
   it; until then requests keep coming as a notification.
+- **Lanes**: `desktop_batch` accepts `lanes`, background steps on 2-6 windows at the same time, with one report per window.
+  Filling in forms in four apps took about 2 s instead of 7-8 s.
+- **Snapshot search**: `desktop_snapshot` takes `query` and returns only the matches, with their row and heading, from the
+  last snapshot. It reads the window again by itself after input, a title change, or a miss in a partial snapshot, and
+  says so; `fresh: true` always does.
+
+### Changed
+- Background actions in different apps now run at the same time, also those of different agents. Actions on the same app
+  take turns, and real input still runs alone. A call that falls back to real input checks every guard again first.
+- A batch ends before its next step when the client that sent it has disconnected.
+- Snapshots say when they stopped at an element, node or time limit.
 
 ### Fixed
+- The server died when its error log could not be written, for example on a full disk.
+- **Firefox on a hidden workspace**: a page that changed its title was no longer found. Writing to a field again before
+  Firefox had noticed the last write mixed the two texts; it is refused now.
 - **GNOME, X11**: a request made during a handover was never shown to the user.
 
 ## [0.6.0] - 2026-12-25

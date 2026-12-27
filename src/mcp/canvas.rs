@@ -1587,7 +1587,7 @@ mod tests {
             CanvasCommand::Upsert { .. }
         ));
         // Verify waiting bubble does NOT hold input_lock!
-        assert!(daemon.input_lock.try_lock().is_ok());
+        assert!(daemon.input_lock.try_write().is_ok());
 
         ev_tx
             .send(CanvasEvent::Choice {

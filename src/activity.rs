@@ -731,6 +731,10 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         "overlay_bubble" | "overlay_clear" | "overlay_text" | "overlay_image" | "overlay_draw" => {
             None
         }
+        // Lanes are background only.
+        "desktop_batch" if args.get("lanes").is_some_and(|v| !v.is_null()) => {
+            Some(Activity::Background)
+        }
         "desktop_batch" => {
             let mut result = None;
             for a in args

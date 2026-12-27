@@ -254,6 +254,7 @@ fn element(role: &str, path: String, name: String, rect: Rect) -> UiElement {
         modal: None,
         offscreen: false,
         full_name: None,
+        full_value: None,
     }
 }
 

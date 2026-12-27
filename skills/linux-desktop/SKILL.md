@@ -67,8 +67,10 @@ delete, publish). Do those only if the user asked for them.
 
 - The snapshot is text and cheap. For a long or cut-off value use `desktop_get_text` with a target; on a list
   row it returns the contents of the row.
-- To find one thing in a big window, use `filter` (`{"name": "invoice"}`) instead of raising `max_tokens`. It also
-  finds text that is scrolled out of view.
+- To find something in a big window, add `"query": "order 118 open"` to `desktop_snapshot` instead of raising
+  `max_tokens`: it searches the last snapshot and lists only the matches; `"fresh": true` reads the window again.
+- Work in several apps: one `desktop_batch` with `lanes` (`[{"window_id": ..., "actions": [...]}, ...]`, background only) runs
+  them at the same time.
 - After opening details in a long list, the new text may be out of view: look for the `(changed outside the visible
   area: ...)` line, or filter for a word you expect.
 - Leave `interactive_only` out when the answer is a text: it lists only controls.

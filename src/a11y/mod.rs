@@ -1,5 +1,6 @@
 pub mod element_map;
 pub mod events;
+pub mod search;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -19,8 +20,17 @@ pub const DEFAULT_MAX_ELEMENTS: usize = 200;
 pub const DEFAULT_MAX_DEPTH: usize = 40;
 const MAX_CONCURRENT_QUERIES: usize = 24;
 const MAX_NODES_VISITED: usize = 2500;
+/// Nodes a walk visits at most: more when the caller asked for more elements than usual.
+fn max_nodes(max_elements: usize) -> usize {
+    MAX_NODES_VISITED.max(max_elements.saturating_add(max_elements / 4))
+}
 const MAX_NAME_CHARS: usize = 40;
 const MAX_VALUE_CHARS: usize = 40;
+/// How much of a field's text is read for searching.
+const MAX_SEARCH_VALUE_CHARS: usize = 2000;
+const AT_ELEMENT_LIMIT: &str = "its element limit";
+const AT_NODE_LIMIT: &str = "its node limit";
+const AT_TIME_LIMIT: &str = "its time limit";
 const MAX_TEXT_NAME_CHARS: i32 = 256;
 const APP_NAME_TIMEOUT: Duration = Duration::from_millis(250);
 const NODE_CALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -133,6 +143,69 @@ pub struct A11yClient {
     popup_apps: Arc<std::sync::Mutex<HashSet<String>>>,
     /// When each window was first snapshotted (see [`PAGE_WAIT`]).
     first_seen: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    page_titles: Arc<std::sync::Mutex<PageTitles>>,
+    /// Fields written to, by `(bus, path)`, see [`WRITE_CATCH_UP`].
+    last_writes: Arc<std::sync::Mutex<HashMap<(String, String), LastWrite>>>,
+}
+
+/// How long a write waits for the app to report the text written to the same field before.
+///
+/// A hidden Firefox notices late that a field changed, and works out what to replace, or where to
+/// insert, from the old text: writing again meanwhile garbles the field.
+const WRITE_CATCH_UP: Duration = Duration::from_secs(2);
+/// How long a write is remembered for that.
+const WRITE_MEMORY: Duration = Duration::from_secs(600);
+
+/// Lengths of a field's text around a write to it.
+#[derive(Debug, Clone, Copy)]
+struct LastWrite {
+    at: Instant,
+    before: i32,
+    after: i32,
+    /// It left the caret at the end of the text.
+    at_end: bool,
+}
+
+impl LastWrite {
+    /// Whether an app that reports `now` has not noticed the write yet. Texts of the same length
+    /// can't be told apart, and don't need to be: the lengths are what goes wrong.
+    fn unnoticed(&self, now: i32) -> bool {
+        now == self.before && now != self.after
+    }
+}
+
+/// The title each browser window had when its page was last found, and the tab selected then.
+///
+/// On a hidden workspace Firefox renames a page's document late, so after the page changes its title
+/// [`is_active_tab_document`] fails: the document still goes by the title found here. Only while
+/// the same tab is selected, or another tab's page would be taken for this one.
+#[derive(Default)]
+struct PageTitles(HashMap<String, (String, Vec<(String, String)>)>);
+
+impl PageTitles {
+    /// `title` led to the page of `window` in the walk that gave `elements`.
+    fn found(&mut self, window: &str, title: &str, elements: &ElementMap) {
+        if self.0.len() >= 64 && !self.0.contains_key(window) {
+            self.0.clear();
+        }
+        let tabs = Self::selected_tabs(elements).collect();
+        self.0.insert(window.to_string(), (title.to_string(), tabs));
+    }
+
+    /// Another title to look for the page of `window` by, when `title` led to none.
+    fn other(&self, window: &str, title: &str, elements: &ElementMap) -> Option<String> {
+        let (old, tabs) = self.0.get(window)?;
+        (old != title && Self::selected_tabs(elements).any(|t| tabs.contains(&t)))
+            .then(|| old.clone())
+    }
+
+    fn selected_tabs(elements: &ElementMap) -> impl Iterator<Item = (String, String)> + '_ {
+        elements
+            .elements()
+            .iter()
+            .filter(|e| e.role == "page tab" && e.checked)
+            .map(|e| (e.bus.clone(), e.path.clone()))
+    }
 }
 
 /// Output of an AT-SPI2 window snapshot.
@@ -149,6 +222,8 @@ pub struct SnapshotResult {
     pub offscreen_page_nodes: usize,
     /// Measured time (ms) spent waiting for a young browser page to build after launch, if any.
     pub page_build_ms: Option<u64>,
+    /// What ended the walk before it had seen the whole window, if anything did.
+    pub incomplete: Option<&'static str>,
 }
 
 impl SnapshotResult {
@@ -576,6 +651,8 @@ impl A11yClient {
             popups: Arc::default(),
             popup_apps: Arc::default(),
             first_seen: Arc::default(),
+            page_titles: Arc::default(),
+            last_writes: Arc::default(),
         })
     }
 
@@ -723,20 +800,50 @@ impl A11yClient {
                 _ => None,
             }
         });
-        let walk = || {
+        let walk_as = |page_title: Option<String>| {
             tokio::time::timeout(
                 SNAPSHOT_TIMEOUT,
                 self.snapshot_window_inner(
                     window,
                     &tops,
                     popup_origin,
-                    max_elements,
-                    max_depth,
-                    for_targets,
+                    SnapshotLimits {
+                        max_elements,
+                        max_depth,
+                        deadline: Instant::now() + SOFT_SNAPSHOT_DEADLINE,
+                        offscreen: for_targets,
+                    },
+                    page_title,
                 ),
             )
         };
-        let mut result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
+        let walk = || async {
+            let timed_out = "AT-SPI2 snapshot timed out (5s)";
+            let result = walk_as(None).await.context(timed_out)??;
+            let Some((w, pages)) = window.zip(result.page_nodes) else {
+                return Ok::<_, anyhow::Error>(result);
+            };
+            let titles = || self.page_titles.lock().unwrap_or_else(|e| e.into_inner());
+            if pages > 0 {
+                titles().found(&w.id, &w.title, &result.elements);
+                return Ok(result);
+            }
+            let other = titles().other(&w.id, &w.title, &result.elements);
+            if let Some(title) = other
+                && let Ok(Ok(again)) = walk_as(Some(title)).await
+                && again.page_nodes.unwrap_or(0) > 0
+            {
+                return Ok(again);
+            }
+            if let Some(name) = self.only_page_name(&result.elements).await
+                && let Ok(Ok(again)) = walk_as(Some(name)).await
+                && again.page_nodes.unwrap_or(0) > 0
+            {
+                return Ok(again);
+            }
+            Ok(result)
+        };
+        let mut result = walk().await?;
         // Firefox builds a freshly opened window's page a second or two after the window
         // appears: give a young window's empty page a little time instead of reporting
         // only the browser chrome.
@@ -764,7 +871,7 @@ impl A11yClient {
                 prev = (now.0 > 0).then_some(now);
                 waited_for_page = true;
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                result = walk().await.context("AT-SPI2 snapshot timed out (5s)")??;
+                result = walk().await?;
             }
             if waited_for_page && result.page_nodes.unwrap_or(0) > 0 {
                 result.page_build_ms = Some(wait_start.elapsed().as_millis() as u64);
@@ -773,22 +880,63 @@ impl A11yClient {
         Ok(result)
     }
 
+    /// The name of the page in a browser window without a known title for it: only if the window has
+    /// a single tab and a single page, besides the "New Tab" page Firefox keeps loaded.
+    async fn only_page_name(&self, elements: &ElementMap) -> Option<String> {
+        let mut tabs = elements.elements().iter().filter(|e| e.role == "page tab");
+        let (Some(tab), None) = (tabs.next(), tabs.next()) else {
+            return None;
+        };
+        let fut = async {
+            let bus = tab.bus.as_str();
+            let mut frame = tab.path.clone();
+            for _ in 0..DEFAULT_MAX_DEPTH {
+                if get_role_name(&self.conn, bus, &frame).await.as_deref() == Some("frame") {
+                    break;
+                }
+                frame = get_parent(&self.conn, bus, &frame).await?.1.to_string();
+            }
+            let mut queue = VecDeque::from([frame]);
+            let mut seen = 0;
+            let mut page = None;
+            while let Some(path) = queue.pop_front() {
+                seen += 1;
+                if seen > 500 {
+                    return None;
+                }
+                if get_role_name(&self.conn, bus, &path)
+                    .await
+                    .is_some_and(|r| is_document_role(&r))
+                {
+                    if !document_url(&self.conn, bus, &path)
+                        .await?
+                        .starts_with("about:")
+                        && page
+                            .replace(get_name(&self.conn, bus, &path).await)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                let children = get_children(&self.conn, bus, &path).await.ok()?;
+                queue.extend(children.into_iter().map(|(_, p)| p.to_string()));
+            }
+            page.filter(|name| !name.trim().is_empty())
+        };
+        tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .ok()?
+    }
+
     async fn snapshot_window_inner(
         &self,
         window: Option<&WindowInfo>,
         tops: &[TopOrigin],
         popup_origin: Option<Rect>,
-        max_elements: usize,
-        max_depth: usize,
-        offscreen: bool,
+        limits: SnapshotLimits,
+        page_title: Option<String>,
     ) -> Result<SnapshotResult> {
-        let limits = SnapshotLimits {
-            max_elements,
-            max_depth,
-            deadline: Instant::now() + SOFT_SNAPSHOT_DEADLINE,
-            offscreen,
-        };
-
         let root_children = get_children(
             &self.conn,
             "org.a11y.atspi.Registry",
@@ -806,6 +954,7 @@ impl A11yClient {
                 page_nodes: None,
                 offscreen_page_nodes: 0,
                 page_build_ms: None,
+                incomplete: None,
             });
         }
 
@@ -831,6 +980,9 @@ impl A11yClient {
         let tops = tops.as_slice();
         for (node, toolkit) in start_nodes.iter_mut().zip(toolkits) {
             node.lenient_showing = toolkit_omits_showing(&toolkit);
+            if let Some(title) = &page_title {
+                node.window_title = Some(Arc::from(title.as_str()));
+            }
         }
 
         // Popup menus the app shows outside its child list are walked as extra roots.
@@ -876,7 +1028,7 @@ impl A11yClient {
         // Fast path: for a single matched application, try `org.a11y.atspi.Cache.GetItems()`
         // (1 RTT for the entire tree) before falling back to live BFS.
         if start_nodes.len() == 1
-            && let Some((visited_nodes, elements, doc_nodes, doc_hidden)) = self
+            && let Some((visited_nodes, elements, doc_nodes, doc_hidden, incomplete)) = self
                 .try_snapshot_via_cache(&start_nodes[0], window, tops, limits)
                 .await
         {
@@ -888,6 +1040,7 @@ impl A11yClient {
                     .then_some(doc_nodes),
                 offscreen_page_nodes: doc_hidden,
                 page_build_ms: None,
+                incomplete,
             });
         }
 
@@ -991,7 +1144,7 @@ impl A11yClient {
         window: Option<&WindowInfo>,
         tops: &[TopOrigin],
         limits: SnapshotLimits,
-    ) -> Option<(usize, ElementMap, usize, usize)> {
+    ) -> Option<(usize, ElementMap, usize, usize, Option<&'static str>)> {
         #[cfg(debug_assertions)]
         if std::env::var_os("LINUX_DESKTOP_MCP_DEBUG_NO_CACHE").is_some() {
             return None;
@@ -1007,8 +1160,14 @@ impl A11yClient {
         .await
         .ok()??;
 
-        let (candidates, modals, visited_nodes, doc_nodes) =
-            cache_walk_candidates(&cache, app_node, window, tops, limits.max_depth)?;
+        let (candidates, modals, visited_nodes, doc_nodes) = cache_walk_candidates(
+            &cache,
+            app_node,
+            window,
+            tops,
+            limits.max_depth,
+            max_nodes(limits.max_elements),
+        )?;
         let mut doc_hidden = 0usize;
 
         let window_rect = window.map(|w| w.rect);
@@ -1023,6 +1182,8 @@ impl A11yClient {
         let mut ready: BTreeMap<usize, CacheDynamicData> = BTreeMap::new();
         let mut next_spawn = 0usize;
         let mut next_consume = 0usize;
+        // Something was left out at the element limit (text stops at 75% of it).
+        let mut capped = false;
 
         while elements.len() < limits.max_elements
             && Instant::now() < limits.deadline
@@ -1107,6 +1268,7 @@ impl A11yClient {
                     parent_el,
                     limits.max_elements,
                 );
+                capped |= elements.len() >= cap && is_actionable_role(&cand.role, &name);
                 if elements.len() < cap
                     && is_actionable_role(&cand.role, &name)
                     && let Some(rect) = dyn_data
@@ -1154,12 +1316,20 @@ impl A11yClient {
             }
         }
         set.abort_all();
+        let incomplete = if capped || elements.len() >= limits.max_elements {
+            Some(AT_ELEMENT_LIMIT)
+        } else if next_consume < candidates.len() {
+            Some(AT_TIME_LIMIT)
+        } else {
+            (visited_nodes >= max_nodes(limits.max_elements)).then_some(AT_NODE_LIMIT)
+        };
 
         Some((
             visited_nodes,
             ElementMap::from_elements(element_map::finalize(elements)).with_modals(modals),
             doc_nodes,
             doc_hidden,
+            incomplete,
         ))
     }
 
@@ -1200,13 +1370,15 @@ impl A11yClient {
         let mut ready: BTreeMap<usize, Option<NodeData>> = BTreeMap::new();
         let mut next_seq = 0usize;
         let mut next_consume = 0usize;
+        // Something was left out at the element limit (text stops at 75% of it).
+        let mut capped = false;
 
         while elements.len() < limits.max_elements
             && Instant::now() < limits.deadline
             && (!queue.is_empty() || !set.is_empty())
         {
             while set.len() < MAX_CONCURRENT_QUERIES
-                && visited_nodes < MAX_NODES_VISITED
+                && visited_nodes < max_nodes(limits.max_elements)
                 && Instant::now() < limits.deadline
             {
                 let Some(node) = queue.pop_front() else {
@@ -1303,6 +1475,7 @@ impl A11yClient {
                 // Inside a native scroll container: elements outside its viewport are scrolled
                 // out, not gone (they still answer actions).
                 let in_scroll = data.node.clip.is_some() && !data.node.lenient_showing;
+                capped |= elements.len() >= cap && is_actionable_role(&data.role, &data.name);
                 if elements.len() < cap
                     && is_actionable_role(&data.role, &data.name)
                     && let Some(rect) = data
@@ -1400,6 +1573,15 @@ impl A11yClient {
                 }
             }
         }
+        let incomplete = if capped || elements.len() >= limits.max_elements {
+            Some(AT_ELEMENT_LIMIT)
+        } else if next_consume < next_seq
+            || (!queue.is_empty() && visited_nodes < max_nodes(limits.max_elements))
+        {
+            Some(AT_TIME_LIMIT)
+        } else {
+            (!queue.is_empty()).then_some(AT_NODE_LIMIT)
+        };
         set.abort_all();
 
         SnapshotResult {
@@ -1411,6 +1593,7 @@ impl A11yClient {
             offscreen_page_nodes: doc_hidden
                 + scrolled_out.load(std::sync::atomic::Ordering::Relaxed),
             page_build_ms: None,
+            incomplete,
         }
     }
 
@@ -1700,6 +1883,8 @@ impl A11yClient {
 
     /// Execute AT-SPI2 `org.a11y.atspi.Action.DoAction(index)`.
     pub async fn do_action_index(&self, bus: &str, path: &str, index: i32) -> bool {
+        // It may empty a field ("Send"): what was written there says nothing any more.
+        self.last_writes().retain(|(b, _), _| b != bus);
         let body = (index,);
         let call = self.conn.call_method(
             Some(bus),
@@ -2611,6 +2796,13 @@ impl A11yClient {
         if !ifaces.iter().any(|i| i.ends_with("EditableText")) {
             return Err("element does not implement AT-SPI EditableText".to_string());
         }
+        let end = self.wait_for_last_write(bus, path).await?;
+        let before = get_char_count(&self.conn, bus, path).await;
+        let pos = match end {
+            _ if replace => 0,
+            Some(end) => end,
+            None => self.caret_offset(bus, path).await,
+        };
         let fut = async {
             if replace {
                 let reply = self
@@ -2643,7 +2835,6 @@ impl A11yClient {
                     Err("AT-SPI SetTextContents returned false".to_string())
                 };
             }
-            let pos = self.caret_offset(bus, path).await;
             let toolkit = if text.is_ascii() {
                 None
             } else {
@@ -2667,9 +2858,59 @@ impl A11yClient {
                 Err("AT-SPI InsertText returned false".to_string())
             }
         };
-        tokio::time::timeout(Duration::from_secs(2), fut)
+        let written = tokio::time::timeout(Duration::from_secs(2), fut)
             .await
-            .unwrap_or_else(|_| Err("AT-SPI EditableText write timed out (2s)".to_string()))
+            .unwrap_or_else(|_| Err("AT-SPI EditableText write timed out (2s)".to_string()));
+        let added = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
+        if let Some(before) = before.filter(|_| written.is_ok()) {
+            let after = added.saturating_add(if replace { 0 } else { before });
+            let write = LastWrite {
+                at: Instant::now(),
+                before,
+                after,
+                at_end: replace || pos == before,
+            };
+            self.last_writes()
+                .insert((bus.to_string(), path.to_string()), write);
+        }
+        written
+    }
+
+    fn last_writes(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), LastWrite>> {
+        self.last_writes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until the app has noticed the last write to this field, and refuse if it does not.
+    /// Returns where that write left the caret, for a hidden field: the caret the app reports was
+    /// placed by the old text too.
+    async fn wait_for_last_write(
+        &self,
+        bus: &str,
+        path: &str,
+    ) -> std::result::Result<Option<i32>, String> {
+        let last = {
+            let mut all = self.last_writes();
+            all.retain(|_, w| w.at.elapsed() < WRITE_MEMORY);
+            all.get(&(bus.to_string(), path.to_string())).copied()
+        };
+        let Some(last) = last else {
+            return Ok(None);
+        };
+        // Only a hidden page lags, and there the user can't have emptied the field.
+        if has_state(&get_state(&self.conn, bus, path).await, STATE_SHOWING) {
+            return Ok(None);
+        }
+        let until = Instant::now() + WRITE_CATCH_UP;
+        loop {
+            let now = get_char_count(&self.conn, bus, path).await;
+            if !now.is_some_and(|n| last.unnoticed(n)) {
+                return Ok(now.filter(|_| last.at_end));
+            }
+            if Instant::now() >= until {
+                return Err("the app still reports this field's text from before the last write (a hidden Firefox updates late), so writing again now would mix the two. Wait half a minute and retry, or write a field's whole text in one call".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Query `org.a11y.atspi.Application.ToolkitName` for `bus` (e.g. `"Qt"`, `"GTK"`, `"gtk"`).
@@ -3242,6 +3483,7 @@ fn cache_walk_candidates(
     window: Option<&WindowInfo>,
     tops: &[TopOrigin],
     max_depth: usize,
+    max_nodes: usize,
 ) -> Option<(Vec<CacheCandidate>, Vec<String>, usize, usize)> {
     if cache.len() <= 1 {
         return None;
@@ -3263,7 +3505,7 @@ fn cache_walk_candidates(
     }
 
     let mut queue: VecDeque<WalkEntry> = VecDeque::new();
-    let mut visited: HashSet<NodeKey> = HashSet::with_capacity(cache.len().min(MAX_NODES_VISITED));
+    let mut visited: HashSet<NodeKey> = HashSet::with_capacity(cache.len().min(max_nodes));
     visited.insert(root_key.clone());
     queue.push_back(WalkEntry {
         key: root_key,
@@ -3282,7 +3524,7 @@ fn cache_walk_candidates(
     let lenient_showing = app_node.lenient_showing;
 
     while let Some(entry) = queue.pop_front() {
-        if visited_nodes >= MAX_NODES_VISITED {
+        if visited_nodes >= max_nodes {
             break;
         }
         visited_nodes += 1;
@@ -3301,7 +3543,10 @@ fn cache_walk_candidates(
             continue;
         }
         if should_prune(&role, &item.states, entry.depth, lenient_showing) {
-            let title = window.map(|w| w.title.as_str());
+            let title = app_node
+                .window_title
+                .as_deref()
+                .or(window.map(|w| w.title.as_str()));
             let keep = title.is_some()
                 && gecko_unshown_tab(&role, &item.states, lenient_showing)
                 && (!is_document_role(&role) || is_active_tab_document(&item.name, title));
@@ -3493,11 +3738,11 @@ async fn fetch_cache_candidate_dynamic(
                     &conn,
                     bus_str,
                     path_str,
-                    (MAX_VALUE_CHARS + 1) as i32,
+                    (MAX_SEARCH_VALUE_CHARS + 1) as i32,
                     task.lenient_showing,
                 )
                 .await
-                .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
+                .map(|t| truncate_clean(&t, MAX_SEARCH_VALUE_CHARS))
                 .filter(|t| !t.is_empty()),
                 ValueFetchKind::SliderReadout => get_slider_readout(&conn, bus_str, path_str).await,
                 ValueFetchKind::SpinNumber => {
@@ -3643,7 +3888,10 @@ fn build_ui_element(
         } else {
             None
         },
-        value,
+        full_value: value
+            .clone()
+            .filter(|v| v.chars().count() > MAX_VALUE_CHARS),
+        value: value.map(|v| truncate_clean(&v, MAX_VALUE_CHARS)),
         parent,
         modal,
         offscreen: false,
@@ -3806,11 +4054,11 @@ async fn fetch_node_data(
                     &conn,
                     bus,
                     path,
-                    (MAX_VALUE_CHARS + 1) as i32,
+                    (MAX_SEARCH_VALUE_CHARS + 1) as i32,
                     lenient_showing,
                 )
                 .await
-                .map(|t| truncate_clean(&t, MAX_VALUE_CHARS))
+                .map(|t| truncate_clean(&t, MAX_SEARCH_VALUE_CHARS))
                 .filter(|t| !t.is_empty()),
                 "slider" | "progress bar" | "level bar" => {
                     get_slider_readout(&conn, bus, path).await
@@ -4151,6 +4399,21 @@ async fn get_extents(
         return None;
     }
     Some(Rect::new(x, y, w as u32, h as u32))
+}
+
+/// Address of a web document.
+async fn document_url(conn: &zbus::Connection, bus_name: &str, path: &str) -> Option<String> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            path,
+            Some("org.a11y.atspi.Document"),
+            "GetAttributeValue",
+            &("DocURL",),
+        )
+        .await
+        .ok()?;
+    reply.body().deserialize().ok()
 }
 
 /// `org.a11y.atspi.Text.CharacterCount`, `None` if the interface is missing.
@@ -5004,6 +5267,42 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_hidden_page_is_found_by_its_old_title_in_the_same_tab_only() {
+        let tab = |path: &str, checked| UiElement {
+            path: path.into(),
+            role: "page tab".into(),
+            checked,
+            ..Default::default()
+        };
+        let first = ElementMap::from_elements(vec![tab("/a", true), tab("/b", false)]);
+        let second = ElementMap::from_elements(vec![tab("/a", false), tab("/b", true)]);
+        let mut titles = PageTitles::default();
+        assert_eq!(titles.other("w", "Inbox (1)", &first), None);
+        titles.found("w", "Inbox", &first);
+        assert_eq!(
+            titles.other("w", "Inbox (1)", &first).as_deref(),
+            Some("Inbox")
+        );
+        assert_eq!(titles.other("w", "Inbox", &first), None);
+        assert_eq!(titles.other("w", "News", &second), None);
+        assert_eq!(titles.other("w2", "Inbox (1)", &first), None);
+    }
+
+    #[test]
+    fn a_write_is_unnoticed_only_while_the_old_length_is_reported() {
+        let write = |before, after| LastWrite {
+            at: Instant::now(),
+            before,
+            after,
+            at_end: true,
+        };
+        assert!(write(0, 5).unnoticed(0));
+        assert!(!write(0, 5).unnoticed(5));
+        assert!(!write(0, 5).unnoticed(7)); // the app formatted it
+        assert!(!write(5, 5).unnoticed(5));
+    }
+
+    #[test]
     fn prune_is_lenient_for_gecko_and_documents() {
         let vis = state_bits(&[STATE_VISIBLE]);
         let both = state_bits(&[STATE_VISIBLE, STATE_SHOWING]);
@@ -5283,9 +5582,15 @@ mod tests {
             window_title: None,
         };
         let win = test_window("Target Window", true);
-        let (cands, modals, visited, _) =
-            cache_walk_candidates(&cache, &app_node, Some(&win), &[], DEFAULT_MAX_DEPTH)
-                .expect("complete cache walk");
+        let (cands, modals, visited, _) = cache_walk_candidates(
+            &cache,
+            &app_node,
+            Some(&win),
+            &[],
+            DEFAULT_MAX_DEPTH,
+            MAX_NODES_VISITED,
+        )
+        .expect("complete cache walk");
 
         assert!(modals.is_empty());
         assert_eq!(visited, 4); // root + frame_a + btn_icon + slider (frame_b pruned!)
@@ -5366,9 +5671,15 @@ mod tests {
         main_win.rect = main_rect;
         let mut app = app_node.clone();
         app.origin = Some(main_rect);
-        let (cands, _, _, _) =
-            cache_walk_candidates(&build(), &app, Some(&main_win), &tops, DEFAULT_MAX_DEPTH)
-                .expect("walk");
+        let (cands, _, _, _) = cache_walk_candidates(
+            &build(),
+            &app,
+            Some(&main_win),
+            &tops,
+            DEFAULT_MAX_DEPTH,
+            MAX_NODES_VISITED,
+        )
+        .expect("walk");
         let origin_of = |n: &str| cands.iter().find(|c| c.name == n).and_then(|c| c.origin);
         assert_eq!(origin_of("Cancel"), Some(dlg_rect));
         assert_eq!(origin_of("Media"), Some(main_rect));
@@ -5377,9 +5688,15 @@ mod tests {
         let mut dlg_win = test_window("Open files", true);
         dlg_win.rect = dlg_rect;
         app.origin = Some(dlg_rect);
-        let (cands, _, _, _) =
-            cache_walk_candidates(&build(), &app, Some(&dlg_win), &tops, DEFAULT_MAX_DEPTH)
-                .expect("walk");
+        let (cands, _, _, _) = cache_walk_candidates(
+            &build(),
+            &app,
+            Some(&dlg_win),
+            &tops,
+            DEFAULT_MAX_DEPTH,
+            MAX_NODES_VISITED,
+        )
+        .expect("walk");
         assert!(cands.iter().any(|c| c.name == "Cancel"));
         assert!(!cands.iter().any(|c| c.name == "Media"));
 
@@ -5398,7 +5715,15 @@ mod tests {
         main_win.rect = main_rect;
         app.origin = Some(main_rect);
         assert!(
-            cache_walk_candidates(&gtk3, &app, Some(&main_win), &[], DEFAULT_MAX_DEPTH).is_none()
+            cache_walk_candidates(
+                &gtk3,
+                &app,
+                Some(&main_win),
+                &[],
+                DEFAULT_MAX_DEPTH,
+                MAX_NODES_VISITED
+            )
+            .is_none()
         );
     }
 
@@ -5595,9 +5920,15 @@ mod tests {
             origin: None,
             window_title: None,
         };
-        let (cands, _, visited, _) =
-            cache_walk_candidates(&cache, &app_node, None, &[], DEFAULT_MAX_DEPTH)
-                .expect("cycle must terminate cleanly");
+        let (cands, _, visited, _) = cache_walk_candidates(
+            &cache,
+            &app_node,
+            None,
+            &[],
+            DEFAULT_MAX_DEPTH,
+            MAX_NODES_VISITED,
+        )
+        .expect("cycle must terminate cleanly");
         assert_eq!(visited, 3);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].name, "OK");
