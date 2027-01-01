@@ -15,7 +15,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const API_VERSION = 3;
+const API_VERSION = 4;
 const OBJECT_PATH = '/io/github/linux_desktop_mcp/Shell';
 const IFACE = `
 <node>
@@ -24,6 +24,10 @@ const IFACE = `
     <method name="ListWindows"><arg type="s" direction="out"/></method>
     <method name="FocusWindow"><arg type="s" direction="in"/></method>
     <method name="MoveWindow"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="SetWindowGeometry">
+      <arg type="s" direction="in"/><arg type="b" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="b" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/>
+    </method>
     <method name="GetWorkspaces"><arg type="as" direction="out"/></method>
     <method name="GetPointer"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
     <method name="GetKeybindings"><arg type="a(sas)" direction="out"/></method>
@@ -36,6 +40,9 @@ const IFACE = `
 const ERROR = 'io.github.linux_desktop_mcp.Error';
 const FOCUS_POLL_MS = 20;
 const FOCUS_TIMEOUT_MS = 1500;
+
+// Longer than the server waits for a new size.
+const WAKE_MS = 2000;
 
 const BORDER_PX = 5;
 const FADE_MS = 110;
@@ -402,6 +409,7 @@ export default class LinuxDesktopMcpExtension extends Extension {
         this._opening = new Map();
         this._windows = new Map();
         this._waiting = new Map();
+        this._awake = new Map();
         this._indicator = null;
         this._indicatorOwner = null;
         this._indicatorWatch = 0;
@@ -430,6 +438,11 @@ export default class LinuxDesktopMcpExtension extends Extension {
             GLib.source_remove(source);
             invocation.return_dbus_error(ERROR, 'The extension was turned off');
         }
+        for (const [source, clone] of this._awake) {
+            GLib.source_remove(source);
+            clone.destroy();
+        }
+        this._awake = null;
         this._opening = null;
         this._windows = null;
         this._waiting = null;
@@ -546,6 +559,46 @@ export default class LinuxDesktopMcpExtension extends Extension {
         } catch (e) {
             invocation.return_dbus_error(ERROR, e.message);
         }
+    }
+
+    // Rectangles are of the content area, as ListWindows reports them. Replies with what may keep
+    // the window from taking them. Neither focus nor stacking changes.
+    SetWindowGeometryAsync([id, move, x, y, resize, width, height], invocation) {
+        try {
+            const w = this._find(id);
+            if (w.is_fullscreen())
+                throw new Error('The window is fullscreen: it was not changed');
+            const frame = w.get_frame_rect();
+            const r = w.frame_rect_to_client_rect(frame);
+            const left = move ? x - (r.x - frame.x) : frame.x;
+            const top = move ? y - (r.y - frame.y) : frame.y;
+            const [h, v] = [w.maximized_horizontally, w.maximized_vertically];
+            const state = h && v ? 'maximized' : h || v ? 'tiled' : '';
+            this._wake(w);
+            if (resize)
+                w.move_resize_frame(true, left, top, width + frame.width - r.width, height + frame.height - r.height);
+            else
+                w.move_frame(true, left, top);
+            invocation.return_value(new GLib.Variant('(s)', [state]));
+        } catch (e) {
+            invocation.return_dbus_error(ERROR, e.message);
+        }
+    }
+
+    // A window nobody sees gets no frame callbacks, and an app waiting for one takes a new size
+    // late or never. A one-pixel, all but transparent copy of it counts as seen.
+    _wake(w) {
+        const actor = w.get_compositor_private();
+        if (!actor)
+            return;
+        const clone = new Clutter.Clone({source: actor, width: 1, height: 1, opacity: 1});
+        Main.uiGroup.add_child(clone);
+        const source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, WAKE_MS, () => {
+            this._awake.delete(source);
+            clone.destroy();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._awake.set(source, clone);
     }
 
     // The first caller owns the indicator until it leaves the bus, so no other program can hide it.

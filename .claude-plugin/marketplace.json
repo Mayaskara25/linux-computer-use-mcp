@@ -1,0 +1,17 @@
+{
+  "name": "linux-desktop-tools",
+  "owner": {
+    "name": "Mayaskara25"
+  },
+  "metadata": {
+    "description": "Local desktop automation on Linux"
+  },
+  "plugins": [
+    {
+      "name": "linux-desktop",
+      "version": "0.7.0",
+      "description": "Operate Linux desktop apps with accessibility and screenshots. Requires linux-desktop-mcp on PATH.",
+      "source": "./plugins/linux-desktop"
+    }
+  ]
+}

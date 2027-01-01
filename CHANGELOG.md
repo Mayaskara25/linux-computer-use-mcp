@@ -4,13 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.0] - 2027-01-01
+
+- Ferron window discovery, focus, workspace moves, output geometry and screenshots.
+- Installable Claude Code, Codex and Antigravity plugins with a shared skill and optional same-user daemon bridge.
+- Interrupted terminal input now blocks further typing until explicitly cancelled. Doctor checks GTK3 bridge settings.
 
 ### Added
+- **`desktop_tab`** (off by default): read and use the page of a Chromium or Electron window through a DevTools port you
+  opened and named with `serve --devtools-port`, without focus. The only network use, to `127.0.0.1`; see SAFETY.md.
+- **`desktop_terminal`** (off unless `serve --terminals tmux,kitty,wezterm`): read a terminal's screen and type in it
+  through the program's own control channel, without focus, also on a hidden workspace. It refuses the agent's own
+  terminal, password prompts and panes it can't identify with certainty.
+- **`desktop_window`**: move and resize windows, without taking focus. GNOME needs a new Shell extension: run
+  `linux-desktop-mcp setup` and log out and in.
+- **Batches of up to 100 steps** (lanes: 100 in total). Long successful batches report plain steps in groups; no step past
+  the 20th starts after 50 s, so other input gets its turn.
 - **Allow/Deny card on GNOME**: a request to use the screen now shows the same card as on the other desktops, in the top
   right corner of every monitor, instead of a notification. It has the steps, the time left and "Let it finish", takes no
   keyboard focus, and ignores clicks in its first half second. Run `linux-desktop-mcp setup` and log out and in to get
   it; until then requests keep coming as a notification.
+- **`desktop_fill`**: several fields, dropdowns and check boxes of one window in one call, in the background, each read
+  back from the app; `submit` presses the button only when all are right. Nothing is written if any field can't be found
+  or written.
 - **Lanes**: `desktop_batch` accepts `lanes`, background steps on 2-6 windows at the same time, with one report per window.
   Filling in forms in four apps took about 2 s instead of 7-8 s.
 - **Snapshot search**: `desktop_snapshot` takes `query` and returns only the matches, with their row and heading, from the
@@ -20,7 +36,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - Background actions in different apps now run at the same time, also those of different agents. Actions on the same app
   take turns, and real input still runs alone. A call that falls back to real input checks every guard again first.
-- A batch ends before its next step when the client that sent it has disconnected.
+- A batch ends before its next step when the client that sent it has disconnected, or at the panic stop.
+- A click by element ID on a window that moved or changed size since the snapshot reads the window again first.
 - Snapshots say when they stopped at an element, node or time limit.
 
 ### Fixed

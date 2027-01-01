@@ -1,5 +1,8 @@
+mod batch_report;
 pub mod canvas;
+mod devtools;
 pub mod events;
+mod fill;
 mod input_access;
 mod journal;
 mod lanes;
@@ -7,8 +10,11 @@ mod lanes;
 mod parallel_tests;
 pub mod screen_request;
 mod search;
+mod tab;
 mod targets;
+pub mod terminal;
 pub mod tools;
+mod window;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -255,13 +261,21 @@ fn shot_transform(logical: Rect, out_w: u32, out_h: u32) -> ShotTransform {
     }
 }
 
-const MAX_BATCH_ACTIONS: usize = 20;
+const MAX_BATCH_ACTIONS: usize = 100;
+/// A batch holds the input lock throughout: steps past the 20th start only within this time, so
+/// other input does not wait long (and the reply beats a client's 60 s timeout).
+const LONG_BATCH_MAX: Duration = Duration::from_secs(50);
+const SHORT_BATCH_STEPS: usize = 20;
 const DEFAULT_SETTLE_MS: u64 = 150;
 const EXPECT_DEFAULT_TIMEOUT_MS: u64 = 1500;
 
 /// Tools that change desktop state and therefore observe afterwards.
 fn is_mutating_tool(name: &str) -> bool {
     activity::is_mutating_tool(name)
+}
+
+fn is_mutating_call(name: &str, args: &Value) -> bool {
+    activity::is_mutating_call(name, args)
 }
 
 /// Wait after a `pointer:false` action before the next input: apps apply AT-SPI actions
@@ -559,6 +573,14 @@ fn focus_block_reason(allowed: &[String], windows: &[WindowInfo], spec: &str) ->
 /// window-level `desktop_focus(window_id)` always switches compositor focus and must pass the
 /// window workspace guard even if `pointer:false` is passed.
 fn is_background_call(tool: &str, args: &Value) -> bool {
+    // Filling is AT-SPI only; a window's place, a page's DevTools and a terminal's own channel take
+    // no focus and no pointer.
+    if matches!(
+        tool,
+        "desktop_fill" | "desktop_window" | "desktop_tab" | "desktop_terminal"
+    ) {
+        return true;
+    }
     let element = args.get("element_id").is_some_and(|v| !v.is_null())
         || args.get("target").is_some_and(|v| !v.is_null());
     match args.get("pointer").and_then(Value::as_bool) {
@@ -869,6 +891,7 @@ fn status_words(name: &str, args: &Value) -> Option<String> {
     Some(match name {
         "desktop_press" | "desktop_double_click" | "desktop_long_press" => "Clicking".into(),
         "desktop_type" => "Typing".into(),
+        "desktop_fill" => "Filling in a form".into(),
         "desktop_hotkey" => {
             let keys: Vec<&str> = args
                 .get("keys")
@@ -885,6 +908,10 @@ fn status_words(name: &str, args: &Value) -> Option<String> {
         "desktop_scroll" => "Scrolling".into(),
         "desktop_drag" => "Dragging".into(),
         "desktop_focus" => "Switching window".into(),
+        "desktop_window" => "Arranging windows".into(),
+        "desktop_tab" if is_mutating_call(name, args) => "Working in a web page".into(),
+        "desktop_tab" => "Looking at the screen".into(),
+        "desktop_terminal" => "Using a terminal".into(),
         "desktop_batch" => "Doing several steps".into(),
         "desktop_launch" => "Opening an app".into(),
         "desktop_wait_for" => "Waiting for the app".into(),
@@ -1408,6 +1435,9 @@ pub struct SharedDaemon {
     lease_max_ms: AtomicU64,
     /// `--confirm-before`: lowercase button labels whose clicks need the user's approval first.
     confirm_before: std::sync::RwLock<Vec<String>>,
+    devtools_ports: std::sync::RwLock<Vec<u16>>,
+    /// `--terminals` (see [`terminal`]).
+    terminals: terminal::Config,
     next_session_id: AtomicU64,
     /// Test seam: maps returned by successive fresh/snapshot walks (the last one repeats).
     #[cfg(test)]
@@ -1445,6 +1475,12 @@ pub(super) struct FakeAtspiNode {
     pub checked: Option<bool>,
     /// Current accessible name, where a test reads it again after an action.
     pub name: Option<String>,
+    /// A successful action flips `checked`.
+    pub toggles: bool,
+    /// Writes report success and change nothing.
+    pub ignores_writes: bool,
+    /// A dropdown's options.
+    pub options: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1513,6 +1549,8 @@ impl SharedDaemon {
             profiles,
             lease_max_ms: AtomicU64::new(screen_request::DEFAULT_LEASE_MAX_MS),
             confirm_before: std::sync::RwLock::new(Vec::new()),
+            devtools_ports: Default::default(),
+            terminals: terminal::Config::default(),
             next_session_id: AtomicU64::new(1),
             #[cfg(test)]
             fake_walks: Default::default(),
@@ -1575,6 +1613,11 @@ impl SharedDaemon {
     }
 
     /// Set the `--confirm-before` labels (`|`- or `,`-separated, case-insensitive).
+    /// `--terminals`: the programs `desktop_terminal` may use.
+    pub fn set_terminals(&self, terminals: terminal::Terminals) {
+        self.terminals.set(terminals);
+    }
+
     pub fn set_confirm_before(&self, spec: &str) {
         let labels: Vec<String> = spec
             .split(['|', ','])
@@ -1585,6 +1628,21 @@ impl SharedDaemon {
             .confirm_before
             .write()
             .unwrap_or_else(|e| e.into_inner()) = labels;
+    }
+
+    /// `--devtools-port`: the loopback ports `desktop_tab` may use. Empty = no such tool.
+    pub fn set_devtools_ports(&self, ports: Vec<u16>) {
+        *self
+            .devtools_ports
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = ports;
+    }
+
+    pub(super) fn devtools_ports(&self) -> Vec<u16> {
+        self.devtools_ports
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn confirm_before(&self) -> Vec<String> {
@@ -1663,6 +1721,11 @@ impl SharedDaemon {
     #[cfg(test)]
     pub(super) fn set_fake_atspi(&self, fake: FakeAtspi) {
         *self.fake_atspi.lock().unwrap_or_else(|e| e.into_inner()) = Some(fake);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_fake_atspi(&self) -> bool {
+        self.fake_atspi.lock().unwrap().is_some()
     }
 
     #[cfg(test)]
@@ -1873,6 +1936,11 @@ impl SharedDaemon {
                 {
                     if node.action_succeeds {
                         fake.log.push(format!("action:{path}:{idx}:{chosen}"));
+                        if node.toggles
+                            && let Some(n) = fake.nodes.get_mut(path)
+                        {
+                            n.checked = n.checked.map(|c| !c);
+                        }
                         return Ok(Some(PressViaAtspi::Action(chosen)));
                     }
                     if explicit_action.is_some() {
@@ -1955,7 +2023,9 @@ impl SharedDaemon {
                 }
                 if replace {
                     fake.log.push(format!("set_text:{path}:{text}"));
-                    if let Some(n) = fake.nodes.get_mut(path) {
+                    if let Some(n) = fake.nodes.get_mut(path)
+                        && !n.ignores_writes
+                    {
                         n.text = text.to_string();
                     }
                 } else {
@@ -2129,8 +2199,8 @@ impl SharedDaemon {
             };
 
             // Verify peer UID via SO_PEERCRED before reading or writing a single byte.
-            match stream.peer_cred() {
-                Ok(cred) if cred.uid() == expected_uid => {}
+            let peer_pid = match stream.peer_cred() {
+                Ok(cred) if cred.uid() == expected_uid => cred.pid(),
                 Ok(cred) => {
                     eprintln!(
                         "linux-desktop-mcp: rejected socket connection from uid {} (expected {})",
@@ -2143,7 +2213,7 @@ impl SharedDaemon {
                     eprintln!("linux-desktop-mcp: failed reading peer_cred: {err}");
                     continue;
                 }
-            }
+            };
 
             let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
                 sessions.spawn(async move {
@@ -2165,6 +2235,7 @@ impl SharedDaemon {
             };
 
             let mut session = ClientSession::new(Arc::clone(self), "socket-client");
+            session.peer = Some(peer_pid);
             sessions.spawn(async move {
                 let _permit = permit;
                 session.serve_unix_stream(stream).await;
@@ -2244,6 +2315,8 @@ pub struct ClientSession {
     event_channel: Option<Arc<events::SessionEventChannel>>,
     /// The connection of a socket client, to notice between two steps that it is gone.
     client: Option<Arc<std::os::fd::OwnedFd>>,
+    /// The pid of a socket client (`None` for stdio, whose client is above this process).
+    peer: Option<Option<i32>>,
 }
 
 impl Drop for ClientSession {
@@ -2307,6 +2380,7 @@ impl ClientSession {
             agent_windows: Vec::new(),
             event_channel,
             client: None,
+            peer: None,
         }
     }
 
@@ -2349,6 +2423,7 @@ impl ClientSession {
             agent_windows: Vec::new(),
             event_channel: None,
             client: None,
+            peer: None,
         }
     }
 
@@ -2605,10 +2680,18 @@ impl ClientSession {
             },
             "tools/list" => {
                 let mut list = tools::tool_definitions().clone();
-                if self.daemon.can_launch()
+                if let Some(l) = list.as_array_mut() {
+                    if self.daemon.can_launch() {
+                        l.push(tools::launch_tool_definition());
+                    }
+                    if !self.daemon.devtools_ports().is_empty() {
+                        l.push(tab::tool_definition());
+                    }
+                }
+                if self.daemon.terminals.enabled().any()
                     && let Some(l) = list.as_array_mut()
                 {
-                    l.push(tools::launch_tool_definition());
+                    l.push(terminal::tool_definition());
                 }
                 json_rpc_ok(id, json!({ "tools": list }))
             }
@@ -3143,7 +3226,14 @@ impl ClientSession {
     ) -> InputAccess<'d> {
         let window = windows
             .filter(|_| is_background_call(name, args))
-            .and_then(|ws| self.background_window(args, ws));
+            .and_then(|ws| match name {
+                "desktop_window" | "desktop_tab" => window::named_window(ws, args).ok(),
+                "desktop_fill" => {
+                    let id = fill::named_window(ws, args).ok()?.id;
+                    ws.iter().find(|w| w.id == id)
+                }
+                _ => self.background_window(args, ws),
+            });
         match window {
             Some(w) => InputAccess::background(daemon, w).await,
             None => InputAccess::exclusive(daemon).await,
@@ -3221,7 +3311,7 @@ impl ClientSession {
         // entire batches hold it alone. Read-only tools never acquire it, and lanes take it for
         // each step.
         let has_lanes = name == "desktop_batch" && lanes::requested(args);
-        let mut input = if (is_mutating_tool(name) || name == "desktop_batch") && !has_lanes {
+        let mut input = if (is_mutating_call(name, args) || name == "desktop_batch") && !has_lanes {
             self.acquire_input(&daemon, name, args, windows).await
         } else {
             InputAccess::none(&daemon)
@@ -3230,7 +3320,7 @@ impl ClientSession {
         // Pre-flight mutating gates BEFORE publishing `Controlling` activity so blocked calls
         // (`--read-only`, panic `STOP`, session lock, pending screen request, `--allow-workspace`)
         // never flash the border orange.
-        if is_mutating_tool(name) {
+        if is_mutating_call(name, args) {
             self.daemon.require_writable(name).await?;
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
@@ -3259,12 +3349,12 @@ impl ClientSession {
             None
         };
 
-        if is_mutating_tool(name) && !allowed.is_empty() {
+        if is_mutating_call(name, args) && !allowed.is_empty() {
             self.daemon
                 .check_workspace_with(name, args, prefetched_windows.as_deref())
                 .await?;
             if is_background_call(name, args) {
-                self.preflight_background_workspace(args, prefetched_windows.as_deref())
+                self.preflight_background_workspace(name, args, prefetched_windows.as_deref())
                     .await?;
             }
         }
@@ -3481,11 +3571,27 @@ impl ClientSession {
     /// activity so blocked background calls never flash the border orange.
     async fn preflight_background_workspace(
         &self,
+        name: &str,
         args: &Value,
         prefetched: Option<&[WindowInfo]>,
     ) -> Result<()> {
         let allowed = self.daemon.allowed_workspaces();
         if allowed.is_empty() {
+            return Ok(());
+        }
+        if matches!(name, "desktop_fill" | "desktop_tab") {
+            let owned;
+            let windows = match prefetched {
+                Some(ws) => ws,
+                None => {
+                    owned = self.daemon.backend.list_windows().await?;
+                    &owned
+                }
+            };
+            let id = fill::named_window(windows, args)?.id;
+            if let Some(reason) = target_window_block_reason(&allowed, windows, Some(&id)) {
+                bail!("{reason}");
+            }
             return Ok(());
         }
         if let Some(el_id) = args.get("element_id").and_then(Value::as_str) {
@@ -3539,7 +3645,11 @@ impl ClientSession {
         self.recent_action_settled_ms = 0;
         self.recent_action_event_settled = false;
         let bg_call = is_background_call(name, args);
-        let observable = is_mutating_tool(name) || name == "desktop_wait_for";
+        // `desktop_window` replies with the new rectangle: nothing else to look at.
+        // Nor `desktop_tab`, which replies with what changed in the page.
+        let observable = (is_mutating_tool(name)
+            && !matches!(name, "desktop_window" | "desktop_tab"))
+            || name == "desktop_wait_for";
         let (obs_mode, settle_mode) = if observable {
             (parse_observe_mode(args)?, parse_settle_mode(args)?)
         } else {
@@ -3650,8 +3760,21 @@ impl ClientSession {
         input: &mut InputAccess<'_>,
         batch_activity: Option<&mut Option<activity::ActivityGuard>>,
     ) -> Result<Vec<Value>> {
-        if is_mutating_tool(name) {
+        // Whether it is input depends on its arguments: it applies the guards itself.
+        if name == "desktop_terminal" {
+            return self.tool_terminal(args, input, batch_activity).await;
+        }
+        if is_mutating_call(name, args) {
             self.daemon.require_writable(name).await?;
+            // Before anything uses an element's position: its window may have moved since.
+            if self.lane.is_none()
+                && args.get("pointer").and_then(Value::as_bool) != Some(false)
+                && ["element_id", "from_id", "to_id"]
+                    .iter()
+                    .any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+            {
+                self.follow_window(prefetched_windows.as_deref()).await?;
+            }
             if !self.in_screen_lease && !is_background_call(name, args) {
                 self.daemon.check_no_pending_screen_request()?;
                 self.check_handover_for_real_input(
@@ -3674,7 +3797,7 @@ impl ClientSession {
                     .check_workspace_with(name, args, prefetched_windows.as_deref())
                     .await?;
                 if is_background_call(name, args) {
-                    self.preflight_background_workspace(args, prefetched_windows.as_deref())
+                    self.preflight_background_workspace(name, args, prefetched_windows.as_deref())
                         .await?;
                 }
             }
@@ -3703,6 +3826,12 @@ impl ClientSession {
                     );
                 }
             }
+        }
+        // Its `target` is in the page, not in the accessibility tree.
+        if name == "desktop_tab" {
+            return self
+                .exec_resolved(name, args, prefetched_windows, input)
+                .await;
         }
         if let Some((resolved, notes)) = self.resolve_args_targets(name, args).await? {
             // Re-run handover confinement and `--confirm-before` on the resolved element IDs:
@@ -3736,7 +3865,7 @@ impl ClientSession {
         input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
         let started = tokio::time::Instant::now();
-        let journal_ctx = if is_mutating_tool(name) {
+        let journal_ctx = if is_mutating_call(name, args) {
             Some(self.journal_begin(name, args).await)
         } else {
             None
@@ -3965,13 +4094,23 @@ impl ClientSession {
         prefetched_windows: Option<Vec<WindowInfo>>,
         input: &mut InputAccess<'_>,
     ) -> Result<Vec<Value>> {
-        let background = is_background_call(name, args);
+        let background = is_background_call(name, args) && name != "desktop_window";
         // Apps whose window is in the background may open popups/dialogs as new windows on the
         // user's visible workspace; remember the windows so those can be moved back afterwards.
-        let bg_window = background
-            .then(|| self.window_key.clone())
-            .flatten()
-            .filter(|k| k != "all");
+        let bg_window = if name == "desktop_tab" {
+            // It never becomes the session's window: its elements are not the snapshot's.
+            let windows = match &prefetched_windows {
+                _ if !is_mutating_call(name, args) => None,
+                Some(ws) => Some(ws.clone()),
+                None => self.daemon.backend.list_windows().await.ok(),
+            };
+            windows.and_then(|ws| window::named_window(&ws, args).ok().map(|w| w.id.clone()))
+        } else {
+            background
+                .then(|| self.window_key.clone())
+                .flatten()
+                .filter(|k| k != "all")
+        };
         let mut windows_before = match (&bg_window, prefetched_windows.as_ref()) {
             (Some(_), Some(ws)) => Some(ws.clone()),
             (Some(_), None) => self.daemon.backend.list_windows().await.ok(),
@@ -3999,7 +4138,9 @@ impl ClientSession {
         let mut watch = None;
         #[cfg(test)]
         let mut fake_bg_rx: Option<tokio::sync::mpsc::Receiver<()>> = None;
-        if background && args.get("action_settle_ms").is_none() {
+        // `desktop_fill` reads its writes back and settles on its own submit.
+        let self_settled = matches!(name, "desktop_fill" | "desktop_tab");
+        if background && !self_settled && args.get("action_settle_ms").is_none() {
             #[cfg(test)]
             {
                 fake_bg_rx = self.daemon.pop_fake_bg_event_rx();
@@ -4051,7 +4192,9 @@ impl ClientSession {
                     None
                 }
             };
-            if let Some(out) = settled_out {
+            if self_settled {
+                self.recent_action_event_settled = true;
+            } else if let Some(out) = settled_out {
                 self.recent_action_settled_ms = out.waited.as_millis() as u64;
                 self.recent_action_event_settled = true;
                 if let Some(ref key) = profile_key {
@@ -4160,6 +4303,7 @@ impl ClientSession {
         match name {
             "desktop_launch" => self.tool_launch(args).await,
             "desktop_wait_for" => self.tool_wait_for(args).await,
+            "desktop_window" => self.tool_window(args).await,
             "desktop_list_windows" => self.tool_list_windows(prefetched_windows).await,
             "desktop_snapshot" => self.tool_snapshot(args, prefetched_windows).await,
             "desktop_zoom" => self.tool_zoom(args).await,
@@ -4214,6 +4358,8 @@ impl ClientSession {
                 let input = input.state()?;
                 self.tool_hotkey(args, input).await
             }
+            "desktop_fill" => self.tool_fill(args, input).await,
+            "desktop_tab" => self.tool_tab(args).await,
             "desktop_batch" => bail!("desktop_batch cannot be nested"),
             other => bail!("Unknown tool: `{other}`"),
         }
@@ -4373,7 +4519,9 @@ impl ClientSession {
         parse_observe_mode(args)?;
         parse_settle_mode(args)?;
         let mut run = self.run_steps(actions, args, Some(input)).await?;
-        self.observe_steps(&mut run, args).await?;
+        if !tab::only_tab(actions) {
+            self.observe_steps(&mut run, args).await?;
+        }
         let report = run.report;
         match (run.failure, run.failed) {
             (Some(msg), _) => bail!("{msg}\n{report}"),
@@ -4412,6 +4560,9 @@ impl ClientSession {
         let mut last_auto_watch: Option<a11y_events::SettleWatch> = None;
         self.recent_action_settled_ms = 0;
         self.recent_action_event_settled = false;
+        let long_from = tokio::time::Instant::now();
+        let stopped_before = self.daemon.activity.check_stop().is_err();
+        let mut steps: Vec<batch_report::Step> = Vec::new();
 
         for (i, action) in actions.iter().enumerate() {
             let tool = action.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -4427,18 +4578,30 @@ impl ClientSession {
                 break;
             }
             // Also before a step the stop does not refuse itself (a wait), and whatever
-            // `stop_on_error` says: a stopped lane does nothing more.
-            if self.lane.is_some() {
-                if let Err(e) = self.daemon.activity.check_stop() {
-                    failure = Some(format!(
-                        "lane stopped at action {} (`{tool}`): {e:#} ({i} earlier actions ran)",
-                        i + 1
-                    ));
-                    stopped = true;
-                    break;
-                }
-                self.back_to_lane_window();
+            // `stop_on_error` says: a stopped lane does nothing more, nor a batch stopped while
+            // running (one sent after the stop may still read).
+            if (self.lane.is_some() || !stopped_before)
+                && let Err(e) = self.daemon.activity.check_stop()
+            {
+                failure = Some(format!(
+                    "{what} stopped at action {} (`{tool}`): {e:#} ({i} earlier actions ran)",
+                    i + 1
+                ));
+                stopped = true;
+                break;
             }
+            if self.lane.is_some() {
+                self.back_to_lane_window();
+            } else if i >= SHORT_BATCH_STEPS && long_from.elapsed() >= LONG_BATCH_MAX {
+                failure = Some(format!(
+                    "batch stopped before action {} (`{tool}`): it ran for {} s, and other input must get its turn ({i} earlier actions ran). Send the rest in a new batch",
+                    i + 1,
+                    LONG_BATCH_MAX.as_secs()
+                ));
+                break;
+            }
+            let from = report.len();
+            let mut plain = false;
             // Everything that can fail is a step error: `Err(msg)` stops the batch (or is
             // recorded and skipped past when `stop_on_error` is false).
             let step: std::result::Result<(), String> = async {
@@ -4508,14 +4671,16 @@ impl ClientSession {
                             i + 1
                         )
                     })?;
-                executed += 1;
+                // A terminal step's reply is its screen: nothing to observe for it.
+                let terminal = tool == "desktop_terminal";
+                executed += usize::from(!terminal);
                 prev_was_wait = matches!(tool, "desktop_wait" | "desktop_wait_for");
                 last_was_bg = step_is_bg;
                 let line = content
                     .first()
                     .and_then(|c| c.get("text"))
                     .and_then(Value::as_str)
-                    .and_then(|t| t.lines().next())
+                    .and_then(|t| if terminal { Some(t) } else { t.lines().next() })
                     .unwrap_or("ok");
                 let _ = write!(report, "{}. {tool}: {line}", i + 1);
                 if let Some(note) = content
@@ -4525,6 +4690,18 @@ impl ClientSession {
                     .and_then(|t| t.lines().find(|l| l.starts_with("(settle:")))
                 {
                     let _ = write!(report, " {note}");
+                }
+                let text = content
+                    .first()
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                plain = expect.is_none() && batch_report::is_plain(tool, &content);
+                if actions.len() > SHORT_BATCH_STEPS && !terminal {
+                    // Grouped or not, a step that stays keeps its notes and warnings.
+                    for note in batch_report::notes(text, &content) {
+                        let _ = write!(report, " {note}");
+                    }
                 }
                 let Some(c) = expect else {
                     report.push('\n');
@@ -4563,6 +4740,15 @@ impl ClientSession {
                 failed += 1;
                 let _ = writeln!(report, "{}. {tool}: ERROR {msg}", i + 1);
             }
+            steps.push(batch_report::Step {
+                number: i + 1,
+                from,
+                to: report.len(),
+                plain,
+            });
+        }
+        if actions.len() > SHORT_BATCH_STEPS && failure.is_none() && failed == 0 {
+            report = batch_report::group(&report, &steps);
         }
         Ok(StepRun {
             report,
@@ -5225,7 +5411,7 @@ impl ClientSession {
                 | "desktop_review"
                 | "desktop_wait"
                 | "desktop_request_screen"
-        ) || (is_mutating_tool(name) && is_background_call(name, args))
+        ) || (is_mutating_call(name, args) && is_background_call(name, args))
         {
             return Activity::Background;
         }
@@ -6633,6 +6819,7 @@ impl ClientSession {
             self.ids.clone()
         };
         let ids_reset = next_ids.assign(&mut elements);
+        elements.set_read_at(window::app_rects(&windows, target_window.as_ref()));
         let view = elements.view(&opts)?;
 
         // Commit validated state now that both capture and view succeeded.
@@ -8475,8 +8662,17 @@ impl McpServer {
     }
 
     /// `--confirm-before`: clicks on buttons with these labels need the user's approval.
+    pub fn set_devtools_ports(&mut self, ports: Vec<u16>) {
+        self.daemon.set_devtools_ports(ports);
+    }
+
     pub fn set_confirm_before(&mut self, spec: &str) {
         self.daemon.set_confirm_before(spec);
+    }
+
+    /// `--terminals`: the programs `desktop_terminal` may use.
+    pub fn set_terminals(&mut self, terminals: terminal::Terminals) {
+        self.daemon.set_terminals(terminals);
     }
 
     /// Enable or disable learned per-app measurement profiles (`--no-profiles`).
@@ -9240,7 +9436,7 @@ mod tests {
             .handle_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .await
             .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
 
         let wins = srv
             .handle_request(json!({
@@ -10207,7 +10403,7 @@ mod tests {
         );
         assert!(!t.contains("3. desktop_wait"));
 
-        let many: Vec<Value> = (0..21)
+        let many: Vec<Value> = (0..101)
             .map(|_| json!({ "tool": "desktop_wait", "args": {} }))
             .collect();
         let r = call(&mut srv, "desktop_batch", json!({ "actions": many })).await;

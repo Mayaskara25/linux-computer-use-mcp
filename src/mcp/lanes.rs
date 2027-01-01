@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::input_access::{AppKey, InputAccess};
 use super::targets::{Condition, NameTarget};
 use super::{
-    ClientSession, EXPECT_DEFAULT_TIMEOUT_MS, MAX_BATCH_ACTIONS, element_ids_in, is_mutating_tool,
+    ClientSession, EXPECT_DEFAULT_TIMEOUT_MS, MAX_BATCH_ACTIONS, element_ids_in, is_mutating_call,
     journal, parse_observe_mode, parse_settle_mode, pick_window, target_window_block_reason,
 };
 use crate::a11y::element_map::{ElementMap, IdRegistry, role_abbrev};
@@ -25,7 +25,7 @@ use crate::types::WindowInfo;
 
 const MIN_LANES: usize = 2;
 const MAX_LANES: usize = 6;
-const MAX_LANE_STEPS: usize = 40;
+const MAX_LANE_STEPS: usize = 100;
 /// Token budget of a lane's observation when there is no earlier view to compare with.
 pub(super) const FIRST_VIEW_TOKENS: usize = 400;
 
@@ -164,14 +164,21 @@ impl ClientSession {
     ) -> Result<Value> {
         let tool = step.get("tool").and_then(Value::as_str).unwrap_or("");
         let acts = matches!(tool, "desktop_press" | "desktop_type" | "desktop_focus");
+        let fills = tool == "desktop_fill";
         if !acts
+            && !fills
             && !matches!(
                 tool,
-                "desktop_wait" | "desktop_wait_for" | "desktop_get_text"
+                "desktop_wait"
+                    | "desktop_wait_for"
+                    | "desktop_get_text"
+                    | "desktop_window"
+                    | "desktop_tab"
+                    | "desktop_terminal"
             )
         {
             bail!(
-                "`{tool}` is not available in lanes (background only: desktop_press, desktop_type, desktop_focus with an element, desktop_wait, desktop_wait_for, desktop_get_text)"
+                "`{tool}` is not available in lanes (background only: desktop_press, desktop_type, desktop_focus with an element, desktop_fill, desktop_window, desktop_tab, desktop_terminal, desktop_wait, desktop_wait_for, desktop_get_text)"
             );
         }
         let mut args = match step.get("args") {
@@ -182,6 +189,30 @@ impl ClientSession {
         if let Some(expect) = given(step, "expect") {
             Condition::parse(expect, EXPECT_DEFAULT_TIMEOUT_MS)
                 .map_err(|e| anyhow!("invalid `expect`: {e:#}"))?;
+        }
+        if tool == "desktop_tab" {
+            let named = given(&args, "window_id").and_then(Value::as_str);
+            if let Some(spec) = named
+                && pick_window(windows, Some(spec))
+                    .ok()
+                    .flatten()
+                    .is_none_or(|w| w.id != window.id)
+            {
+                bail!("window `{spec}` is not the lane's; give it its own lane");
+            }
+            args["window_id"] = json!(window.id);
+            super::tab::check_args(&args)?;
+        }
+        if matches!(tool, "desktop_window" | "desktop_terminal") {
+            if let Some(spec) = given(&args, "window_id") {
+                let named = spec
+                    .as_str()
+                    .and_then(|s| pick_window(windows, Some(s)).ok()?);
+                if named.is_none_or(|w| w.id != window.id) {
+                    bail!("a lane may only use its own window");
+                }
+            }
+            args["window_id"] = json!(window.id);
         }
         if acts {
             match given(&args, "pointer") {
@@ -229,6 +260,20 @@ impl ClientSession {
                 }
             }
         }
+        if fills {
+            // The step's window is the lane's.
+            let named = given(&args, "window_id").and_then(Value::as_str);
+            if let Some(spec) = named
+                && pick_window(windows, Some(spec))
+                    .ok()
+                    .flatten()
+                    .is_none_or(|w| w.id != window.id)
+            {
+                bail!("window `{spec}` is not the lane's; give it its own lane");
+            }
+            args["window_id"] = json!(window.id);
+            super::fill::check_args(&args)?;
+        }
         if tool == "desktop_type" && !args.get("text").is_some_and(Value::is_string) {
             bail!("Missing required string `text`");
         }
@@ -237,6 +282,7 @@ impl ClientSession {
         }
         let scoped = given(&args, "window").is_some();
         if let Some(t) = args.get_mut("target").and_then(Value::as_object_mut)
+            && tool != "desktop_tab"
             && !scoped
             && t.get("window")
                 .and_then(Value::as_str)
@@ -257,8 +303,10 @@ impl ClientSession {
         }
         let windows = self.daemon.backend.list_windows().await?;
         let plans = self.plan_lanes(args, &windows)?;
-        let is_action =
-            |a: &Value| is_mutating_tool(a.get("tool").and_then(Value::as_str).unwrap_or(""));
+        let is_action = |a: &Value| {
+            let tool = a.get("tool").and_then(Value::as_str).unwrap_or("");
+            is_mutating_call(tool, a.get("args").unwrap_or(&Value::Null))
+        };
         // Each step checks these again; a call that cannot do anything should say so at once.
         if plans.iter().any(|p| p.actions.iter().any(is_action)) {
             self.daemon.require_writable("desktop_batch").await?;
@@ -337,6 +385,7 @@ impl ClientSession {
         }
         s.window_class = Some(window.class.clone());
         s.client = self.client.clone();
+        s.peer = self.peer;
         s.lane = Some(Lane {
             window: window.id.clone(),
             ids,
@@ -383,7 +432,7 @@ impl ClientSession {
         activity: &mut Option<activity::ActivityGuard>,
     ) -> Result<Vec<Value>> {
         let daemon = Arc::clone(&self.daemon);
-        let mut input = if is_mutating_tool(tool) {
+        let mut input = if is_mutating_call(tool, args) {
             let windows = daemon.backend.list_windows().await?;
             let id = self.lane.as_ref().map(|l| l.window.as_str());
             let window = windows
@@ -420,6 +469,7 @@ impl ClientSession {
                 if !open {
                     run.report.push_str("(the lane's window is closed)\n");
                 } else if !run.stopped
+                    && !super::tab::only_tab(&plan.actions)
                     && let Err(e) = self.observe_steps(&mut run, args).await
                 {
                     let _ = writeln!(run.report, "observe failed: {e:#}");

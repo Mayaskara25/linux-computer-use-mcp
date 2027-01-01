@@ -11,6 +11,24 @@ All `linux-desktop-mcp` server processes (MCP stdio servers and `serve --socket`
 - **Lock-screen guard:** mutating input and focus tools are automatically refused while the session is locked (`systemd-logind` `LockedHint`, which GNOME and Plasma set, `hyprlock`, `swaylock`, `gtklock`, or `waylock`). Read-only tools stay available.
 - **Strict timeouts:** AT-SPI2 and clipboard calls have strict timeouts so stalled apps cannot hang the server.
 
+## Browser tabs (DevTools)
+
+This is the one place the server uses the network, and only the loopback address `127.0.0.1`: with `--devtools-port`,
+`desktop_tab` connects to that port. Without the option it opens no connection and the tool does not exist.
+
+A DevTools port has no password. **Any program running on your computer can use an open port** to read everything in that
+browser profile, including cookies and saved sessions, and to control it, whether or not this server runs. So open one
+only on a separate profile (`--user-data-dir`), sign in there only to what an agent may use, and close that browser when
+you're done.
+
+What turning it on lets an agent do: read the page shown in a window of that browser and click, type and press keys in
+it, without the window being in front, with whatever that profile is signed in to. It can't run JavaScript of its own,
+read cookies, storage or network traffic, download files or enter an address; following a link or submitting a form
+still navigates. Password fields are neither read nor written, the browser's own pages can only be read, and
+`--confirm-before`, `--allow-workspace`, `--read-only` and the panic stop apply as to other input. The server only
+talks to a port whose listening process is the window's own (or its parent or child), and never follows an address a
+page or the port gives it.
+
 ## Screen-in-Use Border (`wlr-layer-shell`)
 
 The first observe/control call auto-starts `linux-desktop-mcp overlay`, a click-through 5 px frame across every output (empty input region so it never eats clicks). It is single-instance (`flock`), handles output hot-plug and scaling, and exits 60 s after the last server stops.
@@ -74,6 +92,24 @@ run as you and can read and change your files.
 
 In apps without an accessibility tree, `--confirm-before` recognises a button by the text read from the picture. A misread or
 icon-only button isn't recognised, so don't rely on it there.
+
+## Terminals
+
+`--terminals` is off by default. Turning it on means **an agent can run commands as you, in your terminals, while they
+are not in front**: whatever your shell there can do, including root if a `sudo` is still valid, and on a remote
+machine if the terminal is logged into one. It can also read what those screens show. Turn it on only for agents you
+would give a shell, and use `--allow-workspace` to limit it to terminals on the workspaces you name.
+
+What stays in place: read-only mode (reading only), panic stop, lock-screen guard, the workspace guard on the window
+that shows the pane, the on-screen badge and status, and `desktop_review` (typed text shortened). Enter is held back
+when the line matches `--confirm-before`; keys that act inside full-screen programs are not checked, and neither is
+what a script or alias runs.
+
+It never types into the terminal that the server or its client runs in, so an agent cannot answer its own permission
+prompts there. This is found through process parents and the terminal device. It also never types into a terminal where a
+known agent program runs (Claude Code, Codex, Gemini and others, by process name). An agent under another name whose
+window is only a front end to a process started elsewhere is not recognised, and a program meaning harm with a
+shell already can get around it. It refuses at a password prompt (echo off on this machine; not one behind `ssh`).
 
 ## Panic Stop
 

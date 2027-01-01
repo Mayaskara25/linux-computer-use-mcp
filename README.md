@@ -21,9 +21,14 @@ https://github.com/user-attachments/assets/9b01da72-b3f6-431b-b3b1-7199ed2c98c8
 
 - **Tested & ready:** Hyprland (Wayland) — tested with Claude Code and Antigravity (Gemini) on GTK3/4, Firefox, Qt, Chromium, ONLYOFFICE, and Logisim.
 - **Verified on one native session (Plasma 6.8, one 1080p screen, 100–150% scaling):** KDE Plasma 6 (Wayland, KWin scripting + ScreenShot2 + KGlobalAccel).
+- **Ferron (Wayland)** uses `NIRI_SOCKET` for window listing, focus and workspace moves, and `grim` for screenshots. Keep `XDG_CURRENT_DESKTOP=ferron`, `WAYLAND_DISPLAY` and `NIRI_SOCKET` in the server environment. Workspace labels use stable `id:<number>` values across monitors. Absolute window resizing and positioning are unavailable.
 - **Implemented, needs native testing:** Sway / wlroots, and X11 / Xvfb.
 - **Verified on one native session (GNOME 51, one 1080p screen):** GNOME (Wayland), with a small Shell extension that `linux-desktop-mcp setup` installs ([details](docs/SETUP.md#gnome-wayland)). The extension also draws the border and the Allow/Deny card, and puts the status and a Stop button in the top bar; there is no canvas (`overlay_*`).
 - **Coming soon:** AUR package, once AUR sign-ups reopen.
+
+## Claude Code, Codex and Antigravity
+
+[Install the plugin](docs/PLUGINS.md) in each client and share one Linux executable. Use separate stdio processes by default or opt into one local daemon. The plugin includes the desktop skill. Terminal and browser debugging access are opt-in.
 
 ## Quick Start
 

@@ -167,6 +167,30 @@ pub(super) fn describe_ask(tool: &str, args: &Value, target: Option<&Target>) ->
         },
     };
     match tool {
+        // Password fields are refused before anything is written; their values never get here.
+        "desktop_fill" => {
+            let fields: Vec<String> = args
+                .get("fields")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|f| {
+                    let label = f.get("name").or_else(|| f.get("near"));
+                    let value = match f.get("value") {
+                        Some(Value::String(v)) => format!("{:?}", short(v, 30)),
+                        Some(v) => v.to_string(),
+                        None => String::new(),
+                    };
+                    let label = label.and_then(Value::as_str).unwrap_or("?");
+                    format!("{}={value}", short(label, 30))
+                })
+                .collect();
+            let mut out = format!("fill {}", short(&fields.join(", "), 200));
+            if let Some(button) = s("submit") {
+                let _ = write!(out, ", then submit with {:?}", short(button, 30));
+            }
+            out
+        }
         "desktop_press" | "desktop_double_click" | "desktop_long_press" => {
             let verb = match tool {
                 "desktop_double_click" => "double-click",
@@ -197,6 +221,41 @@ pub(super) fn describe_ask(tool: &str, args: &Value, target: Option<&Target>) ->
                 out.push_str(", then submit");
             }
             out
+        }
+        // The text is left out: a refused one may be a password.
+        "desktop_tab" => {
+            let on = args
+                .pointer("/target/name")
+                .or_else(|| args.pointer("/target/near"))
+                .and_then(Value::as_str)
+                .map(|n| format!(" {:?}", short(n, 40)))
+                .unwrap_or_default();
+            let what = if args.get("text").is_some_and(|v| !v.is_null()) {
+                format!("type into{on}")
+            } else if args.get("press").and_then(Value::as_bool) == Some(true) {
+                format!("press{on}")
+            } else if s("key").is_some() {
+                format!("key in the page{on}")
+            } else {
+                "read".to_string()
+            };
+            match s("key") {
+                Some(key) => format!("tab: {what}, {}", short(key, 10)),
+                None => format!("tab: {what}"),
+            }
+        }
+        "desktop_terminal" => super::terminal::describe_ask(args),
+        "desktop_window" => {
+            let given: Vec<String> = ["x", "y", "width", "height"]
+                .iter()
+                .filter_map(|k| Some(format!("{k}={}", args.get(*k)?.as_i64()?)))
+                .collect();
+            let window = s("window_id").unwrap_or("?");
+            format!(
+                "move/resize window {:?} to {}",
+                short(window, 40),
+                given.join(" ")
+            )
         }
         "desktop_hotkey" => {
             let keys: Vec<&str> = args

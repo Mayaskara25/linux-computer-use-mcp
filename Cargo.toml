@@ -1,6 +1,6 @@
 [package]
 name = "linux-desktop-mcp"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Native Computer-Use MCP server for Linux & Wayland using live AT-SPI2 accessibility trees and direct /dev/uinput virtual input"
 license = "MIT"
@@ -20,7 +20,7 @@ clap = { version = "4", features = ["derive"] }
 cosmic-text = "0.17"
 evdev = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-rustix = { version = "1", features = ["fs", "event", "net", "process"] }
+rustix = { version = "1", features = ["fs", "event", "net", "process", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smithay-client-toolkit = { version = "0.21", default-features = false }

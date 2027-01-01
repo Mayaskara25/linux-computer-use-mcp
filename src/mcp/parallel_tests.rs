@@ -15,6 +15,8 @@ struct Desk {
     windows: Arc<Mutex<Vec<WindowInfo>>>,
     /// `focus <id>` / `move <id> <workspace>`.
     log: Arc<Mutex<Vec<String>>>,
+    /// The workspaces on screen; unknown when `None`.
+    visible: Arc<Mutex<Option<Vec<String>>>>,
 }
 
 impl Desk {
@@ -57,8 +59,32 @@ impl CompositorBackend for Desk {
         self.change(id, |w| w.workspace = ws.to_string());
         Ok(true)
     }
+    async fn set_window_geometry(
+        &self,
+        id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("geometry {id} {position:?} {size:?}"));
+        self.change(id, |w| {
+            if let Some((x, y)) = position {
+                (w.rect.x, w.rect.y) = (x, y);
+            }
+            // Like an app with a minimum size.
+            if let Some((width, height)) = size {
+                (w.rect.width, w.rect.height) = (width.max(200), height.max(150));
+            }
+        });
+        Ok(None)
+    }
     async fn capture_screen(&self, _r: Option<Rect>) -> Result<RgbImage> {
         Ok(RgbImage::new(4, 4))
+    }
+    async fn visible_workspaces(&self) -> Result<Option<Vec<String>>> {
+        Ok(self.visible.lock().unwrap().clone())
     }
     async fn desktop_bounds(&self) -> Result<Rect> {
         Ok(Rect::new(0, 0, 1920, 1080))
@@ -552,8 +578,8 @@ async fn lanes_are_checked_before_anything_runs() {
         ),
         (lane("nope", json!([go(0)])), "No mapped window"),
         (lane("all", json!([go(0)])), "window_id"),
-        (lane("a", json!([])), "1-20"),
-        (lane("a", many(21)), "1-20"),
+        (lane("a", json!([])), "1-100"),
+        (lane("a", many(101)), "1-100"),
         (
             lane(
                 "a",
@@ -573,7 +599,7 @@ async fn lanes_are_checked_before_anything_runs() {
     for (args, why) in [
         (lanes(std::slice::from_ref(&ok_lane)), "2-6"),
         (lanes(&vec![ok_lane.clone(); 7]), "2-6"),
-        (lanes(&vec![lane("a", many(14)); 3]), "at most 40"),
+        (lanes(&vec![lane("a", many(34)); 3]), "at most 100"),
         (
             json!({ "lanes": [ok_lane, ok_lane], "actions": [go(0)] }),
             "not both",
@@ -844,4 +870,603 @@ async fn a_handover_started_meanwhile_blocks_the_fallback_and_keeps_its_focus() 
     assert!(w.daemon.fake_uinput_log().is_empty());
     assert!(ra.0 && !ra.1.contains("took focus"), "{ra:?}");
     assert_eq!(w.desk.log(), ["focus c"]);
+}
+
+fn moved_elements(dx: i32) -> ElementMap {
+    let mut els = elements().elements().to_vec();
+    els.iter_mut().for_each(|e| e.rect.x += dx);
+    ElementMap::from_elements(els)
+}
+
+/// A session that snapshotted window `a`, with the window's place remembered.
+fn snapshotted(w: &World) -> ClientSession {
+    let mut s = w.session("a");
+    s.elements
+        .set_read_at(vec![("a".into(), Rect::new(0, 0, 800, 600))]);
+    s
+}
+
+fn place(id: &str, x: i32) -> Value {
+    json!({ "window_id": id, "x": x })
+}
+
+#[tokio::test(start_paused = true)]
+async fn moves_a_window_without_focus_or_input_and_reports_its_real_rect() {
+    let w = world("window-move");
+    let mut s = w.session("a");
+    let (ok, text) = call(&mut s, "desktop_window", place("a", 300)).await;
+    assert!(ok, "{text}");
+    assert_eq!(
+        text,
+        "Window `app-a` (a) is now at x=300 y=0 width=800 height=600"
+    );
+    assert_eq!(w.desk.log(), ["geometry a Some((300, 0)) None"]);
+    assert!(w.daemon.fake_uinput_log().is_empty());
+    let (ok, text) = call(
+        &mut s,
+        "desktop_window",
+        json!({ "window_id": "a", "width": 100, "height": 100 }),
+    )
+    .await;
+    assert!(
+        ok && text.contains("width=200 height=150; NOT what was asked"),
+        "{text}"
+    );
+    let (ok, text) = call(&mut s, "desktop_review", json!({})).await;
+    assert!(
+        ok && text.contains("move/resize window \"a\" to x=300"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn moving_a_window_keeps_every_guard() {
+    let w = world("window-guards");
+    let mut s = w.session("a");
+    w.desk.change("b", |x| x.class = "linux-desktop-mcp".into());
+    for (args, why) in [
+        (json!({ "window_id": "a" }), "at least one"),
+        (json!({ "x": 1 }), "Missing required string `window_id`"),
+        (json!({ "window_id": "app-a", "x": 1 }), "matches 2 windows"),
+        (place("zz", 1), "No mapped window"),
+        (place("linux-desktop-mcp", 1), "own window"),
+        (place("a", 1900), "less than 50 px"),
+    ] {
+        let (ok, text) = call(&mut s, "desktop_window", args).await;
+        assert!(!ok && text.contains(why), "{why}: {text}");
+    }
+    w.daemon.set_allowed_workspaces(vec!["1".into()]);
+    let (ok, text) = call(&mut s, "desktop_window", place("a", 1)).await;
+    assert!(!ok && text.contains("allowed: 1"), "{text}");
+    w.daemon.set_allowed_workspaces(Vec::new());
+    w.daemon.set_lock_guard(SessionLockGuard::with_probe(
+        Arc::new(StaticLockProbe(LockState::Locked)),
+        Duration::ZERO,
+    ));
+    let (ok, text) = call(&mut s, "desktop_window", place("a", 1)).await;
+    assert!(!ok && text.contains("session is locked"), "{text}");
+    w.stop();
+    let (ok, text) = call(&mut s, "desktop_window", place("a", 1)).await;
+    assert!(!ok && text.contains("panic stop"), "{text}");
+    let daemon = SharedDaemon::with_state_dir(Box::new(w.desk.clone()), true, w.dir.join("ro"));
+    let mut ro = ClientSession::new(daemon, "ro");
+    let (ok, text) = call(&mut ro, "desktop_window", place("a", 1)).await;
+    assert!(!ok && text.starts_with("Read-only mode"), "{text}");
+    assert!(w.desk.log().is_empty(), "{:?}", w.desk.log());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_allows_only_its_own_window_to_be_moved() {
+    let w = world("window-handover");
+    let (mut c, mut other) = (w.session("c"), w.session("b"));
+    let (ok, text) = call(
+        &mut c,
+        "desktop_request_screen",
+        json!({ "mode": "handover", "window_id": "c", "reason": "edit", "estimate_s": 60 }),
+    )
+    .await;
+    assert!(ok, "{text}");
+    let request: Value = serde_json::from_str(&text).unwrap();
+    w.daemon
+        .screen_requests
+        .decide_action(
+            &w.daemon,
+            request["request_id"].as_str().unwrap(),
+            "handover",
+        )
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let (ok, text) = call(&mut other, "desktop_window", place("b", 1)).await;
+    assert!(
+        !ok && text.contains(screen_request::HANDOVER_OTHER_SESSION_BLOCK),
+        "{text}"
+    );
+    let (ok, text) = call(&mut c, "desktop_window", place("b", 1)).await;
+    assert!(!ok && text.contains("only `app-c`"), "{text}");
+    let (ok, text) = call(&mut c, "desktop_window", place("c", 1)).await;
+    assert!(ok, "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_click_by_id_follows_a_moved_window() {
+    // Moved by this call, and moved by someone else.
+    for by_tool in [true, false] {
+        let w = world(if by_tool { "stale-own" } else { "stale-user" });
+        w.daemon.set_fake_walks(vec![moved_elements(500)]);
+        let mut s = snapshotted(&w);
+        w.desk.focus("a");
+        if by_tool {
+            let (ok, text) = call(&mut s, "desktop_window", place("a", 500)).await;
+            assert!(ok, "{text}");
+        } else {
+            w.desk.change("a", |x| x.rect.x = 500);
+        }
+        let (ok, text) = call(
+            &mut s,
+            "desktop_double_click",
+            json!({ "element_id": "e1", "observe": "none" }),
+        )
+        .await;
+        assert!(ok, "{text}");
+        assert_eq!(w.daemon.fake_uinput_log(), ["double_click:Left:550,22"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lane_moves_only_its_own_window() {
+    let w = world("window-lanes");
+    let mut s = w.session("a");
+    let move_to = |id: &str| json!([{ "tool": "desktop_window", "args": place(id, 40) }]);
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        lanes(&[lane("a", move_to("b")), lane("b", move_to("b"))]),
+    )
+    .await;
+    assert!(!ok && text.contains("its own window"), "{text}");
+    assert!(w.desk.log().is_empty());
+    let own = json!([{ "tool": "desktop_window", "args": { "x": 40 } }]);
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        lanes(&[lane("a", own.clone()), lane("b", own)]),
+    )
+    .await;
+    assert!(ok, "{text}");
+    assert_eq!(w.desk.log().len(), 2);
+    assert!(
+        w.desk
+            .log()
+            .contains(&"geometry b Some((40, 0)) None".to_string())
+    );
+}
+
+fn waits(n: usize, ms: u64) -> Vec<Value> {
+    vec![json!({ "tool": "desktop_wait", "args": { "ms": ms } }); n]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_batch_reports_briefly_and_still_says_what_failed() {
+    let w = world("long-batch");
+    let mut s = w.session("a");
+    let mut actions = waits(100, 1);
+    actions[34] = json!({ "tool": "desktop_get_text", "args": { "element_id": "e4" } });
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        json!({ "actions": actions, "observe": "none" }),
+    )
+    .await;
+    assert!(ok, "{text}");
+    assert_eq!(
+        text,
+        "1-34 ok\n35. desktop_get_text: name: Secret (password field: contents are not read)\n36-97 ok\n98. desktop_wait: Waited 1ms\n99. desktop_wait: Waited 1ms\n100. desktop_wait: Waited 1ms\n"
+    );
+    let mut actions = waits(40, 1);
+    actions[29] = json!({ "tool": "desktop_nope" });
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        json!({ "actions": actions, "observe": "none" }),
+    )
+    .await;
+    assert!(
+        !ok && text.starts_with("batch stopped at action 30 (`desktop_nope`)")
+            && text.contains("29 earlier actions ran")
+            && text.contains("29. desktop_wait"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_batch_ends_in_time_and_on_stop() {
+    let w = world("long-time");
+    let mut s = w.session("a");
+    let args = json!({ "actions": waits(100, 2000), "observe": "none" });
+    let t = Instant::now();
+    let (ok, text) = call(&mut s, "desktop_batch", args.clone()).await;
+    assert!(
+        !ok && text.starts_with("batch stopped before action 26"),
+        "{text}"
+    );
+    assert_eq!(t.elapsed().as_secs(), 50);
+    // 20 steps may take as long as they ever did.
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        json!({ "actions": waits(20, 3000), "observe": "none" }),
+    )
+    .await;
+    assert!(ok, "{text}");
+
+    let t = Instant::now();
+    let ((ok, text), ()) = tokio::join!(
+        call(&mut s, "desktop_batch", args),
+        after(5000, async { w.stop() })
+    );
+    assert!(
+        !ok && text
+            .starts_with("batch stopped at action 4 (`desktop_wait`): Input blocked: panic stop"),
+        "{text}"
+    );
+    assert_eq!(t.elapsed().as_secs(), 6);
+}
+
+// --- desktop_fill ---
+
+fn form() -> ElementMap {
+    let mut off = el("e8", "entry", "Frozen", "/frozen");
+    off.enabled = false;
+    let row = |mut e: UiElement, x| {
+        e.rect = Rect::new(x, 200, 80, 24);
+        e
+    };
+    ElementMap::from_elements(vec![
+        el("e1", "entry", "Full name", "/name"),
+        el("e2", "entry", "Name", "/short"),
+        el("e3", "combo box", "Plan", "/plan"),
+        el("e4", "check box", "Agree", "/agree"),
+        el("e5", "password text", "Secret", "/pw"),
+        el("e6", "check box", "Publish now", "/publish"),
+        el("e7", "check box", "Bare", "/bare"),
+        off,
+        el("e9", "push button", "Create", "/create"),
+        row(el("e10", "label", "Email:", "/label"), 10),
+        row(el("e11", "entry", "", "/mail"), 100),
+        el("e12", "entry", "City one", "/city1"),
+        el("e13", "entry", "City two", "/city2"),
+        el("e14", "radio button", "Red", "/red"),
+    ])
+}
+
+fn form_world(tag: &str) -> World {
+    let w = world(tag);
+    w.daemon.set_fake_walks(vec![form()]);
+    let mut fake = FakeAtspi::default();
+    let text = |editable| FakeAtspiNode {
+        editable,
+        text: "old".into(),
+        ..Default::default()
+    };
+    let check = |toggles| FakeAtspiNode {
+        actions: vec!["click".into()],
+        action_succeeds: true,
+        checked: Some(false),
+        toggles,
+        ..Default::default()
+    };
+    for path in [
+        "/name", "/short", "/pw", "/mail", "/city1", "/city2", "/frozen",
+    ] {
+        fake.nodes.insert(path.into(), text(true));
+    }
+    for path in ["/agree", "/publish", "/red"] {
+        fake.nodes.insert(path.into(), check(true));
+    }
+    let bare = FakeAtspiNode {
+        checked: Some(false),
+        ..Default::default()
+    };
+    fake.nodes.insert("/bare".into(), bare);
+    let plan = FakeAtspiNode {
+        options: vec!["Basic".into(), "Team".into()],
+        ..Default::default()
+    };
+    fake.nodes.insert("/plan".into(), plan);
+    let create = FakeAtspiNode {
+        actions: vec!["click".into()],
+        action_succeeds: true,
+        ..Default::default()
+    };
+    fake.nodes.insert("/create".into(), create);
+    w.daemon.set_fake_atspi(fake);
+    w
+}
+
+fn fill(fields: Value) -> Value {
+    json!({ "window_id": "a", "fields": fields, "observe": "none" })
+}
+
+fn good() -> Value {
+    json!([
+        { "name": "full name", "value": "Ada" },
+        { "name": "Name", "value": "A" },
+        { "name": "Plan", "value": "team" },
+        { "name": "Agree", "value": true },
+        { "near": "Email", "value": "ada@example.org" },
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_writes_every_field_and_reads_it_back() {
+    let w = form_world("fill-ok");
+    let mut s = w.session("a");
+    let mut args = fill(good());
+    args["submit"] = json!("Create");
+    let (ok, text) = call(&mut s, "desktop_fill", args).await;
+    assert!(ok, "{text}");
+    assert!(
+        text.starts_with(
+            "Filled 5 field(s), each read back from the app; submitted: Activated `Create`"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\n5 near \"Email\": ok"), "{text}");
+    assert_eq!(
+        w.daemon.fake_atspi_log(),
+        [
+            "set_text:/name:Ada",
+            "set_text:/short:A",
+            "pick:/plan:Team",
+            "action:/agree:0:click",
+            "set_text:/mail:ada@example.org",
+            "action:/create:0:click",
+        ]
+    );
+    // A box that is already right is left alone.
+    let (ok, text) = call(
+        &mut s,
+        "desktop_fill",
+        fill(json!([{ "name": "Agree", "value": true }])),
+    )
+    .await;
+    assert!(ok && text.contains("ok (already)"), "{text}");
+    assert_eq!(w.daemon.fake_atspi_log().len(), 6);
+    let (_, review) = call(&mut s, "desktop_review", json!({})).await;
+    assert!(review.contains("then submit with \"Create\""), "{review}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_writes_nothing_when_any_field_is_a_problem() {
+    let w = form_world("fill-problems");
+    let mut s = w.session("a");
+    let mut args = fill(json!([
+        { "name": "Full name", "value": "Ada" },
+        { "name": "Secret", "value": "hunter2" },
+        { "name": "Frozen", "value": "x" },
+        { "name": "City", "value": "x" },
+        { "name": "Phone", "value": "x" },
+        { "name": "Bare", "value": true },
+        { "name": "Email", "value": "x" },
+        { "name": "Agree", "value": "yes" },
+        { "name": "Full name", "value": "Bo" },
+    ]));
+    args["submit"] = json!("Send");
+    let (ok, text) = call(&mut s, "desktop_fill", args).await;
+    assert!(
+        !ok && text.starts_with("Nothing was written: 9 problem(s)"),
+        "{text}"
+    );
+    for why in [
+        "is a password field",
+        "is disabled",
+        "ambiguous, 2 match",
+        "field 5 \"Phone\": not found",
+        "GTK4",
+        "pass it as `near`",
+        "does not take a text value",
+        "is the same element as field 1",
+        "submit \"Send\": not found",
+    ] {
+        assert!(text.contains(why), "{why}: {text}");
+    }
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(w.daemon.fake_atspi_log().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_reports_what_a_field_holds_and_does_not_submit() {
+    let w = form_world("fill-ignored");
+    if let Some(n) = w.daemon.fake_atspi.lock().unwrap().as_mut() {
+        n.nodes.get_mut("/short").unwrap().ignores_writes = true;
+    }
+    let mut s = w.session("a");
+    let mut args = fill(good());
+    args["submit"] = json!("Create");
+    let t = Instant::now();
+    let (ok, text) = call(&mut s, "desktop_fill", args).await;
+    assert!(!ok, "{text}");
+    assert!(
+        text.starts_with(
+            "1 of 5 fields not confirmed. \"Create\" was not pressed. Right: 1, 3, 4, 5"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 \"Name\": holds \"old\", not \"A\""),
+        "{text}"
+    );
+    assert!(t.elapsed() >= Duration::from_secs(3));
+    assert!(
+        !w.daemon
+            .fake_atspi_log()
+            .iter()
+            .any(|l| l.contains("/create"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_keeps_every_guard() {
+    let w = form_world("fill-guards");
+    let mut s = w.session("a");
+    let one = fill(json!([{ "name": "Full name", "value": "Ada" }]));
+
+    w.daemon.set_allowed_workspaces(vec!["1".into()]);
+    let (ok, text) = call(&mut s, "desktop_fill", one.clone()).await;
+    assert!(
+        !ok && text.starts_with("Input blocked: target window"),
+        "{text}"
+    );
+    w.daemon.set_allowed_workspaces(Vec::new());
+
+    w.daemon.set_confirm_before("publish,create");
+    let gated = fill(json!([
+        { "name": "Full name", "value": "Ada" },
+        { "name": "Publish now", "value": true },
+    ]));
+    let (ok, text) = call(&mut s, "desktop_fill", gated).await;
+    assert!(!ok && text.contains("needs the user's approval"), "{text}");
+    assert!(w.daemon.fake_atspi_log().is_empty());
+    let mut args = one.clone();
+    args["submit"] = json!("Create");
+    let (ok, text) = call(&mut s, "desktop_fill", args).await;
+    assert!(
+        !ok && text.starts_with("All 1 fields are confirmed") && text.contains("approval"),
+        "{text}"
+    );
+    assert_eq!(w.daemon.fake_atspi_log(), ["set_text:/name:Ada"]);
+    w.daemon.set_confirm_before("");
+
+    w.daemon.set_lock_guard(SessionLockGuard::with_probe(
+        Arc::new(StaticLockProbe(LockState::Locked)),
+        Duration::ZERO,
+    ));
+    let (ok, text) = call(&mut s, "desktop_fill", one.clone()).await;
+    assert!(!ok && text.contains("locked"), "{text}");
+    w.daemon.set_lock_guard(SessionLockGuard::with_probe(
+        Arc::new(StaticLockProbe(LockState::Unlocked)),
+        Duration::ZERO,
+    ));
+
+    w.stop();
+    let (ok, text) = call(&mut s, "desktop_fill", one.clone()).await;
+    assert!(
+        !ok && text.starts_with("Input blocked: panic stop"),
+        "{text}"
+    );
+    assert_eq!(w.daemon.fake_atspi_log().len(), 1);
+
+    let daemon = SharedDaemon::with_state_dir(Box::new(w.desk.clone()), true, w.dir.join("ro"));
+    let mut ro = ClientSession::new(daemon, "ro");
+    let (ok, text) = call(&mut ro, "desktop_fill", one).await;
+    assert!(!ok && text.starts_with("Read-only mode"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_stops_at_a_panic_stop_between_fields() {
+    let w = form_world("fill-stop");
+    let mut s = w.session("a");
+    let args = fill(json!([
+        { "name": "Red", "value": true },
+        { "name": "Full name", "value": "Ada" },
+    ]));
+    // The radio button never shows the press: the stop arrives while it is waited for.
+    if let Some(f) = w.daemon.fake_atspi.lock().unwrap().as_mut() {
+        f.nodes.get_mut("/red").unwrap().toggles = false;
+    }
+    let ((ok, text), ()) = tokio::join!(
+        call(&mut s, "desktop_fill", args),
+        after(100, async { w.stop() })
+    );
+    assert!(!ok && text.contains("panic stop"), "{text}");
+    assert_eq!(w.daemon.fake_atspi_log(), ["action:/red:0:click"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fill_is_background_input_in_batches_and_lanes() {
+    let w = form_world("fill-batch");
+    let mut s = w.session("u");
+    let step = json!({ "tool": "desktop_fill", "args": fill(json!([{ "name": "Full name", "value": "Ada" }])) });
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        json!({ "actions": [step], "observe": "none" }),
+    )
+    .await;
+    assert!(
+        ok && text.starts_with("1. desktop_fill: Filled 1 field(s)"),
+        "{text}"
+    );
+    assert!(is_background_call(
+        "desktop_fill",
+        &json!({ "pointer": true })
+    ));
+    assert!(is_mutating_tool("desktop_fill"));
+
+    let lane_fill = |v: &str| json!([{ "tool": "desktop_fill", "args": { "fields": [{ "name": "Full name", "value": v }] } }]);
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        lanes(&[lane("a", lane_fill("x")), lane("b", lane_fill("y"))]),
+    )
+    .await;
+    assert!(ok, "{text}");
+    assert_eq!(text.matches("Filled 1 field(s)").count(), 2, "{text}");
+
+    let other = json!([{ "tool": "desktop_fill", "args": { "window_id": "c", "fields": [{ "name": "Full name", "value": "z" }] } }]);
+    let (ok, text) = call(
+        &mut s,
+        "desktop_batch",
+        lanes(&[lane("a", other), lane("b", lane_fill("y"))]),
+    )
+    .await;
+    assert!(!ok && text.contains("is not the lane's"), "{text}");
+    assert_eq!(w.daemon.fake_atspi_log().len(), 3);
+    assert!(w.desk.log().is_empty(), "no focus or window moves");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hidden_firefox_confirms_only_text_that_was_seen_to_change() {
+    let w = form_world("fill-gecko");
+    w.desk.change("a", |win| win.class = "firefox".into());
+    *w.desk.visible.lock().unwrap() = Some(vec!["1".into()]);
+    let mut s = w.session("a");
+    let fields = json!([
+        { "name": "Full name", "value": "Ada" },
+        { "name": "Agree", "value": true },
+    ]);
+    let (ok, text) = call(&mut s, "desktop_fill", fill(fields.clone())).await;
+    assert!(
+        !ok && text.starts_with("1 of 2 fields not confirmed. Right: 1;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 \"Agree\": reads as wanted, but can't be confirmed"),
+        "{text}"
+    );
+    assert!(text.contains("window is hidden"), "{text}");
+    // The second time the text reads as wanted before the write: that proves nothing either.
+    let (ok, text) = call(&mut s, "desktop_fill", fill(fields.clone())).await;
+    assert!(!ok && text.starts_with("2 of 2 fields"), "{text}");
+    // On screen, what is read is believed.
+    *w.desk.visible.lock().unwrap() = Some(vec!["9".into()]);
+    let (ok, text) = call(&mut s, "desktop_fill", fill(fields)).await;
+    assert!(ok, "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_arguments_of_another_tool_do_not_mislead_the_guards() {
+    let w = world("stray-fields");
+    let s = w.session("a");
+    let mut args = press("e1", 0);
+    args["fields"] = json!([]);
+    args["window_id"] = json!("u");
+    let windows = w.desk.windows.lock().unwrap().clone();
+    let of = s.background_window(&args, &windows).map(|x| x.id.clone());
+    assert_eq!(of.as_deref(), Some("a"));
+    w.daemon.set_allowed_workspaces(vec!["1".into()]);
+    let blocked = s
+        .preflight_background_workspace("desktop_press", &args, Some(&windows))
+        .await;
+    assert!(blocked.is_err());
 }

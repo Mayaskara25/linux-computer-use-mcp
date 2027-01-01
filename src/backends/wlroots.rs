@@ -229,6 +229,56 @@ fn parse_sway_con_id(window_id: &str) -> Result<u64> {
         .context("Invalid Sway window_id (expected numeric con_id)")
 }
 
+fn find_sway_node(node: &Value, id: u64) -> Option<&Value> {
+    if node.get("id").and_then(Value::as_u64) == Some(id) {
+        return Some(node);
+    }
+    ["nodes", "floating_nodes"]
+        .iter()
+        .filter_map(|key| node.get(*key).and_then(Value::as_array))
+        .flatten()
+        .find_map(|child| find_sway_node(child, id))
+}
+
+/// Only a floating window can be placed; a tiled one stays where the layout puts it.
+/// Returns the titlebar's height: the tree's `rect` leaves it out, the commands include it.
+fn check_sway_floating(root: &Value, id: u64) -> Result<i32> {
+    let node = find_sway_node(root, id).with_context(|| format!("Window {id} not found"))?;
+    if node
+        .get("fullscreen_mode")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        > 0
+    {
+        bail!("Window {id} is fullscreen: it was not changed");
+    }
+    if node.get("type").and_then(Value::as_str) != Some("floating_con") {
+        bail!(
+            "Window {id} is tiled: Sway's layout decides where it is, so it was not changed (only floating windows can be moved or resized)"
+        );
+    }
+    let titlebar = node.pointer("/deco_rect/height").and_then(Value::as_i64);
+    Ok(titlebar.and_then(|h| i32::try_from(h).ok()).unwrap_or(0))
+}
+
+/// Resize first: Sway keeps the centre of a floating window when its size changes.
+fn sway_geometry_commands(
+    id: u64,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+    titlebar: i32,
+) -> Vec<String> {
+    let size = size.map(|(w, h)| {
+        let h = h.saturating_add_signed(titlebar);
+        format!("[con_id={id}] resize set width {w} px height {h} px")
+    });
+    let pos = position.map(|(x, y)| {
+        let y = y.saturating_sub(titlebar);
+        format!("[con_id={id}] move absolute position {x} {y}")
+    });
+    size.into_iter().chain(pos).collect()
+}
+
 fn collect_sway_windows(node: &Value, workspace: &str, out: &mut Vec<WindowInfo>) {
     let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
     let current_ws = if node_type == "workspace" {
@@ -378,6 +428,22 @@ impl CompositorBackend for SwayBackend {
         let mut windows = Vec::new();
         collect_sway_windows(&root, "", &mut windows);
         Ok(windows)
+    }
+
+    async fn set_window_geometry(
+        &self,
+        window_id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        let id = parse_sway_con_id(window_id)?;
+        let bytes = self.query_ipc_json(IPC_GET_TREE, "get_tree").await?;
+        let root: Value = serde_json::from_slice(&bytes).context("Failed to parse sway tree")?;
+        let titlebar = check_sway_floating(&root, id)?;
+        for command in sway_geometry_commands(id, position, size, titlebar) {
+            self.run_command(&command).await?;
+        }
+        Ok(None)
     }
 
     async fn focus_window(&self, window_id: &str) -> Result<()> {
@@ -662,6 +728,25 @@ async fn run_sway_event_loop(
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn places_only_floating_sway_windows() {
+        let tree: Value = serde_json::json!({"id": 1, "type": "root", "nodes": [{"id": 2, "type": "workspace",
+            "nodes": [{"id": 3, "type": "con"}],
+            "floating_nodes": [{"id": 4, "type": "floating_con", "deco_rect": {"height": 20}}, {"id": 5, "type": "floating_con", "fullscreen_mode": 1}]}]});
+        let err = |id| check_sway_floating(&tree, id).unwrap_err().to_string();
+        assert!(err(3).contains("tiled"));
+        assert!(err(5).contains("fullscreen"));
+        assert!(err(9).contains("not found"));
+        assert_eq!(check_sway_floating(&tree, 4).unwrap(), 20);
+        assert_eq!(
+            sway_geometry_commands(4, Some((10, -2)), Some((300, 200)), 20),
+            [
+                "[con_id=4] resize set width 300 px height 220 px",
+                "[con_id=4] move absolute position 10 -22"
+            ]
+        );
+    }
 
     #[test]
     fn parses_sway_tree_including_xwayland_leaf_without_pid() {

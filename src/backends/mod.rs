@@ -1,3 +1,4 @@
+pub mod ferron;
 pub mod gnome;
 pub mod hyprland;
 pub mod kde;
@@ -88,6 +89,19 @@ pub trait CompositorBackend: Send + Sync {
     async fn move_window_to_workspace(&self, _window_id: &str, _workspace: &str) -> Result<bool> {
         Ok(false)
     }
+    /// Move and/or resize a window without focusing it, in the coordinates of `list_windows`.
+    /// Fullscreen windows are refused. Returns why the geometry may not be taken as asked, if known.
+    async fn set_window_geometry(
+        &self,
+        _window_id: &str,
+        _position: Option<(i32, i32)>,
+        _size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        bail!(
+            "Moving and resizing windows is not supported on this desktop ({})",
+            self.name()
+        )
+    }
     /// Current logical cursor coordinates `(x, y)`, or `None` if the backend cannot query it.
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
         Ok(None)
@@ -123,6 +137,7 @@ pub trait CompositorBackend: Send + Sync {
 pub enum CompositorKind {
     Hyprland,
     Sway,
+    Ferron,
     Gnome,
     Kde,
     WaylandOther(String),
@@ -134,6 +149,7 @@ impl fmt::Display for CompositorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hyprland => write!(f, "Hyprland (Wayland)"),
+            Self::Ferron => write!(f, "Ferron (Wayland)"),
             Self::Sway => write!(f, "Sway (Wayland)"),
             Self::Gnome => write!(f, "GNOME / Mutter"),
             Self::Kde => write!(f, "KDE / KWin"),
@@ -164,6 +180,9 @@ fn detect_compositor_from(
         return CompositorKind::Sway;
     }
     if has_wayland {
+        if xdg_lower.split(':').any(|part| part == "ferron") {
+            return CompositorKind::Ferron;
+        }
         if xdg_lower.contains("gnome") {
             return CompositorKind::Gnome;
         }
@@ -220,6 +239,7 @@ pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
     }
     match detect_compositor() {
         CompositorKind::Hyprland => Ok(Box::new(hyprland::HyprlandBackend::from_env()?)),
+        CompositorKind::Ferron => Ok(Box::new(ferron::FerronBackend::from_env()?)),
         CompositorKind::Sway => Ok(Box::new(wlroots::SwayBackend::new())),
         CompositorKind::Gnome => Ok(Box::new(gnome::GnomeBackend::probed())),
         CompositorKind::Kde => Ok(select_kde_backend_from_probe(
@@ -227,7 +247,7 @@ pub fn detect_backend() -> Result<Box<dyn CompositorBackend>> {
         )),
         CompositorKind::X11 => Ok(Box::new(x11::X11Backend::new())),
         other => bail!(
-            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, KDE/KWin, GNOME, X11). \
+            "Compositor `{other}` has no built-in adapter yet (supported: Hyprland, Sway, Ferron, KDE/KWin, GNOME, X11). \
              See CONTRIBUTING.md to add an adapter in ~60 lines."
         ),
     }
@@ -239,6 +259,10 @@ mod tests {
 
     #[test]
     fn detects_gnome_and_kde_on_x11_and_xvfb_as_x11() {
+        assert_eq!(
+            detect_compositor_from("Ferron:GNOME", false, false, true, true),
+            CompositorKind::Ferron
+        );
         // GNOME X11 / Xvfb: XDG_CURRENT_DESKTOP=GNOME, WAYLAND_DISPLAY unset/empty, DISPLAY set
         assert_eq!(
             detect_compositor_from("ubuntu:GNOME", false, false, false, true),

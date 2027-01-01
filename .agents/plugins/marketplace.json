@@ -1,0 +1,17 @@
+{
+  "name": "linux-desktop-tools",
+  "plugins": [
+    {
+      "name": "linux-desktop",
+      "source": {
+        "source": "local",
+        "path": "./plugins/linux-desktop"
+      },
+      "category": "Productivity",
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      }
+    }
+  ]
+}

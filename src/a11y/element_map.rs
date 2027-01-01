@@ -723,6 +723,9 @@ pub struct ElementMap {
     /// Names of modal dialogs found during the walk (`UiElement::modal` indexes into this).
     #[serde(skip)]
     modals: Vec<String>,
+    /// Where the app's windows were when the positions were read.
+    #[serde(skip)]
+    read_at: Vec<(String, Rect)>,
 }
 
 impl ElementMap {
@@ -735,6 +738,7 @@ impl ElementMap {
             elements,
             index,
             modals: Vec::new(),
+            read_at: Vec::new(),
         }
     }
 
@@ -747,6 +751,14 @@ impl ElementMap {
     pub fn with_modals(mut self, modals: Vec<String>) -> Self {
         self.modals = modals;
         self
+    }
+
+    pub fn set_read_at(&mut self, windows: Vec<(String, Rect)>) {
+        self.read_at = windows;
+    }
+
+    pub fn read_at(&self) -> &[(String, Rect)] {
+        &self.read_at
     }
 
     pub fn modals(&self) -> &[String] {
@@ -794,15 +806,25 @@ impl ElementMap {
     /// has no match is the whole window searched (popups such as combo lists are not tagged modal).
     /// Without a role, interactive matches win over plain text labels.
     pub fn find(&self, q: &NameQuery) -> Vec<&UiElement> {
+        self.find_where(q, |_| true)
+    }
+
+    /// [`Self::find`] among the elements `keep` accepts.
+    pub fn find_where(&self, q: &NameQuery, keep: impl Fn(&UiElement) -> bool) -> Vec<&UiElement> {
         let modal = self.active_modal(false);
-        let hits = self.find_in(q, modal);
+        let hits = self.find_in(q, modal, &keep);
         if hits.is_empty() && modal.is_some() {
-            return self.find_in(q, None);
+            return self.find_in(q, None, &keep);
         }
         hits
     }
 
-    fn find_in(&self, q: &NameQuery, modal: Option<usize>) -> Vec<&UiElement> {
+    fn find_in(
+        &self,
+        q: &NameQuery,
+        modal: Option<usize>,
+        keep: &dyn Fn(&UiElement) -> bool,
+    ) -> Vec<&UiElement> {
         let role = q.role.as_deref().map(str::to_ascii_lowercase);
         let name = q.name.to_ascii_lowercase();
         let mut hits: Vec<&UiElement> = self
@@ -810,7 +832,7 @@ impl ElementMap {
             .iter()
             .filter(|e| modal.is_none() || e.modal == modal)
             .filter(|e| role.as_deref().is_none_or(|r| role_matches(&e.role, r)))
-            .filter(|e| name_matches(e.match_name(), &name, q.exact))
+            .filter(|e| name_matches(e.match_name(), &name, q.exact) && keep(e))
             .collect();
         if role.is_none() && hits.iter().any(|e| !is_text_role(&e.role)) {
             hits.retain(|e| !is_text_role(&e.role));

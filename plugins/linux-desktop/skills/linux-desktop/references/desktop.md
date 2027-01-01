@@ -1,0 +1,6 @@
+# Desktop-specific controls
+
+- Ferron reports stable workspace labels like `id:42` for the current login. Match window IDs from a fresh list. The backend supports focus and workspace moves but cannot set absolute geometry with `desktop_window`. A hidden workspace or a minimized window cannot be inspected by cropping the visible screen.
+- If GTK3 shows only pixels, run `linux-desktop-mcp doctor`. Check the app's launch environment for `NO_AT_BRIDGE=1`. Relaunching a disposable app with `env -u NO_AT_BRIDGE <app>` can isolate the issue. Ask before restarting an app with unsaved work. A running registry alone does not confirm that the app exposes controls.
+- Prefer named targets. For a canvas, take a fresh screenshot after moving or scrolling and use screenshot coordinates. Use `desktop_double_click` or `desktop_long_press` only when required. For `desktop_drag`, supply both endpoints from the same observation. Positive `desktop_scroll.dy` scrolls up, negative down. Verify focus before `desktop_hotkey`. Stop on user takeover or `desktop_cursor` reporting user movement.
+- Where supported, use `overlay_draw` to point out an element, `overlay_bubble` or `overlay_text` for a short note and `overlay_image` for an illustration. Clear your annotations with `overlay_clear`. GNOME's status indicator does not provide the drawing canvas.

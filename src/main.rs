@@ -13,6 +13,7 @@ use linux_desktop_mcp::doctor::run_doctor;
 use linux_desktop_mcp::input::MouseButton;
 use linux_desktop_mcp::input::clipboard;
 use linux_desktop_mcp::input::uinput::{UinputDriver, is_direct_typeable};
+use linux_desktop_mcp::mcp::terminal::Terminals;
 use linux_desktop_mcp::mcp::{McpServer, call_unix_socket, default_socket_path};
 use linux_desktop_mcp::screen;
 use linux_desktop_mcp::session_lock;
@@ -45,6 +46,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Start stdio for plugins, or bridge when LINUX_DESKTOP_MCP_SHARED=1
+    Plugin,
+    /// Relay MCP stdio to a running same-user daemon, one connection per client
+    Bridge {
+        /// Override the default daemon socket
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Check /dev/uinput, AT-SPI2 D-Bus, compositor IPC, and helper tools
     Doctor,
 
@@ -190,6 +199,15 @@ enum Commands {
         /// for raw coordinates. Keys are not gated.
         #[arg(long = "confirm-before", value_name = "LABELS")]
         confirm_before: Option<String>,
+        /// Offer `desktop_tab` on this loopback DevTools port, which you opened with a browser's
+        /// --remote-debugging-port (repeatable, or LINUX_DESKTOP_MCP_DEVTOOLS_PORTS=9222,9223)
+        #[arg(long = "devtools-port", value_name = "PORT")]
+        devtools_port: Vec<u16>,
+
+        /// Let agents read and type in terminals without focusing them (`desktop_terminal`), through
+        /// any of `tmux,kitty,wezterm` (also: LINUX_DESKTOP_MCP_TERMINALS). Off by default.
+        #[arg(long, value_name = "LIST")]
+        terminals: Option<String>,
 
         /// Disable learned per-app measurement profiles (also: LINUX_DESKTOP_MCP_NO_PROFILES=1).
         #[arg(long)]
@@ -311,8 +329,74 @@ async fn main() -> ExitCode {
     }
 }
 
+/// `--devtools-port`, or else the environment variable.
+fn devtools_ports(given: Vec<u16>) -> Result<Vec<u16>> {
+    if !given.is_empty() {
+        return Ok(given);
+    }
+    let var = std::env::var("LINUX_DESKTOP_MCP_DEVTOOLS_PORTS").unwrap_or_default();
+    var.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.parse()
+                .with_context(|| format!("LINUX_DESKTOP_MCP_DEVTOOLS_PORTS: `{p}` is not a port"))
+        })
+        .collect()
+}
+
+// Use blocking stdin on a detached thread. If the daemon disconnects while the
+// client holds stdin open, returning from main must not wait for another line.
+fn bridge(path: PathBuf) -> Result<()> {
+    use std::io::{self, Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let mut socket = UnixStream::connect(&path).with_context(|| {
+        format!(
+            "Cannot connect to {}. Start linux-desktop-mcp serve --socket",
+            path.display()
+        )
+    })?;
+    let peer = rustix::net::sockopt::socket_peercred(&socket)?;
+    if peer.uid != rustix::process::geteuid() {
+        bail!("Refusing a daemon owned by another user");
+    }
+    let mut upstream = socket.try_clone()?;
+    std::thread::spawn(move || {
+        if let Err(err) = io::copy(&mut io::stdin().lock(), &mut upstream) {
+            eprintln!("MCP bridge input: {err}");
+            let _ = upstream.shutdown(Shutdown::Both);
+            std::process::exit(1);
+        }
+        let _ = upstream.shutdown(Shutdown::Write);
+    });
+    let mut out = io::stdout().lock();
+    let mut buf = [0; 16384];
+    loop {
+        let n = socket.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        out.write_all(&buf[..n])?;
+        out.flush()?;
+    }
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
+        Commands::Plugin => {
+            let mode = match std::env::var("LINUX_DESKTOP_MCP_SHARED").as_deref() {
+                Ok("1") => "bridge",
+                Ok("0") | Err(std::env::VarError::NotPresent) => "serve",
+                _ => bail!("LINUX_DESKTOP_MCP_SHARED must be 0 or 1"),
+            };
+            Box::pin(run(Cli::parse_from(["linux-desktop-mcp", mode]))).await
+        }
+        Commands::Bridge { socket } => {
+            bridge(socket.unwrap_or_else(default_socket_path))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Doctor => {
             let ok = run_doctor().await;
             Ok(if ok {
@@ -554,6 +638,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             vision_only,
             lease_max_ms,
             confirm_before,
+            devtools_port,
+            terminals,
             no_profiles,
             virtual_screen,
         } => {
@@ -585,6 +671,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 confirm_before.or_else(|| std::env::var("LINUX_DESKTOP_MCP_CONFIRM_BEFORE").ok())
             {
                 server.set_confirm_before(&spec);
+            }
+            server.set_devtools_ports(devtools_ports(devtools_port)?);
+            if let Some(spec) =
+                terminals.or_else(|| std::env::var("LINUX_DESKTOP_MCP_TERMINALS").ok())
+            {
+                server.set_terminals(Terminals::parse(&spec)?);
             }
             if no_profiles || std::env::var("LINUX_DESKTOP_MCP_NO_PROFILES").as_deref() == Ok("1") {
                 server.set_profiles_enabled(false);

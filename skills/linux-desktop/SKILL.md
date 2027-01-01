@@ -13,6 +13,15 @@ turns as you can, and check results with `expect` rather than with extra looks.
 If you have a shell or an API and the user didn't ask for the app itself to be used, use that. Editing a file,
 converting an image or reading a page is faster and safer without a GUI.
 
+## Choose a channel
+
+Check the tools exposed by this session. Use accessible controls first. Prefer an enabled
+`desktop_tab` for a Chromium page without editable controls and `desktop_terminal` for a
+supported shell. Both require explicit server configuration. Never bypass a refusal by
+sending equivalent keystrokes. For canvas or missing controls use a visible screenshot.
+Consult [desktop details](references/desktop.md) for Ferron, GTK, pointer actions and overlays,
+or [background work](references/background.md) for simultaneous jobs and interrupted commands.
+
 ## The short path
 
 1. If the desktop tools must be loaded first, load these together in one go: `desktop_list_windows`,
@@ -21,9 +30,9 @@ converting an image or reading a page is faster and safer without a GUI.
 2. Take one snapshot of the window: `desktop_snapshot {"window_id": "<part of the title or class>"}`. Skip
    `desktop_list_windows` if you already know the title, but check that the window that comes back is the right
    app. If two windows could match, list them and use the `id`. Later name targets search this same window.
-3. Plan every step you can already see, and send them as **one `desktop_batch`**.
+3. Plan every step you can already see, and send them as **one `desktop_batch`** (up to 100 steps).
 4. Read the observation that comes back with the batch. It shows what changed, so don't take another snapshot.
-5. `desktop_status {"done": true, "note": "<result>"}`, then answer.
+5. Check `desktop_review` for multi-window work and verify the result in the app. Then `desktop_status {"done": true, "note": "<result>"}`, then answer.
 
 A whole form in one call:
 
@@ -45,6 +54,13 @@ don't repeat the finished ones.
 
 Send a single action instead when you can't predict what it will show, or when it can't be undone (send, pay,
 delete, publish). Do those only if the user asked for them.
+
+**Several fields of one window:** `desktop_fill {"window_id": "Signup", "fields": [{"name": "Full name", "value": "Ada"},
+{"name": "I agree", "value": true}], "submit": "Save"}` does it in one call and reads each back; on an error, repeat only
+the fields it does not list as right. A hidden Firefox often can't confirm: check the page before writing again.
+
+**Browser page (only when `desktop_tab` is listed):** `desktop_tab {"window_id": "Signup"}` reads the page; add
+`target` with `text` or `press`, or `key`, to act. Respect access refusals. Confirm the window and tab before acting.
 
 ## Targets
 
@@ -69,8 +85,11 @@ delete, publish). Do those only if the user asked for them.
   row it returns the contents of the row.
 - To find something in a big window, add `"query": "order 118 open"` to `desktop_snapshot` instead of raising
   `max_tokens`: it searches the last snapshot and lists only the matches; `"fresh": true` reads the window again.
+- To move or resize a window (an app too narrow for its buttons, two windows side by side): `desktop_window`; where supported (unavailable on Ferron).
+- Terminals: if `desktop_terminal` is listed, use it (no focus needed; `text`+`submit`, `keys:["ctrl+c"]`) and read its reply
+  before the next command. It never types at a password prompt or into your own terminal: ask the user.
 - Work in several apps: one `desktop_batch` with `lanes` (`[{"window_id": ..., "actions": [...]}, ...]`, background only) runs
-  them at the same time.
+  them at the same time. Use 2–6 distinct windows, 100 steps total.
 - After opening details in a long list, the new text may be out of view: look for the `(changed outside the visible
   area: ...)` line, or filter for a word you expect.
 - Leave `interactive_only` out when the answer is a text: it lists only controls.

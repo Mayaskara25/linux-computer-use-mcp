@@ -123,7 +123,7 @@ fn tree_distance(all: &[UiElement], a: usize, b: usize) -> Option<usize> {
         .min()
 }
 
-fn order_by_near<'a>(
+pub(super) fn order_by_near<'a>(
     all: &[UiElement],
     hits: &[&'a UiElement],
     near: &str,
@@ -452,6 +452,7 @@ impl ClientSession {
             self.ids.clone()
         };
         let ids_reset = next_ids.assign(&mut elements);
+        elements.set_read_at(super::window::app_rects(&windows, target.as_ref()));
         if window_changed {
             self.last_shot = None;
             self.last_frame_hash = None;
@@ -662,6 +663,9 @@ impl ClientSession {
         tool: &str,
         args: &Value,
     ) -> Result<Option<(Value, Vec<String>)>> {
+        if tool == "desktop_fill" {
+            return Ok(Some((self.resolve_fill(args).await?, Vec::new())));
+        }
         let mut out: Option<(Value, Vec<String>)> = None;
         // Background input acts on the window of the session's snapshot (PROTOCOL §3), so a name
         // target without `window` searches that window, not whatever happens to be focused.

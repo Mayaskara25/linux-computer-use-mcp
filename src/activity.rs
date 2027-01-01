@@ -703,15 +703,27 @@ pub fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
         "desktop_focus"
+            | "desktop_window"
             | "desktop_press"
             | "desktop_double_click"
             | "desktop_long_press"
             | "desktop_drag"
             | "desktop_scroll"
             | "desktop_type"
+            | "desktop_fill"
             | "desktop_hotkey"
             | "desktop_launch"
+            | "desktop_tab"
     )
+}
+
+/// [`is_mutating_tool`] for one call: `desktop_tab` without an action only reads.
+pub fn is_mutating_call(name: &str, args: &Value) -> bool {
+    let reads = name == "desktop_tab"
+        && ["text", "key", "press"]
+            .iter()
+            .all(|k| matches!(args.get(*k), None | Some(Value::Null | Value::Bool(false))));
+    is_mutating_tool(name) && !reads
 }
 
 /// Classify a tool call. `desktop_wait` (and unknown tools) do not change state.
@@ -725,6 +737,7 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
         | "desktop_ocr"
         | "desktop_review"
         | "desktop_cursor" => Some(Activity::Observing),
+        "desktop_tab" if !is_mutating_call(name, args) => Some(Activity::Observing),
         "desktop_request_screen" => Some(Activity::Background),
         // Companion canvas tools never send input or read the screen; they render their own
         // "agent"-tagged surfaces without flashing the screen border or background badge.
@@ -744,7 +757,7 @@ pub fn classify_tool(name: &str, args: &Value) -> Option<Activity> {
                 .flatten()
             {
                 let tool = a.get("tool").and_then(Value::as_str).unwrap_or("");
-                match classify_tool(tool, &Value::Null) {
+                match classify_tool(tool, a.get("args").unwrap_or(&Value::Null)) {
                     Some(Activity::Controlling) => return Some(Activity::Controlling),
                     Some(Activity::Observing) => result = Some(Activity::Observing),
                     Some(Activity::Background) | None => {}

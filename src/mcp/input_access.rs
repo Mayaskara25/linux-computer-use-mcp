@@ -105,6 +105,10 @@ impl<'a> InputAccess<'a> {
         access
     }
 
+    pub(super) fn is_none(&self) -> bool {
+        matches!(self.hold, Hold::None)
+    }
+
     pub(super) fn is_shared(&self) -> bool {
         matches!(self.hold, Hold::Shared { .. })
     }

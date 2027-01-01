@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "linux-desktop": {
+      "type": "stdio",
+      "command": "linux-desktop-mcp",
+      "args": [
+        "plugin"
+      ]
+    }
+  }
+}

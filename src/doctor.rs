@@ -86,6 +86,14 @@ pub async fn run_doctor() -> bool {
         lock_state,
         daemon_socket,
     ];
+    if env::var("NO_AT_BRIDGE").as_deref() == Ok("1") {
+        checks.push(CheckResult {
+            name: "GTK accessibility bridge",
+            status: CheckStatus::Warn,
+            detail: "NO_AT_BRIDGE=1 can hide GTK3 controls even when the AT-SPI registry is active".into(),
+            fix: Some("Launch the target app with `env -u NO_AT_BRIDGE <app>` and restart any existing instance.".into()),
+        });
+    }
     checks.extend(tool_checks_for_compositor(&kind));
     if kind == CompositorKind::Kde {
         checks.extend(check_kde_features(&session_res).await);
@@ -150,7 +158,7 @@ pub async fn run_doctor() -> bool {
 
 fn tool_checks_for_compositor(kind: &CompositorKind) -> Vec<CheckResult> {
     match kind {
-        CompositorKind::Hyprland | CompositorKind::Sway => vec![
+        CompositorKind::Hyprland | CompositorKind::Sway | CompositorKind::Ferron => vec![
             check_tool(
                 "Screen capture (grim)",
                 "grim",
@@ -420,6 +428,7 @@ fn compositor_fix_hint(kind: &CompositorKind) -> String {
             "Ensure you are running inside an active Hyprland session (`HYPRLAND_INSTANCE_SIGNATURE` set) and `hyprctl` is on PATH."
                 .to_string()
         }
+        CompositorKind::Ferron => "Run inside Ferron with NIRI_SOCKET pointing to its IPC socket.".to_string(),
         CompositorKind::Sway => {
             "Ensure you are running inside an active Sway session (`SWAYSOCK` set) and `swaymsg` is on PATH."
                 .to_string()
@@ -437,7 +446,7 @@ fn compositor_fix_hint(kind: &CompositorKind) -> String {
                 .to_string()
         }
         CompositorKind::WaylandOther(_) | CompositorKind::Unknown => {
-            "Supported backends: Hyprland, Sway, GNOME/KDE portal, and X11.".to_string()
+            "Supported backends: Hyprland, Sway, Ferron, GNOME/KDE portal, and X11.".to_string()
         }
     }
 }
@@ -446,6 +455,7 @@ async fn check_compositor(kind: &CompositorKind) -> CheckResult {
     match kind {
         CompositorKind::Hyprland
         | CompositorKind::Sway
+        | CompositorKind::Ferron
         | CompositorKind::Gnome
         | CompositorKind::Kde
         | CompositorKind::X11 => match detect_backend() {
@@ -530,7 +540,7 @@ async fn check_compositor(kind: &CompositorKind) -> CheckResult {
             name: "Compositor",
             status: CheckStatus::Warn,
             detail: format!(
-                "{kind} detected (no built-in adapter yet; supported: Hyprland, Sway, GNOME/KDE portal, X11)"
+                "{kind} detected (no built-in adapter yet; supported: Hyprland, Sway, Ferron, GNOME/KDE portal, X11)"
             ),
             fix: Some(
                 "See CONTRIBUTING.md to add a CompositorBackend adapter in ~60 lines.".to_string(),
@@ -716,21 +726,24 @@ async fn check_at_spi2(session: &zbus::Connection) -> CheckResult {
         }
     };
 
-    let registry_present: bool = match tokio::time::timeout(
-        DBUS_TIMEOUT,
-        a11y_conn.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "NameHasOwner",
-            &("org.a11y.atspi.Registry",),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(reply)) => reply.body().deserialize().unwrap_or(false),
-        _ => false,
-    };
+    // Ask the registry first so D-Bus can activate it on demand (e.g. on Ferron).
+    let child_count = query_a11y_root_child_count(&a11y_conn).await;
+    let registry_present: bool = child_count.is_some()
+        || match tokio::time::timeout(
+            DBUS_TIMEOUT,
+            a11y_conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &("org.a11y.atspi.Registry",),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply.body().deserialize().unwrap_or(false),
+            _ => false,
+        };
 
     if !registry_present {
         return CheckResult {
@@ -745,7 +758,6 @@ async fn check_at_spi2(session: &zbus::Connection) -> CheckResult {
         };
     }
 
-    let child_count = query_a11y_root_child_count(&a11y_conn).await;
     let detail = match child_count {
         Some(n) => format!(
             "Connected (`{a11y_address}`, `org.a11y.atspi.Registry` active, {n} registered app(s))"

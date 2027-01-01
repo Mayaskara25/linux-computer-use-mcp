@@ -106,12 +106,32 @@ linux-desktop-mcp call desktop_press '{"target": {"name": "Save", "role": "btn"}
 
 Pass `--image-out /tmp/shot.jpg` to `call` to save returned screenshots to a file.
 
+## GTK3 accessibility
+
+If GTK3 controls are missing despite a working accessibility bus, check whether the target app inherited `NO_AT_BRIDGE=1`. Exit the app and relaunch it with `env -u NO_AT_BRIDGE <app>`. Changing only the MCP server environment leaves existing apps unaffected.
+
 ## Chromium / Electron / Qt Accessibility
 
 `linux-desktop-mcp` sets `org.a11y.Status.IsEnabled = true` on the session bus on connect (`linux-desktop-mcp doctor` shows the current value). Apps that were already running or need explicit opt-in:
 
 - **Chromium / Electron:** launch with `--force-renderer-accessibility` (or `ACCESSIBILITY_ENABLED=1`)
 - **Qt:** launch with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`
+
+## Ferron (Wayland)
+
+Start the server from a Ferron terminal. It detects `ferron` in `XDG_CURRENT_DESKTOP` and reads the compositor socket from `NIRI_SOCKET`. Install `grim` for screenshots. The usual input and accessibility setup above applies.
+
+```sh
+linux-desktop-mcp doctor
+linux-desktop-mcp windows --json
+linux-desktop-mcp screenshot --region 0,0,100,100
+```
+
+If the commands work in a terminal but the user service cannot connect, run
+`systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP NIRI_SOCKET`
+from that terminal and restart the service. The socket path can change at login.
+
+Use the workspace label printed by `windows` (for example `id:42`) for workspace restrictions. These IDs distinguish same-numbered workspaces on different monitors during the session. Ferron can move a window between workspaces without following it. The separate `desktop_window` tool for absolute position and size is unsupported on Ferron.
 
 ## KDE Plasma (Wayland)
 

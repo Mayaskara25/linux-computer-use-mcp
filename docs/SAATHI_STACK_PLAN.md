@@ -8,7 +8,7 @@ A focused, execution-ready plan for shipping a fast, Skydive/Freefall-style Linu
 
 | Package | Role | Owns | Never Does |
 |---|---|---|---|
-| **`linux-desktop-mcp`** (this repo) | **Eyes + Hands + Canvas** | AT-SPI2 trees & stable `eNN` IDs, compositor backends (Hyprland/Sway/portal/X11), `/dev/uinput` + Wayland virtual pointer/keyboard, isolated `--virtual-screen`, screenshots + Set-of-Mark + OCR + zoom, border & on-screen companion canvas (`overlay_*`), panic `STOP`, session-lock & workspace guards, warm multi-client Unix socket & stdio MCP | Network calls, TLS/HTTP, API keys, LLM prompts or agent loops |
+| **`linux-desktop-mcp`** (this repo) | **Eyes + Hands + Canvas** | AT-SPI2 trees & stable `eNN` IDs, compositor backends (Hyprland/Sway/portal/X11), `/dev/uinput` + Wayland virtual pointer/keyboard, isolated `--virtual-screen`, screenshots + Set-of-Mark + OCR + zoom, border & on-screen companion canvas (`overlay_*`), panic `STOP`, session-lock & workspace guards, warm multi-client Unix socket & stdio MCP | Network calls (except the opt-in DevTools port on `127.0.0.1`), TLS, API keys, LLM prompts or agent loops |
 | **`saathi`** (sibling repo: `../saathi`) | **Brain + Companion** | Streaming action loop, line command grammar, LLM providers & fd-isolated key handling, modes (`dry-run`, `guide`, `background`, `drive`), local SVG (`resvg`) vs. image-API routing, risk gate & confirmations, live steering (`task.steer`), task daemon (`saathi.sock`), delegation MCP server (`saathi mcp`), JSONL run logs & `replay` | Touching AT-SPI2, `/dev/uinput`, Wayland layer-shell, or `hyprctl` directly — all screen I/O goes through `linux-desktop-mcp.sock` |
 
 ```mermaid
@@ -67,7 +67,7 @@ Currently `src/mcp/mod.rs` stores `elements`, `ids` (`IdRegistry`), `prev_view`,
 
 ## 3. Phase 1 — `linux-desktop-mcp` Primitives Needed by `saathi`
 
-`linux-desktop-mcp` remains a zero-network binary. All additions below benefit standalone MCP agents too.
+`linux-desktop-mcp` makes no network connections, with one exception that is off by default: `desktop_tab` talks to a DevTools port on `127.0.0.1` that the user opened and named (`--devtools-port`). All additions below benefit standalone MCP agents too.
 
 ### 3.1 Smart AT-SPI Action Selection (`desktop_press`)
 - Replace unconditional `DoAction(0)` with `A11yClient::do_named_or_press_action`: query `org.a11y.atspi.Action.GetActions` (fallback `NActions` + `GetName(i)`), match explicit `action` if provided, else prefer `"click"`, `"press"`, `"activate"`, `"jump"`, `"open"`, `"toggle"` (case-insensitive), falling back to pointer click only when `pointer: true`.

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "linux-desktop",
+  "version": "0.7.0",
+  "description": "Operate Linux desktop apps with accessibility and screenshots. Requires linux-desktop-mcp on PATH.",
+  "author": {
+    "name": "Mayaskara25"
+  }
+}

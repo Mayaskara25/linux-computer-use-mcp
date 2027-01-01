@@ -62,6 +62,7 @@ const SCRIPT_VISIBLE_WORKSPACES: &str = include_str!("kwin_scripts/visible_works
 const SCRIPT_CURSOR_POS: &str = include_str!("kwin_scripts/cursor_pos.js");
 const SCRIPT_FOCUS_WINDOW: &str = include_str!("kwin_scripts/focus_window.js");
 const SCRIPT_MOVE_WINDOW: &str = include_str!("kwin_scripts/move_window.js");
+const SCRIPT_SET_GEOMETRY: &str = include_str!("kwin_scripts/set_geometry.js");
 const SCRIPT_WINDOW_EVENTS: &str = include_str!("kwin_scripts/window_events.js");
 
 // Qt::KeyboardModifier bit flags from <qnamespace.h>.
@@ -1293,6 +1294,17 @@ fn validate_kwin_window_id(window_id: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+/// `__X`, `__Y`, `__W`, `__H` of the geometry script; empty where nothing changes.
+fn kwin_geometry_bindings(position: Option<(i32, i32)>, size: Option<(u32, u32)>) -> [String; 4] {
+    let text = |n: Option<i64>| n.map(|n| n.to_string()).unwrap_or_default();
+    [
+        text(position.map(|p| p.0.into())),
+        text(position.map(|p| p.1.into())),
+        text(size.map(|s| s.0.into())),
+        text(size.map(|s| s.1.into())),
+    ]
+}
+
 fn validate_kwin_workspace(workspace: &str) -> Result<&str> {
     let trimmed = workspace.trim();
     if trimmed.is_empty() {
@@ -1531,6 +1543,30 @@ impl CompositorBackend for KdeBackend {
             .await?;
         parse_kwin_action_result(&payload, "move_window_to_workspace")?;
         Ok(true)
+    }
+
+    async fn set_window_geometry(
+        &self,
+        window_id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        let id = validate_kwin_window_id(window_id)?;
+        let [x, y, w, h] = kwin_geometry_bindings(position, size);
+        let payload = self
+            .run_script(
+                SCRIPT_SET_GEOMETRY,
+                &[
+                    ("__WIN_ID", id),
+                    ("__X", &x),
+                    ("__Y", &y),
+                    ("__W", &w),
+                    ("__H", &h),
+                ],
+            )
+            .await?;
+        parse_kwin_action_result(&payload, "set_window_geometry")?;
+        Ok(None)
     }
 
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
@@ -2153,6 +2189,34 @@ mod tests {
         )
         .into();
         assert!(!is_screenshot2_fallback_error(&invalid_area));
+    }
+
+    #[test]
+    fn builds_the_geometry_script() {
+        assert_eq!(
+            kwin_geometry_bindings(Some((-3, 4)), None),
+            ["-3", "4", "", ""]
+        );
+        assert_eq!(
+            kwin_geometry_bindings(None, Some((800, 600))),
+            ["", "", "800", "600"]
+        );
+        let src = build_script_source(
+            ":1.2",
+            "t",
+            &[("__WIN_ID", "{abc}"), ("__X", "-3")],
+            SCRIPT_SET_GEOMETRY,
+        )
+        .unwrap();
+        assert!(src.contains(r#"var __X = "-3";"#), "{src}");
+        for needed in [
+            "fullScreen",
+            "frameGeometry =",
+            "clientGeometry",
+            "\"Reply\"",
+        ] {
+            assert!(src.contains(needed), "{needed}");
+        }
     }
 
     #[test]

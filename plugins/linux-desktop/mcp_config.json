@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "linux-desktop": {
+      "command": "linux-desktop-mcp",
+      "args": [
+        "plugin"
+      ]
+    }
+  }
+}

@@ -260,12 +260,18 @@ desktop, before the next stage starts.
   but a reliable way to write there is still open (stage 2, *Form fill*, reads fields back).
 
 **Stage 2: background typing where accessibility can't**
-- [ ] *Terminals:* tmux, kitty and WezTerm through their own control channels, only when the user has set them up.
-- [ ] *Browser tabs:* Chromium and Electron through DevTools on 127.0.0.1, only on a port the user opened and named. This is
+- [x] *Terminals:* tmux, kitty and WezTerm through their own control channels, only when the user has set them up.
+- [x] *Browser tabs:* Chromium and Electron through DevTools on 127.0.0.1, only on a port the user opened and named. This is
   the one exception to "zero network": loopback only, off by default.
-- [ ] *Form fill:* write several fields of one window in one step, each one read back.
-- [ ] *Longer batches* (100 steps), and moving and resizing windows.
+- [x] *Form fill:* write several fields of one window in one step, each one read back.
+- [x] *Longer batches* (100 steps), and moving and resizing windows.
 - **Checkpoint 2:** the benchmark tasks with a terminal and a browser on a hidden workspace; the 0.6.0 suite again.
+  Private GNOME session, 2026-12-27: forms in GTK3, GTK4, Qt 5, a tmux terminal and Chrome, all hidden, filled at once in
+  1.1–1.3 s with every value right and the user's focus kept; two agents together; Stop ends all five; the Stage 1 checks
+  pass again. A try on a real desktop and the benchmark tasks are left. Untested: WezTerm, Electron.
+- Found on the way: Firefox 162 exposes no options, value or action for a closed `<select>`, so dropdowns there need a real
+  click (0.6.0 has the same problem). Writes in a hidden Firefox stay unreliable; `desktop_fill` reports them as not
+  confirmed. Chrome has no writable fields over AT-SPI at all; `desktop_tab` covers it.
 
 **Stage 3: `saathi` in this repository**
 - [ ] One Cargo workspace, one install, two programs. `saathi` keeps the API keys, the network and the agent loop; this

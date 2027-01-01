@@ -90,6 +90,24 @@ fn validate_x11_window_id(window_id: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn is_x11_fullscreen(state: &str) -> bool {
+    state.contains("_NET_WM_STATE_FULLSCREEN")
+}
+
+/// `xdotool` arguments for a new geometry, resize first.
+fn x11_geometry_args(
+    id: &str,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> Vec<Vec<String>> {
+    let args = |verb: &str, a: String, b: String| {
+        vec![verb.to_string(), "--".to_string(), id.to_string(), a, b]
+    };
+    let size = size.map(|(w, h)| args("windowsize", w.to_string(), h.to_string()));
+    let pos = position.map(|(x, y)| args("windowmove", x.to_string(), y.to_string()));
+    size.into_iter().chain(pos).collect()
+}
+
 fn clamp_x11_region(r: Rect) -> Result<(u32, u32, u32, u32)> {
     if !r.is_non_empty() {
         bail!("Capture region must have non-zero width and height");
@@ -189,6 +207,35 @@ impl CompositorBackend for X11Backend {
 
         let stdout = String::from_utf8_lossy(&wmctrl.stdout);
         Ok(parse_wmctrl_lines(&stdout, active_hex.as_deref()))
+    }
+
+    async fn set_window_geometry(
+        &self,
+        window_id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        let id = validate_x11_window_id(window_id)?;
+        // Without `xprop` the state is unknown: the window manager then decides.
+        let mut xprop = Command::new("xprop");
+        xprop.args(["-id", id, "_NET_WM_STATE"]);
+        if let Ok(out) = run_cmd_with_timeout(&mut xprop, "xprop").await
+            && is_x11_fullscreen(&String::from_utf8_lossy(&out.stdout))
+        {
+            bail!("The window is fullscreen: it was not changed");
+        }
+        for args in x11_geometry_args(id, position, size) {
+            let mut cmd = Command::new("xdotool");
+            cmd.args(&args);
+            let out = run_cmd_with_timeout(&mut cmd, "xdotool")
+                .await
+                .context("Failed to execute `xdotool` (install `xdotool`)")?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                bail!("`xdotool {}` failed: {}", args.join(" "), stderr.trim());
+            }
+        }
+        Ok(None)
     }
 
     async fn focus_window(&self, window_id: &str) -> Result<()> {
@@ -333,6 +380,18 @@ mod tests {
         );
         assert!(parse_mouse_location("Y=1\n").is_err());
         assert!(parse_mouse_location("X=a\nY=1\n").is_err());
+    }
+
+    #[test]
+    fn builds_xdotool_geometry_commands() {
+        let cmds = x11_geometry_args("0x1e00003", Some((-4, 8)), Some((640, 480)));
+        assert_eq!(cmds[0], ["windowsize", "--", "0x1e00003", "640", "480"]);
+        assert_eq!(cmds[1], ["windowmove", "--", "0x1e00003", "-4", "8"]);
+        assert_eq!(x11_geometry_args("1", None, Some((64, 64))).len(), 1);
+        assert!(is_x11_fullscreen(
+            "_NET_WM_STATE(ATOM) = _NET_WM_STATE_FULLSCREEN"
+        ));
+        assert!(!is_x11_fullscreen("_NET_WM_STATE(ATOM) = "));
     }
 
     #[test]

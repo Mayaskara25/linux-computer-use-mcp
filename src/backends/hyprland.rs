@@ -771,6 +771,35 @@ impl CompositorBackend for HyprlandBackend {
         self.capture_screen_scaled(region, None).await
     }
 
+    async fn set_window_geometry(
+        &self,
+        window_id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        let id = window_id.trim();
+        if id.contains(':') || !is_safe_window_selector(id) {
+            bail!("Invalid window_id `{id}`");
+        }
+        let clients: Vec<HyprClient> =
+            serde_json::from_slice(&self.query_json_bytes("clients").await?)
+                .context("Failed to parse Hyprland clients JSON")?;
+        check_floating(&clients, id)?;
+        for (legacy, lua) in geometry_dispatches(id, position, size) {
+            if !self.lua_dispatch.load(Ordering::Relaxed) {
+                match self.dispatch_raw(&legacy).await {
+                    Ok(()) => continue,
+                    Err(err) if is_lua_syntax_error(&format!("{err:#}")) => {
+                        self.lua_dispatch.store(true, Ordering::Relaxed);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            self.dispatch_raw(&lua).await?;
+        }
+        Ok(None)
+    }
+
     async fn move_window_to_workspace(&self, window_id: &str, workspace: &str) -> Result<bool> {
         let id = window_id.trim();
         if id.is_empty() || id.contains(':') || !is_safe_window_selector(id) {
@@ -1129,6 +1158,43 @@ fn parse_visible_workspaces(monitors_json: &[u8]) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Only a floating window can be placed; a tiled one stays where the layout puts it.
+fn check_floating(clients: &[HyprClient], address: &str) -> Result<()> {
+    let Some(c) = clients.iter().find(|c| c.address == address) else {
+        bail!("Window `{address}` not found");
+    };
+    if c.fullscreen > 0 {
+        bail!("`{}` is fullscreen: it was not changed", c.class);
+    }
+    if !c.floating {
+        bail!(
+            "`{}` is tiled: Hyprland's layout decides where it is, so it was not changed (only floating windows can be moved or resized)",
+            c.class
+        );
+    }
+    Ok(())
+}
+
+/// The dispatches for a new geometry, resize first: `(legacy, Lua)` syntax of each.
+fn geometry_dispatches(
+    address: &str,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> Vec<(String, String)> {
+    let target = format!("address:{address}");
+    let one = |legacy: &str, lua: &str, x: i64, y: i64| {
+        (
+            format!("{legacy} exact {x} {y},{target}"),
+            format!(
+                "hl.dsp.window.{lua}({{ x = {x}, y = {y}, relative = false, window = \"{target}\" }})"
+            ),
+        )
+    };
+    let size = size.map(|(w, h)| one("resizewindowpixel", "resize", w.into(), h.into()));
+    let pos = position.map(|(x, y)| one("movewindowpixel", "move", x.into(), y.into()));
+    size.into_iter().chain(pos).collect()
+}
+
 /// Window selectors are restricted to characters that cannot escape a Hyprland
 /// command or a Lua string literal.
 fn is_safe_window_selector(s: &str) -> bool {
@@ -1300,6 +1366,36 @@ mod tests {
 
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn places_only_floating_windows_in_both_dispatch_syntaxes() {
+        assert_eq!(
+            geometry_dispatches("0xab", Some((-5, 20)), Some((800, 600))),
+            [
+                (
+                    "resizewindowpixel exact 800 600,address:0xab".to_string(),
+                    "hl.dsp.window.resize({ x = 800, y = 600, relative = false, window = \"address:0xab\" })"
+                        .to_string()
+                ),
+                (
+                    "movewindowpixel exact -5 20,address:0xab".to_string(),
+                    "hl.dsp.window.move({ x = -5, y = 20, relative = false, window = \"address:0xab\" })"
+                        .to_string()
+                ),
+            ]
+        );
+        let clients: Vec<HyprClient> = serde_json::from_str(
+            r#"[{"address":"0x1","at":[0,0],"size":[9,9],"workspace":{"name":"1"},"class":"t","title":"","pid":1},
+                {"address":"0x2","at":[0,0],"size":[9,9],"workspace":{"name":"1"},"class":"f","title":"","pid":1,"floating":true},
+                {"address":"0x3","at":[0,0],"size":[9,9],"workspace":{"name":"1"},"class":"s","title":"","pid":1,"floating":true,"fullscreen":2}]"#,
+        )
+        .unwrap();
+        let err = |a| check_floating(&clients, a).unwrap_err().to_string();
+        assert!(err("0x1").contains("tiled"));
+        assert!(err("0x3").contains("fullscreen"));
+        assert!(err("0x9").contains("not found"));
+        assert!(check_floating(&clients, "0x2").is_ok());
+    }
 
     #[test]
     fn validates_window_selectors_and_detects_lua_errors() {

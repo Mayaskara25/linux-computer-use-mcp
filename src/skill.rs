@@ -25,9 +25,38 @@ pub fn install(skills_dir: &Path) -> Result<String> {
     let dir = skills_dir.join(SKILL_NAME);
     let path = dir.join("SKILL.md");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut changed = false;
+    for (name, text) in [
+        (
+            "desktop.md",
+            include_str!("../skills/linux-desktop/references/desktop.md"),
+        ),
+        (
+            "background.md",
+            include_str!("../skills/linux-desktop/references/background.md"),
+        ),
+    ] {
+        let refs = dir.join("references");
+        std::fs::create_dir_all(&refs)?;
+        let file = refs.join(name);
+        if file.exists() {
+            let old = std::fs::read(&file)?;
+            if old == text.as_bytes() {
+                continue;
+            }
+            std::fs::write(refs.join(format!("{name}.bak")), old)?;
+        }
+        std::fs::write(file, text)?;
+        changed = true;
+    }
     let verb = match std::fs::read(&path) {
         Ok(old) if old == SKILL_MD.as_bytes() => {
-            return Ok(format!("already up to date: {}", path.display()));
+            let status = if changed {
+                "updated references"
+            } else {
+                "already up to date"
+            };
+            return Ok(format!("{status}: {}", path.display()));
         }
         Ok(old) => {
             let bak = dir.join("SKILL.md.bak");
@@ -66,7 +95,11 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        let terminal = crate::mcp::terminal::tool_definition();
         tools.extend(launch["name"].as_str());
+        let tab = crate::mcp::tools::tab_tool_definition();
+        tools.extend(tab["name"].as_str());
+        tools.extend(terminal["name"].as_str());
         for word in SKILL_MD.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
             if word.len() > "desktop_".len() && word.starts_with("desktop_") {
                 assert!(tools.contains(&word), "unknown tool {word}");
@@ -83,6 +116,11 @@ mod tests {
         assert_eq!(dirs, vec![home.join(".claude/skills")]);
         assert!(install(&dirs[0]).unwrap().starts_with("installed"));
         assert!(install(&dirs[0]).unwrap().starts_with("already"));
+        assert!(
+            dirs[0]
+                .join("linux-desktop/references/desktop.md")
+                .is_file()
+        );
         let file = dirs[0].join("linux-desktop/SKILL.md");
         std::fs::write(&file, "mine").unwrap();
         assert!(install(&dirs[0]).unwrap().starts_with("updated"));

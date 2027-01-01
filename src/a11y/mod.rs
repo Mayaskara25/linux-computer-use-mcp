@@ -156,6 +156,18 @@ const WRITE_CATCH_UP: Duration = Duration::from_secs(2);
 /// How long a write is remembered for that.
 const WRITE_MEMORY: Duration = Duration::from_secs(600);
 
+/// A form field's contents and state, see [`A11yClient::field_state`].
+#[derive(Debug, Clone, Default)]
+pub struct FieldState {
+    pub name: String,
+    pub text: Option<String>,
+    pub value: Option<f64>,
+    /// The selected child of the first child list (a dropdown's option).
+    pub chosen: Option<String>,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
 /// Lengths of a field's text around a write to it.
 #[derive(Debug, Clone, Copy)]
 struct LastWrite {
@@ -1667,6 +1679,90 @@ impl A11yClient {
             }
         }
         (!out.is_empty()).then(|| out.join(" | "))
+    }
+
+    /// What a form field holds right now, asked of the app: `None` when it is gone.
+    pub async fn field_state(&self, bus: &str, path: &str) -> Option<FieldState> {
+        const MAX_FIELD_CHARS: i32 = 100_000;
+        let fut = async {
+            let states = get_state(&self.conn, bus, path).await;
+            if states.is_empty() || has_state(&states, STATE_DEFUNCT) {
+                return None;
+            }
+            // Asking for an interface an element lacks makes GTK3 log a warning each time.
+            let ifaces = self.interfaces(bus, path).await;
+            let has = |name: &str| ifaces.iter().any(|i| i.ends_with(name));
+            let (name, text, value) = tokio::join!(
+                get_name(&self.conn, bus, path),
+                async {
+                    if !has(".Text") {
+                        return None;
+                    }
+                    get_text_prefix(&self.conn, bus, path, MAX_FIELD_CHARS, true).await
+                },
+                async {
+                    if !has(".Value") {
+                        return None;
+                    }
+                    get_value(&self.conn, bus, path).await
+                }
+            );
+            let chosen = match self.chosen_option(bus, path).await {
+                Some(option) => Some(option),
+                None => self.dropdown_label(bus, path).await,
+            };
+            Some(FieldState {
+                chosen,
+                name: name.trim().to_string(),
+                text,
+                value,
+                checked: has_state(&states, STATE_CHECKED) || has_state(&states, STATE_PRESSED),
+                enabled: has_state(&states, STATE_ENABLED) || has_state(&states, STATE_SENSITIVE),
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// What a GTK4 `GtkDropDown` shows: the label inside its toggle button.
+    async fn dropdown_label(&self, bus: &str, path: &str) -> Option<String> {
+        let toggle = self
+            .find_roles_below(bus, path, &["toggle button"], 1, 8)
+            .await
+            .into_iter()
+            .next()?;
+        for (b, p, _) in self
+            .find_roles_below(&toggle.0, &toggle.1, &["label"], 8, 40)
+            .await
+        {
+            let name = get_name(&self.conn, &b, &p).await;
+            if !name.trim().is_empty() {
+                return Some(name.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// `Value.CurrentValue` = `value` (spin buttons); false when the element refuses.
+    pub async fn set_current_value(&self, bus: &str, path: &str, value: f64) -> bool {
+        let body = (
+            "org.a11y.atspi.Value",
+            "CurrentValue",
+            zbus::zvariant::Value::from(value),
+        );
+        let call = self.conn.call_method(
+            Some(bus),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &body,
+        );
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), call).await,
+            Ok(Ok(_))
+        )
     }
 
     /// A short state read of one element for the action journal: `None` when it is gone

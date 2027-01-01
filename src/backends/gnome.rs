@@ -28,7 +28,9 @@ use crate::types::{Rect, WindowInfo};
 
 pub const EXTENSION_UUID: &str = "linux-desktop-mcp@mayaskara25.github.io";
 /// `API_VERSION` in `extension.js`.
-pub const EXTENSION_API: u32 = 3;
+pub const EXTENSION_API: u32 = 4;
+/// First extension with `SetWindowGeometry`.
+const GEOMETRY_API: u32 = 4;
 
 pub(crate) const SHELL_BUS: &str = "org.gnome.Shell";
 pub(crate) const EXT_PATH: &str = "/io/github/linux_desktop_mcp/Shell";
@@ -209,6 +211,35 @@ fn parse_windows(json: &str) -> Result<Vec<WindowInfo>> {
         .collect())
 }
 
+fn check_geometry_api(running: Option<u32>) -> Result<()> {
+    match running {
+        None => bail!(MISSING),
+        Some(v) if v < GEOMETRY_API => bail!(
+            "Moving and resizing windows needs a newer GNOME Shell extension (running: API {v}, needed: {GEOMETRY_API}): run `linux-desktop-mcp setup`, then log out and back in"
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Arguments of `SetWindowGeometry(id, move, x, y, resize, width, height)`.
+fn geometry_call(
+    window_id: &str,
+    position: Option<(i32, i32)>,
+    size: Option<(u32, u32)>,
+) -> (&str, bool, i32, i32, bool, i32, i32) {
+    let (x, y) = position.unwrap_or_default();
+    let (w, h) = size.unwrap_or_default();
+    (
+        window_id.trim(),
+        position.is_some(),
+        x,
+        y,
+        size.is_some(),
+        w as i32,
+        h as i32,
+    )
+}
+
 fn parse_event(kind: &str, json: &str) -> Option<WindowEvent> {
     let kind = match kind {
         "opened" => WindowEventKind::Opened,
@@ -346,6 +377,23 @@ impl CompositorBackend for GnomeBackend {
             .is_some())
     }
 
+    async fn set_window_geometry(
+        &self,
+        window_id: &str,
+        position: Option<(i32, i32)>,
+        size: Option<(u32, u32)>,
+    ) -> Result<Option<String>> {
+        check_geometry_api(self.extension_version().await?)?;
+        let state: String = self
+            .query(
+                "SetWindowGeometry",
+                &geometry_call(window_id, position, size),
+            )
+            .await?
+            .context(MISSING)?;
+        Ok((!state.is_empty()).then(|| format!("the window is {state}")))
+    }
+
     async fn cursor_pos(&self) -> Result<Option<(i32, i32)>> {
         self.query("GetPointer", &()).await
     }
@@ -468,6 +516,25 @@ mod tests {
         let out = crop_logical(&img, bounds, Rect::new(-110, 0, 20, 10)).unwrap();
         assert_eq!(out.dimensions(), (20, 20));
         assert!(crop_logical(&img, bounds, Rect::new(10, 0, 5, 5)).is_err());
+    }
+
+    #[test]
+    fn geometry_needs_the_new_extension_and_sends_only_what_was_given() {
+        assert!(check_geometry_api(Some(4)).is_ok());
+        let old = check_geometry_api(Some(3)).unwrap_err().to_string();
+        assert!(
+            old.contains("linux-desktop-mcp setup") && old.contains("log out"),
+            "{old}"
+        );
+        assert!(check_geometry_api(None).is_err());
+        assert_eq!(
+            geometry_call(" 7 ", Some((-10, 5)), None),
+            ("7", true, -10, 5, false, 0, 0)
+        );
+        assert_eq!(
+            geometry_call("7", None, Some((800, 600))),
+            ("7", false, 0, 0, true, 800, 600)
+        );
     }
 
     #[test]

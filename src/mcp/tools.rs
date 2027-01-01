@@ -56,7 +56,7 @@ fn coord_space() -> Value {
     json!({ "type": "string", "enum": ["screen", "screenshot"], "description": "Space of x/y (default screen)." })
 }
 
-/// Return the cached MCP `tools/list` JSON schema definitions for all 25 desktop tools.
+/// Return the cached MCP `tools/list` JSON schema definitions for all 27 desktop tools.
 pub fn tool_definitions() -> &'static Value {
     static DEFS: OnceLock<Value> = OnceLock::new();
     DEFS.get_or_init(|| {
@@ -246,6 +246,33 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "desktop_fill",
+            "description": "Fill many fields of one window at once, in the background; each is read back.",
+            "inputSchema": {
+                "type": "object",
+                "properties": observed(json!({
+                    "window_id": { "type": "string" },
+                    "fields": {
+                        "type": "array",
+                        "maxItems": 30,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Label; or near." },
+                                "role": { "type": "string" },
+                                "near": { "type": "string" },
+                                "nth": { "type": "integer" },
+                                "value": { "type": ["string", "boolean"], "description": "Text, option or checked." }
+                            },
+                            "required": ["value"]
+                        }
+                    },
+                    "submit": { "type": "string", "description": "Button, pressed if all are ok." }
+                })),
+                "required": ["window_id", "fields"]
+            }
+        },
+        {
             "name": "desktop_hotkey",
             "description": "Press a key chord, e.g. ['ctrl','shift','p'].",
             "inputSchema": {
@@ -257,8 +284,23 @@ pub fn tool_definitions() -> &'static Value {
             }
         },
         {
+            "name": "desktop_window",
+            "description": "Move/resize a window (no focus change); replies with its real rectangle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" }
+                },
+                "required": ["window_id"]
+            }
+        },
+        {
             "name": "desktop_batch",
-            "description": "Run up to 20 actions in order, observe once. Prefer one desktop_batch with name targets and expect over several turns. E.g. [{tool:desktop_press,args:{target:{name:'Save As',role:'mi'}},expect:{window:{title:'Save As'}}},{tool:desktop_type,args:{text:'x.odt'}},{tool:desktop_press,args:{target:{name:'Save',role:'btn'}},expect:{window:{title:'Save As'},state:'disappears'}}].",
+            "description": "Run up to 100 actions in order, observe once. Prefer one desktop_batch with name targets and expect over several turns. E.g. [{tool:desktop_press,args:{target:{name:'Save As',role:'mi'}},expect:{window:{title:'Save As'}}},{tool:desktop_type,args:{text:'x.odt'}},{tool:desktop_press,args:{target:{name:'Save',role:'btn'}},expect:{window:{title:'Save As'},state:'disappears'}}].",
             "inputSchema": {
                 "type": "object",
                 "properties": observed(json!({
@@ -267,7 +309,7 @@ pub fn tool_definitions() -> &'static Value {
                     "actions": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 20,
+                        "maxItems": 100,
                         "items": {
                             "type": "object",
                             "properties": {
@@ -479,6 +521,9 @@ pub fn tool_definitions() -> &'static Value {
     })
 }
 
+#[cfg(test)]
+pub(crate) use super::tab::tool_definition as tab_tool_definition;
+
 /// `desktop_launch`, listed only when the server has a virtual screen.
 pub fn launch_tool_definition() -> Value {
     json!({
@@ -509,8 +554,9 @@ mod tests {
     /// Hard ceiling after the 0.3 additions (pointer:false, desktop_type targets, desktop_cursor),
     /// `desktop_review` (0.3.2), `desktop_request_screen` (0.4 WP1), `settle` (0.4 WP3),
     /// `overlay_bubble`/`overlay_clear` (0.4 WP5a), `overlay_text`/`overlay_image`/`overlay_draw` (WP5b),
-    /// `desktop_status` (0.4.1), and handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`).
-    const BYTES_BUDGET: usize = 17900;
+    /// `desktop_status` (0.4.1), handover mode (`mode`, `estimate_s`, `done`, escalation sentence on `desktop_request_screen`),
+    /// `desktop_fill` and `desktop_window` (0.7).
+    const BYTES_BUDGET: usize = 19050;
 
     #[test]
     fn tool_list_is_small_and_complete() {
@@ -521,7 +567,7 @@ mod tests {
             bytes / 4
         );
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 27);
         for t in tools {
             let d = t["description"].as_str().unwrap();
             let max = if t["name"] == "desktop_batch" {

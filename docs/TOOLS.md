@@ -1,8 +1,8 @@
 # MCP Tools Reference
 
-`linux-desktop-mcp` exposes 25 MCP tools (26 with a virtual screen) over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
+`linux-desktop-mcp` exposes 27 MCP tools (28 with a virtual screen) over `stdio` (or the local UNIX-socket daemon via `linux-desktop-mcp call <tool> '<json>'`).
 
-Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_hotkey`, `desktop_focus`) and `desktop_batch` accepts `observe` (`"none"` / `"diff"` (default) / `"full"`) and `settle_ms` (default `150`, range `0–5000`) and appends the resulting snapshot to its response, so no separate snapshot call is needed after an action.
+Every mutating tool (`desktop_press`, `desktop_double_click`, `desktop_long_press`, `desktop_drag`, `desktop_scroll`, `desktop_type`, `desktop_fill`, `desktop_hotkey`, `desktop_focus`) and `desktop_batch` accepts `observe` (`"none"` / `"diff"` (default) / `"full"`) and `settle_ms` (default `150`, range `0–5000`) and appends the resulting snapshot to its response, so no separate snapshot call is needed after an action.
 
 ---
 
@@ -60,6 +60,7 @@ e410 row "Order 118":
 | `desktop_scroll` | Scroll `dy` wheel notches (`> 0` up, max `10`) or `dx` horizontally at an element or point; reports pixels moved. | `element_id`, `target`, `x`, `y`, `dx`, `dy`, `coord_space` |
 | `desktop_type` | Sets text value via AT-SPI2 in the background when supported, otherwise types US keycodes via `/dev/uinput` with automatic `wl-copy`/`xclip` + `Ctrl+V` Unicode fallback. | `text` (required), `element_id`, `target`, `replace`, `submit`, `pointer`, `action_settle_ms`, `use_clipboard`, `restore_clipboard`, `paste_keys` |
 | `desktop_hotkey` | Press a key chord, e.g. `["ctrl", "shift", "p"]`. | `keys` (required, non-empty array) |
+| `desktop_window` | Move and/or resize a window without focusing it; replies with the rectangle it really has (a tiled, maximized or minimum-size window may get something else). Coordinates as in `desktop_list_windows`. Not for fullscreen windows; on Hyprland and Sway only floating ones; GNOME needs the current extension (`setup`, then log in again). | `window_id` (required), `x`, `y`, `width`, `height` (at least one) |
 
 ---
 
@@ -67,7 +68,7 @@ e410 row "Order 118":
 
 | Tool | Behavior | Key Parameters |
 | :--- | :--- | :--- |
-| `desktop_batch` | Execute up to 20 `{tool, args, expect?}` actions in order, then return one observation. Waits `step_delay_ms` (default `60`, `0–2000`) between steps so slow toolkits (GTK dialogs, Electron) settle. | `actions` (required, 1–20 items), `step_delay_ms`, `stop_on_error` (default `true`: stops at first error or unmet `expect` and reports step, last state, completed steps, and current UI). Or `lanes` instead of `actions`: see [Lanes](#lanes-several-windows-at-once) |
+| `desktop_batch` | Execute up to 100 `{tool, args, expect?}` actions in order, then return one observation. Waits `step_delay_ms` (default `60`, `0–2000`) between steps so slow toolkits (GTK dialogs, Electron) settle. Over 20 steps, a successful report groups plain steps (`1-34 ok`), and no step past the 20th starts after 50 s (the lock is held throughout). | `actions` (required, 1–100 items), `step_delay_ms`, `stop_on_error` (default `true`: stops at first error or unmet `expect` and reports step, last state, completed steps, and current UI). Or `lanes` instead of `actions`: see [Lanes](#lanes-several-windows-at-once) |
 | `desktop_wait_for` | Poll until a `target` or `window` `appears`/`disappears`, is `enabled`/`focused`, or matches a `value`. Read-only; also usable inside `desktop_batch`. | `target` / `window`, `state`, `value`, `timeout_ms` (default `5000`, max `30000`) |
 | `desktop_status` | Tell the user, on screen, what the agent is doing; `done: true` shows "Agent finished", ends the agent's handover and refocuses the window the user was in. Sends no input. | `note` (max 80 chars), `done`, `stay` (with `done`: keep the agent's window in front) |
 | `desktop_wait` | Fixed settle delay for UI transitions. | `ms` (required) |
@@ -114,6 +115,37 @@ Prefer a single `desktop_batch` with name targets and `expect` over multiple age
 }
 ```
 
+### Filling a form: `desktop_fill`
+
+Several fields of one window in one call, always in the background (AT-SPI only: no keys, pointer or clipboard):
+
+```json
+{
+  "window_id": "Signup",
+  "fields": [
+    { "name": "Full name", "value": "Ada Lovelace" },
+    { "name": "Plan", "value": "Pro" },
+    { "name": "I agree to the terms", "value": true }
+  ],
+  "submit": "Create account"
+}
+```
+
+- 1–30 fields `{name, role?, near?, nth?, value}`. A string replaces a field's text or picks a dropdown's option. A
+  boolean sets a check box, switch, toggle button or radio button (`true` only); one already right is left alone.
+- `name` is the field's label, as for a name `target`; an exact label wins over a longer one. A field without a name
+  of its own (GTK3; a Qt5 dropdown is named after its choice) takes `near` instead. Unlike a `target`, several matches are an error, not "used first".
+- All fields are found first. If one is missing, ambiguous, a password, disabled, or has no background action (GTK4
+  check boxes), nothing is written and every problem is listed.
+- Each value is then read back from the app (3 s in total) and reported per field as `ok` or what it holds. If any is
+  not confirmed, the call is an error naming the fields that are right.
+- `submit` presses that button only when every field is confirmed. `--confirm-before` applies to it as to
+  `desktop_press`.
+- Works as a `desktop_batch` step and in `lanes` (where the window is the lane's).
+- In a hidden Firefox, a check box, a number field or a value that already read as wanted is reported as unconfirmed, so
+  such a call is an error and `submit` is not pressed: see [below](#firefox-on-a-hidden-workspace). Firefox 162 also
+  offered no options for a `<select>` in the background, visible or hidden.
+
 ### Lanes: several windows at once
 
 Background work in different apps can run in parallel. Send it in one call, with a lane per window:
@@ -127,10 +159,51 @@ Background work in different apps can run in parallel. Send it in one call, with
 }
 ```
 
-- 2–6 lanes, up to 20 steps each and 40 in total. Steps: `desktop_press`, `desktop_type`, `desktop_focus` (on an element), `desktop_get_text`, `desktop_wait`, `desktop_wait_for`. No real input.
+- 2–6 lanes, up to 100 steps in total. Steps: `desktop_press`, `desktop_type`, `desktop_focus` (on an element), `desktop_fill`, `desktop_window` and `desktop_terminal` (the lane's window), `desktop_tab`, `desktop_get_text`, `desktop_wait`, `desktop_wait_for`. No real input.
 - Name targets search the lane's window. `element_id` works only for the window you snapshotted last.
 - A lane that fails doesn't stop the others. Lanes on the same app take turns.
 - The panic stop, or the client disconnecting, ends every lane (and a normal batch) before its next step.
+
+### Browser tabs: `desktop_tab`
+
+Reads and uses the page a Chromium or Electron window shows, through the browser's DevTools port: no focus, no pointer,
+also on a hidden workspace. **Off unless you turn it on**, in two steps:
+
+1. Start the browser with a DevTools port and a profile of its own (Chrome 136 and later ignore the port for the normal
+   profile, so it can't be your everyday one):
+
+   ```sh
+   google-chrome-stable --remote-debugging-port=9222 --user-data-dir="$HOME/.local/share/agent-chrome"
+   ```
+
+2. Name the port to the server: `linux-desktop-mcp serve --devtools-port 9222` (repeatable), or
+   `LINUX_DESKTOP_MCP_DEVTOOLS_PORTS=9222,9223`.
+
+Only then is the tool listed. The server never starts a browser this way, scans for ports or changes browser settings.
+Read [what an open port means](SAFETY.md#browser-tabs-devtools) first.
+
+```json
+{ "window_id": "Signup" }
+{ "window_id": "Signup", "target": { "name": "Full name" }, "text": "Ada" }
+{ "window_id": "Signup", "target": { "name": "Create account", "role": "btn" }, "press": true }
+{ "window_id": "Signup", "key": "enter" }
+```
+
+- `window_id` alone reads: one line per element (role, name, value, state), limited like a snapshot. Password values are
+  never read. No element IDs: target by name.
+- `target` `{name, role?, near?, nth?}` matches as in `desktop_fill`; several matches are an error.
+- `press` clicks the element. `text` replaces a field's text (`replace: false` appends) or picks a `<select>` option by
+  its label; it is read back, and a page that rewrote it is reported. `key` is one of `enter`, `tab`, `escape`, `up`,
+  `down`, `left`, `right`, `pageup`, `pagedown`, sent to `target` or else to what has the focus. The reply shows what
+  changed once the page is quiet (2 s at most).
+- The window's tab is found by its title, on a port that the window's own process (or a parent or child of it) listens
+  on. If two tabs or windows can't be told apart, nothing is done.
+- Refused: password fields, the browser's own pages (`chrome://`, extensions), a button something else covers, file
+  choosers, download links. A dialog the page opens stops the page; answering it is up to you or the desktop tools.
+- Frames from the same site are included, frames from another site are not (the reply says how many).
+- A step in `desktop_batch` and in `lanes` (the lane's window). The panic stop, `--read-only` (reading stays),
+  `--allow-workspace` and `--confirm-before` (`press`, and `enter` by the focused element and its form's button) apply.
+- Tested with Google Chrome. Electron apps started with `--remote-debugging-port` should work but are untested.
 
 ### Firefox on a hidden workspace
 
@@ -139,7 +212,55 @@ title, unless the window has several tabs and the page was never read under its 
 before Firefox has noticed the last write is refused, since it would mix the two texts. For longer work in Firefox, keep its
 window visible or use `serve --virtual-screen`.
 
+Measured with Firefox 162 on a hidden GNOME workspace: after a write, its values are often one step behind (and a second
+`SetTextContents` can be applied to the old text), and they catch up by themselves only after up to about 30 s. `GrabFocus`,
+`ScrollTo`, extents, caret and attribute calls, and writing again did not refresh them. So `desktop_fill` confirms a field
+there only when its text was seen to change to the wanted one.
+
 ---
+
+## Terminals (opt-in)
+
+A terminal has no accessibility tree worth using, and typing into one takes the keyboard. With `serve --terminals
+tmux,kitty,wezterm` (any of them; also `LINUX_DESKTOP_MCP_TERMINALS`; with `serve --socket` too) agents get
+`desktop_terminal`, which reads and types through the program's own control channel: no focus change, also on a hidden
+workspace. Off by default and then not listed. [What turning it on means](SAFETY.md#terminals).
+
+If Stop interrupts typing before Enter, Resume leaves the partial line in place. The same server blocks more input to that pane. Read the pane first. If cancelling the line is appropriate, send `{"keys":["ctrl+c"]}` alone, then retry. Ctrl+C can interrupt a running program.
+
+| Argument | |
+|---|---|
+| `window_id` (required) | The terminal window. |
+| `text` | Typed exactly as given: no key names or escapes. No control characters except newlines. |
+| `submit` | Then press Enter. |
+| `keys` | After `text`: `enter`, `tab`, `escape`, `up`, `down`, `left`, `right`, `backspace`, `pageup`, `pagedown`, `home`, `end`, `ctrl+a`…`ctrl+z`. |
+| `lines` | Last lines of the screen to return (40, at most 200). |
+
+Without `text`, `keys` or `submit` it only reads. The reply is one header line, `[program · directory · cursor line N]`,
+and the visible screen of the active pane. After typing, it waits (at most about 2 s) until the screen stops changing; a
+command that runs longer is still running, so read again later. It is one step in `desktop_batch` and in a lane.
+
+**Setup**
+
+- **tmux:** nothing. Run your shell in tmux (`tmux new`) in a terminal window of its own. The server uses the default
+  socket (under `TMUX_TMPDIR` if set for the server), not `-L`/`-S` ones. Detached sessions have no window and are not
+  reachable. A terminal with several tabs, splits or windows in one process (Konsole, gnome-terminal) is refused,
+  because which one a window shows can't be told. Several lines at once need a program that asks for bracketed paste
+  (bash, zsh, fish and vim do).
+- **kitty:** in `kitty.conf`, then restart kitty:
+  ```
+  allow_remote_control socket-only
+  listen_on unix:${XDG_RUNTIME_DIR}/kitty
+  ```
+  Tabs and splits work. Several kitty windows of one process need different titles. One line at a time.
+- **WezTerm:** nothing; it is found through `WEZTERM_UNIX_SOCKET`. With several tabs the focused pane must be in that
+  window. One line at a time. Not tested against a real WezTerm yet.
+
+tmux inside kitty or WezTerm needs `tmux` in `--terminals`.
+
+**Refused:** typing into the terminal that this server or its client runs in, or where a known agent program runs; typing at a password prompt (echo off;
+only `ctrl+c` works, and a password prompt of a remote host over `ssh` can't be seen); a tmux pane in copy mode or with
+`synchronize-panes`; a pane in which another tmux, screen, zellij, dtach or abduco runs.
 
 ## Vision Fallback (Canvas & Non-Accessible Apps)
 
